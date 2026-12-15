@@ -119,7 +119,9 @@ def test_doctor_findings_and_logs(two_workers):
     found = {(f["check"], f["host"]) for f in report["findings"]}
     assert ("reachable", "w2") in found
     assert ("lane runner", "w1") in found  # hash differs from worker/lane
-    assert ("docker", "w1") in found and ("manual step", "w1") in found
+    assert ("manual step", "w1") in found
+    if not Path("/var/run/docker.sock").exists():  # CI runners have Docker running; then there's nothing to flag
+        assert ("docker", "w1") in found
     assert ("provisioned", "w2") in found
     sev = [f["severity"] for f in report["findings"]]
     assert sev == sorted(sev, key=lambda s: doctor.SEVERITY[s])
