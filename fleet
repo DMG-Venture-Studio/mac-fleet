@@ -5,6 +5,6 @@
 set -euo pipefail
 SELF="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
 ROOT="$(cd "$(dirname "$SELF")" && pwd)"
-command -v uv >/dev/null || { echo "uv not found: brew install uv" >&2; exit 1; }
+command -v uv >/dev/null || { echo "uv not found: brew install uv (Apple Silicon) or sudo port install uv (Intel)" >&2; exit 1; }
 mkdir -p "$HOME/.config/fleet" && printf '%s\n' "$ROOT" > "$HOME/.config/fleet/home"
 PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec uv run --quiet --project "$ROOT" python -m fleet_lib "$@"

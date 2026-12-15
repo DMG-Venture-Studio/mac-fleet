@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 
-from .config import Config
+from .config import Config, packages
 
 # Runs on the target through sh. No single quotes: pyinfra wraps fact commands in them.
 SPEC_SCRIPT = """\
@@ -22,13 +23,16 @@ echo "filevault=$(fdesetup status 2>/dev/null | head -n 1)"
 echo "user=$(id -un)"
 echo "home=$HOME"
 for b in brew docker; do if command -v $b >/dev/null 2>&1; then echo has_$b=1; else echo has_$b=0; fi; done
+P=$(command -v port 2>/dev/null || echo /opt/local/bin/port)
+if [ -x "$P" ]; then echo has_port=1; echo "port=$P"; else echo has_port=0; fi
 """
 
 # Uploaded to ~/.fleet/env and sourced from ~/.zshenv, so non-interactive SSH
-# (pyinfra, docker contexts) finds Homebrew and OrbStack. bootstrap.sh writes the same file.
+# (pyinfra, docker contexts) finds Homebrew or MacPorts, and OrbStack. bootstrap.sh writes the same file.
+# Later entries win: MacPorts (/opt/local) beats a leftover Intel Homebrew in /usr/local.
 ENV_FILE = """\
-# Managed by fleet. Puts Homebrew and OrbStack on PATH for every shell, including non-interactive SSH.
-for d in /opt/homebrew/bin /usr/local/bin "$HOME/.orbstack/bin" "$HOME/.local/bin" "$HOME/.fleet/bin"; do
+# Managed by fleet. Puts Homebrew or MacPorts, and OrbStack, on PATH for every shell, including non-interactive SSH.
+for d in /opt/homebrew/bin /usr/local/bin /opt/local/sbin /opt/local/bin "$HOME/.orbstack/bin" "$HOME/.local/bin" "$HOME/.fleet/bin"; do
   case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$d:$PATH" ;; esac
 done
 export PATH
@@ -58,16 +62,19 @@ class Specs:
     home: str
     has_brew: bool
     has_docker: bool
+    has_port: bool = False
+    port: str = "/opt/local/bin/port"
 
 
 @dataclass
 class Profile:
     role: str
     lanes: int
-    brew: list[str]
+    packages: list[str]
     casks: list[str]
     pmset: str
     x86: bool
+    pm: str = "brew"  # brew or macports
     warnings: list[str] = field(default_factory=list)
     manual: list[str] = field(default_factory=list)
 
@@ -105,11 +112,30 @@ def parse(text: str) -> Specs:
         home=d.get("home", ""),
         has_brew=d.get("has_brew") == "1",
         has_docker=d.get("has_docker") == "1",
+        has_port=d.get("has_port") == "1",
+        port=d.get("port") or "/opt/local/bin/port",
     )
 
 
 def _dedupe(items: list[str]) -> list[str]:
     return list(dict.fromkeys(items))
+
+
+PKG_RE = re.compile(r"^[A-Za-z0-9._+@-]+$")
+
+
+def package_manager(s: Specs, cfg: Config, name: str = "") -> str:
+    """MacPorts on Intel (Homebrew is Tier 3 there since Sept 2026), Homebrew on Apple Silicon."""
+    choice = str(cfg.machines.get(name, {}).get("package_manager") or cfg.package_manager or "auto").lower()
+    if choice in ("brew", "homebrew"):
+        return "brew"
+    if choice == "macports":
+        return "macports"
+    return "macports" if s.arch == "x86_64" else "brew"
+
+
+def port_names(pkgs: list[str], cfg: Config) -> list[str]:
+    return _dedupe([cfg.port_names.get(x, x) for x in pkgs])
 
 
 def build_profile(name: str, s: Specs, cfg: Config) -> Profile:
@@ -140,11 +166,14 @@ def build_profile(name: str, s: Specs, cfg: Config) -> Profile:
     p = Profile(
         role=role,
         lanes=lanes,
-        brew=_dedupe(cfg.base_brew + list(r.get("brew", [])) + list(over.get("brew", []))),
+        packages=_dedupe(cfg.base_packages + packages(r) + packages(over)),
         casks=_dedupe(casks),
         pmset=pmset,
         x86=s.arch == "x86_64",
+        pm=package_manager(s, cfg, name),
     )
+    if p.pm == "macports":
+        p.packages = port_names(p.packages, cfg)
 
     if s.filevault:
         p.warnings.append(

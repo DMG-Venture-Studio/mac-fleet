@@ -81,12 +81,12 @@ def test_profile_i9_laptop_worker(cfg):
 
 
 def test_profile_override_infra_on_desktop(cfg):
-    cfg.machines["mini"] = {"role": "infra", "brew": ["postgresql@17"]}
+    cfg.machines["mini"] = {"role": "infra", "brew": ["postgresql@17"]}  # old key still read
     p = sp.build_profile("mini", sp.parse(M1_MINI_SPECS), cfg)
     assert p.role == "infra" and p.lanes == 0
     assert "aldente" not in p.casks
     assert "autorestart 1" in p.pmset and p.pmset.startswith("-a ")
-    assert p.brew[-1] == "postgresql@17"
+    assert p.packages[-1] == "postgresql@17"
     assert not p.warnings
 
 
@@ -171,7 +171,7 @@ def test_cli_plan_then_pyinfra_inventory_and_deploy():
     assert inv.returncode == 0, inv.stdout + inv.stderr
     assert "fleet-i9a" in inv.stdout + inv.stderr and "100.64.0.11" in inv.stdout + inv.stderr
 
-    # Run the real deploy against this Linux box. No Homebrew here, so it must take the
+    # Run the real deploy against this Linux box. No package manager here, so it must take the
     # "run bootstrap first" path, which still exercises the spec fact and state recording.
     dep = subprocess.run(
         [sys.executable, "-m", "pyinfra", "-y", "@local", "deploy.py",
@@ -183,6 +183,13 @@ def test_cli_plan_then_pyinfra_inventory_and_deploy():
     assert "bootstrap" in rec["error"] and rec["specs"]["home"]
 
 
+def _toml(tmp_path, extra_fleet: str = "", extra: str = "") -> Path:
+    src = (ROOT / "fleet.toml").read_text().replace('package_manager = "auto"', f'package_manager = "auto"\n{extra_fleet}')
+    out = tmp_path / "fleet.toml"
+    out.write_text(src + "\n" + extra)
+    return out
+
+
 def test_deploy_builds_full_plan_with_brew_present(tmp_path):
     """With a stand-in brew on PATH, the full operation graph must build in --dry mode."""
     fakebin = tmp_path / "bin"
@@ -190,7 +197,9 @@ def test_deploy_builds_full_plan_with_brew_present(tmp_path):
     brew = fakebin / "brew"
     brew.write_text('#!/bin/sh\n[ "$1" = "--version" ] && echo "Homebrew 4.6.0"\nexit 0\n')
     brew.chmod(0o755)
-    env = {**_env(), "PATH": f"{fakebin}:/usr/bin:/bin"}
+    toml = _toml(tmp_path).read_text().replace('package_manager = "auto"', 'package_manager = "brew"')
+    (tmp_path / "fleet.toml").write_text(toml)
+    env = {**_env(), "PATH": f"{fakebin}:/usr/bin:/bin", "FLEET_CONFIG": str(tmp_path / "fleet.toml")}
     dep = subprocess.run(
         [sys.executable, "-m", "pyinfra", "--dry", "@local", "deploy.py",
          "--data", "fleet_name=i9a", "--data", "fleet_hostname=fleet-i9a", "--data", "ssh_hostname=100.64.0.11"],

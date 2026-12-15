@@ -2,7 +2,7 @@
 
 **mac-fleet is an open-source command-line tool and Claude Code plugin that turns spare Macs into a build and agent farm.** It provisions each Mac over Tailscale, finds work in your repo worth offloading, picks the Mac with room for each job, runs the job in a git worktree there, and brings the result back as a branch you review.
 
-*Last updated: December 15, 2026 · v0.5.0 · MIT license · maintained by [DMG Studio](https://github.com/DMG-Venture-Studio)*
+*Last updated: December 15, 2026 · v0.6.0 · MIT license · maintained by [DMG Studio](https://github.com/DMG-Venture-Studio)*
 
 ```sh
 fleet init                      # check this Mac
@@ -41,7 +41,7 @@ Older Intel Macs are still useful as workers. As of December 2026, a 16-inch 201
    git clone https://github.com/DMG-Venture-Studio/mac-fleet ~/code/mac-fleet
    cd ~/code/mac-fleet && ./fleet init --link
    ```
-2. **On each worker Mac,** in Terminal. It names the Mac `fleet-<name>` and installs Homebrew and Tailscale. It also turns on SSH and allows passwordless `pmset`, and nothing else.
+2. **On each worker Mac,** in Terminal. It names the Mac `fleet-<name>` and installs a package manager and Tailscale: MacPorts and the base ports on Intel Macs, Homebrew on Apple Silicon. It also turns on SSH and allows passwordless `pmset`, and nothing else.
    ```sh
    curl -fsSL https://raw.githubusercontent.com/DMG-Venture-Studio/mac-fleet/main/bootstrap.sh | bash -s -- i9a
    ```
@@ -290,6 +290,13 @@ Not if the work goes through the queue. `fleet drain` gives each repo a fair sha
 **Does it merge results automatically?**
 No. You get a branch and a diffstat, and merging is up to you.
 
+**Does it work on Intel Macs now that Homebrew has moved them to Tier 3?**
+Yes. [Homebrew moved Intel Macs to Tier 3 in September 2026](https://docs.brew.sh/Support-Tiers): no CI and no new bottles. It plans to stop running on Intel in September 2027. So mac-fleet uses [MacPorts](https://www.macports.org) on Intel and Homebrew on Apple Silicon (`package_manager = "auto"` in `fleet.toml`).
+- **Command-line tools:** the base set has the same names in both, so one list in `fleet.toml` covers both. `[macports] names` maps any that differ.
+- **Apps:** MacPorts has no casks. For apps such as OrbStack and AlDente, fleet downloads the signed DMG that the Homebrew cask points to, checks its SHA-256, and copies the app into `/Applications`. You can pin a download under `[apps.<name>]`.
+- **Tailscale:** comes from the MacPorts `tailscale` port and runs at boot.
+- **Passwords:** installing ports needs root. `bootstrap.sh` installs the base ports while you're at the keyboard. If `fleet up` finds ports missing later, it prints a `ssh -t <mac> sudo port install ...` line for you to run, rather than adding a sudo rule.
+
 **Can laptops be workers?**
 Yes. Provisioning installs AlDente so you can cap the charge for always-plugged-in laptops. A laptop running on battery is never chosen.
 
@@ -299,15 +306,17 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 ## Requirements and testing
 
 - **Driver:** macOS with uv, git and Tailscale. Workers: macOS (Intel or Apple Silicon) set up with `bootstrap.sh`. Provisioning uses [pyinfra](https://pyinfra.com).
+- **Package managers:** MacPorts on Intel (macOS 13 to 26) and Homebrew on Apple Silicon, chosen per Mac. Set `package_manager` in `fleet.toml` to use one everywhere or to override a single machine.
 - **Docker engine:** wherever mac-fleet says Docker, it means the Docker engine, and that engine is [OrbStack](https://orbstack.dev). `fleet up` installs OrbStack on workers, a job's `docker = true` means "only Macs where OrbStack is running", and remote contexts talk to each worker's OrbStack.
 - **OrbStack license:** OrbStack is [free for personal use and $8 per user per month for business, commercial or freelance use](https://docs.orbstack.dev/faq), with one license per person across their Macs. If that doesn't fit, remove `orbstack` from the roles in `fleet.toml` and install another engine yourself. Placement only needs a working `docker` socket.
-- **Tests:** the suite (`uv run --group dev pytest`) drives the real lane runner end to end against simulated workers: done, failed, stopped, lost and collected. It also covers fair drain across two repos, auto-drain, the board, insights from synthetic logs, placement, audit, doctor, the cmux adapter against a fake cmux, and the plugin layout. The plugin and marketplace pass `claude plugin validate`.
-- **Not yet covered:** broad testing on real hardware. The cmux adapter is built from cmux's documentation, so check it with its `doctor` command. Reports from real fleets are welcome.
+- **Tests:** the suite (`uv run --group dev pytest`) drives the real lane runner end to end against simulated workers: done, failed, stopped, lost and collected. It also covers fair drain across two repos, auto-drain, the board, insights from synthetic logs, placement, audit, doctor, the Docker Desktop to OrbStack migration against fake `docker` and `orb` commands, MacPorts provisioning and checksum-verified app installs against fake `port`, `curl` and `hdiutil` commands, the cmux adapter against a fake cmux, and the plugin layout. The plugin and marketplace pass `claude plugin validate`.
+- **Not yet covered:** broad testing on real hardware, including a real MacPorts install on an Intel Mac. The cmux adapter is built from cmux's documentation, so check it with its `doctor` command. Reports from real fleets are welcome.
 
 ## Security
 
 - `state/keys/` holds a private key for each machine. It lives only on the driver, and `state/` is gitignored.
-- Workers allow passwordless sudo for `/usr/bin/pmset` only.
+- Workers allow passwordless sudo for `/usr/bin/pmset` only. On Intel Macs, installing MacPorts packages still asks for your password.
+- On MacPorts Macs, app downloads are checked against the SHA-256 in their Homebrew cask (or the one you pin) before anything is copied. `bootstrap.sh` installs the MacPorts package only after it passes Gatekeeper.
 - Every fleet Mac trusts every other fleet Mac over SSH. `fleet rm <name>` followed by `fleet up` revokes a machine.
 - Lane commands run as your user on the worker, with whatever that machine's agent CLI is allowed to do.
 

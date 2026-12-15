@@ -40,7 +40,7 @@ TOOL_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
 class Config:
     prefix: str
     ssh_user: str
-    base_brew: list[str]
+    base_packages: list[str]
     laptop_casks: list[str]
     roles: dict[str, dict]
     reserve_gb: int
@@ -55,19 +55,27 @@ class Config:
     agents: list[str] = field(default_factory=list)
     auto_drain: bool = False
     repos: dict[str, dict] = field(default_factory=dict)
+    package_manager: str = "auto"  # auto: MacPorts on Intel, Homebrew on Apple Silicon
+    port_names: dict[str, str] = field(default_factory=dict)  # Homebrew name -> MacPorts name where they differ
+    apps: dict[str, dict] = field(default_factory=dict)  # pinned app downloads for MacPorts Macs
+
+
+def packages(section: dict) -> list[str]:
+    """Package names from a [base], [roles.x] or [machines] entry. `brew` is the old key for `packages`."""
+    return list(dict.fromkeys(list(section.get("packages", [])) + list(section.get("brew", []))))
 
 
 def load(path: Path | None = None) -> Config:
-    raw = tomllib.loads((path or ROOT / "fleet.toml").read_text())
+    raw = tomllib.loads(Path(path or os.environ.get("FLEET_CONFIG") or ROOT / "fleet.toml").read_text())
     fleet = raw.get("fleet", {})
     lanes = raw.get("lanes", {})
     off = raw.get("offload", {})
-    roles = raw.get("roles") or {"worker": {"casks": [], "brew": [], "lanes": True}}
+    roles = raw.get("roles") or {"worker": {"casks": [], "packages": [], "lanes": True}}
     tools = [t for t in off.get("tools", ["claude", "codex", "docker", "uv"]) if TOOL_RE.match(t)]
     return Config(
         prefix=fleet.get("prefix", "fleet-").lower(),
         ssh_user=fleet.get("ssh_user") or getpass.getuser(),
-        base_brew=list(raw.get("base", {}).get("brew", [])),
+        base_packages=packages(raw.get("base", {})),
         laptop_casks=list(raw.get("laptop", {}).get("casks", [])),
         roles=roles,
         reserve_gb=int(lanes.get("reserve_gb", 8)),
@@ -82,5 +90,8 @@ def load(path: Path | None = None) -> Config:
         agents=[a for a in raw.get("board", {}).get("agents", ["claude", "codex", "aider", "gemini", "opencode", "cursor-agent"])
                 if TOOL_RE.match(a)],
         auto_drain=bool(raw.get("board", {}).get("auto_drain", False)),
+        package_manager=str(fleet.get("package_manager", "auto")).lower(),
+        port_names={str(k): str(v) for k, v in (raw.get("macports", {}).get("names") or {}).items()},
+        apps={k: dict(v) for k, v in (raw.get("apps") or {}).items() if isinstance(v, dict)},
         repos=dict(raw.get("repos", {})),
     )

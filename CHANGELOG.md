@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0 (2026-12-15)
+
+- **MacPorts on Intel Macs.** Homebrew moved Intel to Tier 3 in September 2026 (no CI, no new bottles) and stops running there in September 2027. `package_manager = "auto"` now uses MacPorts on Intel and Homebrew on Apple Silicon; it can be set for the whole fleet or per machine.
+- `bootstrap.sh` on Intel installs the Command Line Tools, then the MacPorts package for that macOS version (only after it passes Gatekeeper), then the base ports and the `tailscale` port, which runs at boot.
+- On MacPorts Macs, apps named by Homebrew cask (OrbStack, AlDente) come from the cask's signed DMG, checked against its SHA-256. `[apps.<name>]` pins a download.
+- `fleet up` installs missing ports only if passwordless sudo for `port` is already set up. Otherwise it prints the `ssh -t <mac> sudo port install ...` line to run. No new sudo rule is added.
+- `[base] brew` is now `[base] packages`, and `[macports] names` maps names that differ. The old `brew` key still works.
+- `fleet doctor` shows provisioning errors and warnings saved by `fleet up`.
+
 ## 0.5.0 (2026-12-15)
 
 - **`fleet engines`:** moves from Docker Desktop to OrbStack without stopping other sessions' work.

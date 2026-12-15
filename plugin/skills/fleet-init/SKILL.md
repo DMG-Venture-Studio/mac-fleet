@@ -29,6 +29,8 @@ curl -fsSL https://raw.githubusercontent.com/DMG-Venture-Studio/mac-fleet/main/b
 
 `<name>` is lowercase letters, digits and dashes, for example `i9a` or `studio`. Suggest one per machine, then wait until the user says bootstrap finished.
 
+On an Intel Mac, bootstrap installs MacPorts and the base ports rather than Homebrew, because Homebrew has been Tier 3 on Intel since September 2026. It asks for the password and may show a Command Line Tools dialog. If `fleet up` later reports missing ports, give the user the `ssh -t <mac> sudo port -N install ...` line from its output to run. Don't add a sudo rule for `port`.
+
 ## 3. Provision
 
 1. Run `fleet up --plan` and show which machines it will touch.

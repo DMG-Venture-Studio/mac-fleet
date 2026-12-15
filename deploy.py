@@ -14,7 +14,7 @@ from pyinfra import host, logger  # noqa: E402
 from pyinfra.facts.server import Command  # noqa: E402
 from pyinfra.operations import brew, files, python, server  # noqa: E402
 
-from fleet_lib import config, mesh  # noqa: E402
+from fleet_lib import apps, config, mesh  # noqa: E402
 from fleet_lib import specs as sp  # noqa: E402
 
 cfg = config.load()
@@ -36,21 +36,56 @@ def write_state(data: dict) -> None:
     (config.HOSTS / f"{name}.json").write_text(json.dumps(data, indent=2) + "\n")
 
 
-if not s.has_brew:
-    logger.error(f"{name}: Homebrew not found. Run bootstrap.sh on that Mac first.")
-    python.call(
-        name="Record state on driver",
-        function=write_state,
-        data={**record, "error": "Homebrew not found; run bootstrap.sh on this Mac"},
-    )
+PM = sp.package_manager(s, cfg, name)
+NO_PM = {
+    "brew": "Homebrew not found; run bootstrap.sh on this Mac",
+    "macports": "MacPorts not found; run bootstrap.sh on this Mac (Intel Macs use MacPorts: Homebrew is Tier 3 on Intel)",
+}
+
+
+def macports(p: sp.Profile, home: str) -> None:
+    """Command-line packages with MacPorts; apps from their signed DMGs. Installing ports needs root."""
+    good = [x for x in p.packages if sp.PKG_RE.match(x)]
+    for bad in sorted(set(p.packages) - set(good)):
+        p.warnings.append(f"Skipped package name {bad!r}: only letters, digits and . _ + @ - are allowed.")
+    missing = []
+    if good:
+        out = host.get_fact(Command, command=(
+            f"for x in {' '.join(good)}; do {s.port} -q installed $x 2>/dev/null | grep -q active || echo $x; done; true"))
+        missing = (out or "").split()
+    if missing:
+        can_sudo = (host.get_fact(Command, command=f"sudo -n -l {s.port} >/dev/null 2>&1 && echo yes || echo no") or "").strip()
+        install = f"{s.port} -N install {' '.join(missing)}"
+        if can_sudo == "yes":
+            server.shell(name="MacPorts packages", commands=[f"sudo -n {install}"])
+        else:
+            logger.warning(f"{name}: missing ports {', '.join(missing)}; installing them needs your password")
+            p.manual.append(f"Install ports (asks for your password): ssh -t {name} sudo {install} ; then rerun `fleet up`.")
+
+    for cask in p.casks:
+        pin = cfg.apps.get(cask)
+        app = apps.app_name(cask, pin)
+        if app and (host.get_fact(Command, command=f'test -d "/Applications/{app}" && echo yes || echo no') or "").strip() == "yes":
+            continue
+        try:
+            spec = apps.resolve(cask, s.arch, s.macos, pin)
+        except apps.AppError as e:
+            logger.error(f"{name}: {e}")
+            p.manual.append(f"Install {cask} by hand: {e}")
+            continue
+        if not app and (host.get_fact(Command, command=f'test -d "/Applications/{spec["app"]}" && echo yes || echo no') or "").strip() == "yes":
+            continue
+        script = f"{home}/.fleet/install-{cask}.sh"
+        files.put(name=f"Installer for {spec['app']}", src=StringIO(apps.install_script(spec)), dest=script, mode="700")
+        server.shell(name=f"App {spec['app']} (checksum-verified DMG)", commands=[f"sh {script}; rc=$?; rm -f {script}; exit $rc"])
+
+
+if (PM == "brew" and not s.has_brew) or (PM == "macports" and not s.has_port):
+    logger.error(f"{name}: {NO_PM[PM]}")
+    python.call(name="Record state on driver", function=write_state, data={**record, "error": NO_PM[PM]})
 else:
     p = sp.build_profile(name, s, cfg)
     home = s.home
-
-    # Packages
-    brew.packages(name="Homebrew packages", packages=p.brew)
-    if p.casks:
-        brew.casks(name="Homebrew casks", casks=p.casks)
 
     # PATH for non-interactive SSH (pyinfra, docker contexts)
     files.directory(name="~/.fleet", path=f"{home}/.fleet", mode="700")
@@ -61,6 +96,17 @@ else:
         line="source ~/.fleet/env",
         escape_regex_characters=True,
     )
+
+    # Packages: Homebrew on Apple Silicon, MacPorts on Intel (see fleet.toml [fleet] package_manager)
+    if p.pm == "brew":
+        brew.packages(name="Homebrew packages", packages=p.packages)
+        if p.casks:
+            brew.casks(name="Homebrew casks", casks=p.casks)
+    else:
+        if s.has_brew:
+            p.warnings.append("Homebrew is also installed here. Intel Macs now use MacPorts (Homebrew is Tier 3 on Intel); "
+                              "fleet leaves that Homebrew alone and puts MacPorts first on PATH.")
+        macports(p, home)
 
     # Git identity for lane commits: copy the driver's, only where the worker has none.
     for key in ("user.name", "user.email"):

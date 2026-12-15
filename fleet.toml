@@ -5,25 +5,30 @@
 prefix = "fleet-"
 # macOS account on the workers. Defaults to your username on the driver.
 # ssh_user = "alex"
+# auto: MacPorts on Intel Macs (Homebrew is Tier 3 on Intel since Sept 2026 and stops running
+# there in Sept 2027), Homebrew on Apple Silicon. Or "brew" / "macports" for every Mac, or
+# package_manager = "..." on one machine under [machines].
+package_manager = "auto"
 
 [base]
-# Installed on every machine.
-brew = ["git", "tmux", "uv", "gh", "jq", "iperf3"]
+# Installed on every machine, with Homebrew or MacPorts. bootstrap.sh installs these on Intel Macs.
+packages = ["git", "tmux", "uv", "gh", "jq", "iperf3"]
 
 [laptop]
-# Added automatically when the machine has a battery.
+# Added automatically when the machine has a battery. Apps are named by their Homebrew cask.
+# On MacPorts Macs, fleet installs the same signed DMG, checked against the cask's SHA-256.
 casks = ["aldente"]
 
 [roles.worker]
 # Default role. Runs agent lanes and Docker.
 casks = ["orbstack"]
-brew = []
+packages = []
 lanes = true
 
 [roles.infra]
 # Always-on services, CI runners, x86 VMs. No agent lanes.
 casks = ["orbstack"]
-brew = []
+packages = []
 lanes = false
 
 [lanes]
@@ -53,6 +58,17 @@ auto_drain = false
 # max_lanes = 6     # never more than this many lanes at once for this repo
 # priority = 2      # higher goes first when lanes are scarce (default 1)
 
+[macports]
+# Homebrew name = MacPorts name, where they differ. The base packages share names.
+names = { "postgresql@17" = "postgresql17" }
+
+# Pin an app's download on MacPorts Macs (or replace the cask metadata if it stops listing
+# Intel builds):
+# [apps.orbstack]
+# url = "https://cdn-updates.orbstack.dev/amd64/OrbStack_v2.2.5_21124_amd64.dmg"
+# sha256 = "48f66df42357ba0294ea9c625dda84ac72e10f0d23710d5afcf079bcb6ae865b"
+# app = "OrbStack.app"
+
 [notify]
 # Each command gets every lane event as JSON on stdin. The core doesn't know what they do.
 # Remove the cmux line to turn the cmux view off.
@@ -61,4 +77,4 @@ commands = ["adapters/cmux/fleet-cmux"]
 [machines]
 # Per-machine overrides, keyed by short name (hostname without the prefix).
 # i9b = { role = "infra" }
-# i9a = { lanes = 10, brew = ["postgresql@17"] }
+# i9a = { lanes = 10, packages = ["postgresql@17"] }

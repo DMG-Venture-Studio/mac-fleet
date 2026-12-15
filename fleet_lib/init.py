@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,8 @@ def _check(name: str, ok: bool, detail: str, required: bool, fix: str = "") -> d
 def checks() -> list[dict]:
     out = [_check("python", sys.version_info >= (3, 11), sys.version.split()[0], True, "uv installs a recent Python for you")]
     for tool, fix in (("git", "xcode-select --install"), ("ssh", "xcode-select --install"),
-                      ("ssh-keygen", "xcode-select --install"), ("uv", "brew install uv")):
+                      ("ssh-keygen", "xcode-select --install"),
+                      ("uv", "sudo port install uv" if platform.machine() == "x86_64" else "brew install uv")):
         path = shutil.which(tool)
         out.append(_check(tool, bool(path), path or "not found", True, fix))
     ts = probe._tailscale()

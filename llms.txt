@@ -15,3 +15,5 @@ Claude Code plugin: `/plugin marketplace add DMG-Venture-Studio/mac-fleet` then 
 - [Lane runner](https://github.com/DMG-Venture-Studio/mac-fleet/blob/main/worker/lane)
 - [Skills](https://github.com/DMG-Venture-Studio/mac-fleet/tree/main/plugin/skills)
 - [Changelog](https://github.com/DMG-Venture-Studio/mac-fleet/blob/main/CHANGELOG.md)
+
+Intel Macs: provisioned with MacPorts (Homebrew is Tier 3 on Intel since Sept 2026); apps such as OrbStack install from their checksum-verified DMGs. Apple Silicon Macs use Homebrew.

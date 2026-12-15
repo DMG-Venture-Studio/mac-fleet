@@ -157,6 +157,10 @@ def check_hosts(cfg: config.Config, views: list[dict], since: float) -> list[Fin
             h = json.loads(hp.read_text())
             prof = h.get("profile") or {}
             prof_casks = prof.get("casks", [])
+            if h.get("error"):
+                add("error", "provisioning", h["error"], "Fix that, then `fleet up`")
+            for w in prof.get("warnings", []):
+                add("info", "provisioning", w)
             for m in prof.get("manual", []):
                 add("info", "manual step", m)
         if "orbstack" in prof_casks and not v.get("docker"):
