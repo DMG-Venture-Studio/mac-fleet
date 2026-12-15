@@ -117,7 +117,7 @@ def two_workers(tmp_path, monkeypatch):
 
 def test_doctor_findings_and_logs(two_workers):
     cfg = config.load()
-    report = doctor.run(cfg)
+    report = doctor.run(cfg, engines_check=False)
     found = {(f["check"], f["host"]) for f in report["findings"]}
     assert ("reachable", "w2") in found
     assert ("lane runner", "w1") in found  # hash differs from worker/lane
@@ -178,7 +178,7 @@ def test_public_docs_agree_with_code():
     assert "/plugin install fleet@mac-fleet" in readme
     market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
     assert market["name"] == "mac-fleet"
-    for skill in ("fleet-init", "fleet-audit", "fleet-board", "fleet-offload", "fleet-doctor"):
+    for skill in ("fleet-init", "fleet-audit", "fleet-board", "fleet-offload", "fleet-doctor", "fleet-orbstack"):
         assert skill in readme
     assert (ROOT / "LICENSE").read_text().startswith("MIT License")
 

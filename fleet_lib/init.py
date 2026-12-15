@@ -36,7 +36,7 @@ def checks() -> list[dict]:
             detail = f"installed, status failed: {e}"
     out.append(_check("tailscale", logged_in, detail, True, "Install Tailscale and log in"))
     cmux = shutil.which("cmux") or next((p for p in CMUX_PATHS if os.access(p, os.X_OK)), None)
-    for name, path, fix in (("docker cli", shutil.which("docker"), "brew install docker (for remote Docker contexts)"),
+    for name, path, fix in (("docker cli", shutil.which("docker"), "Install OrbStack (includes it) or brew install docker"),
                             ("cmux", cmux, "Optional: the cmux view of lanes"),
                             ("claude", shutil.which("claude"), "Optional: the Claude Code plugin")):
         out.append(_check(name, bool(path), path or "not found", False, fix))

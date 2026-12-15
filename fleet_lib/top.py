@@ -72,7 +72,7 @@ def render(snap: dict, sel: int = 0, msg: str = "", show_insights: bool = True, 
                              f" · agent sessions: {sess}")
 
     wt = Table(expand=True, box=None, pad_edge=False, header_style="bold")
-    for col in ("WORKER", "LANES", "", "MEM FREE", "LOAD", "LINK", "POWER", "CPU", "DOCKER"):
+    for col in ("WORKER", "LANES", "", "MEM FREE", "LOAD", "LINK", "POWER", "CPU", "ORBSTACK"):
         wt.add_column(col)
     for w in snap["workers"]:
         if not w["reachable"]:
@@ -106,6 +106,16 @@ def render(snap: dict, sel: int = 0, msg: str = "", show_insights: bool = True, 
 
     parts = [head, Panel(this_mac, padding=(0, 1)), Panel(wt, title="Workers", title_align="left"),
              Panel(rt, title="Repos", title_align="left"), Panel(jt, title="Lanes and queue", title_align="left")]
+    if snap.get("engines"):
+        mt = Text()
+        for e in snap["engines"]:
+            mt.append(f"{e['host']}: {e['phase']}", "bold")
+            if e["waiting_handoff"]:
+                mt.append(f" · waiting on handoff from {', '.join(e['waiting_handoff'])}", "yellow")
+            if e["waiting_resume"]:
+                mt.append(f" · resume on OrbStack: {', '.join(e['waiting_resume'])}", "cyan")
+            mt.append("\n")
+        parts.insert(2, Panel(mt, title="Docker Desktop → OrbStack", title_align="left"))
     if show_insights and snap.get("insights"):
         it = Text()
         for ins in snap["insights"][:4]:

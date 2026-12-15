@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0 (2026-12-15)
+
+- **`fleet engines`:** moves from Docker Desktop to OrbStack without stopping other sessions' work.
+  - `status` shows each machine's engines, docker context, and Docker Desktop stacks mapped to repos.
+  - `plan` creates a checklist on the board, `handoff` lets each repo's session stop its own stack, and `migrate` runs OrbStack's migration and switches the context.
+  - `resume` brings each stack back up on OrbStack, and `retire` quits Docker Desktop.
+- `fleet doctor` flags both engines running at once, and a docker context still pointing at Docker Desktop.
+- `fleet board` and `fleet top` show migration progress.
+- New `fleet-orbstack` skill.
+- Messages and docs now say OrbStack where they meant the Docker engine. The README notes OrbStack's license for commercial use.
+
 ## 0.4.0 (2026-12-15)
 
 - **One shared queue across repos:** `fleet propose`, `fleet queue`, `fleet approve`, `fleet reject`, and `fleet audit --propose [--approve]`. Proposals record their repo and session, and re-proposing the same job is ignored.

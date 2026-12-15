@@ -2,7 +2,7 @@
 
 **mac-fleet is an open-source command-line tool and Claude Code plugin that turns spare Macs into a build and agent farm.** It provisions each Mac over Tailscale, finds work in your repo worth offloading, picks the Mac with room for each job, runs the job in a git worktree there, and brings the result back as a branch you review.
 
-*Last updated: December 15, 2026 · v0.4.0 · MIT license · maintained by [DMG Studio](https://github.com/DMG-Venture-Studio)*
+*Last updated: December 15, 2026 · v0.5.0 · MIT license · maintained by [DMG Studio](https://github.com/DMG-Venture-Studio)*
 
 ```sh
 fleet init                      # check this Mac
@@ -17,7 +17,7 @@ fleet doctor                    # what's wrong, and how to fix it
 
 ## What does mac-fleet do?
 
-It covers five steps. Each one is a CLI command and a Claude Code skill.
+It covers these steps. Each one is a CLI command and a Claude Code skill.
 
 | Step | Command | Skill | What happens |
 |---|---|---|---|
@@ -26,6 +26,7 @@ It covers five steps. Each one is a CLI command and a Claude Code skill.
 | Orchestrate | `fleet board`, `fleet top`, `fleet propose`, `fleet approve`, `fleet drain`, `fleet insights` | `fleet-board` | Keeps one shared queue across every repo and session, starts approved work fairly as lanes free up, and finds where parallelism is lost |
 | Offload | `fleet place`, `fleet run`, `fleet collect` | `fleet-offload` | Picks the best idle Mac, runs the job there in tmux, returns the work as branch `lane/<id>` |
 | Diagnose | `fleet doctor` | `fleet-doctor` | Checks the main Mac, each worker, lanes and notifiers against logs kept on the main Mac, and gives a fix for each finding |
+| Switch engines | `fleet engines` | `fleet-orbstack` | Moves containers from Docker Desktop to OrbStack one repo at a time, then retires Docker Desktop |
 
 ## Who is it for?
 
@@ -35,7 +36,7 @@ Older Intel Macs are still useful as workers. As of December 2026, a 16-inch 201
 
 ## How do I get started?
 
-1. **On your main Mac (the driver):** install [uv](https://docs.astral.sh/uv/) and [Tailscale](https://tailscale.com/download), then:
+1. **On your main Mac (the driver):** install [uv](https://docs.astral.sh/uv/), [Tailscale](https://tailscale.com/download) and [OrbStack](https://orbstack.dev) (it includes the `docker` CLI), then:
    ```sh
    git clone https://github.com/DMG-Venture-Studio/mac-fleet ~/code/mac-fleet
    cd ~/code/mac-fleet && ./fleet init --link
@@ -130,7 +131,7 @@ priority = 2
 `fleet top` is an interactive, auto-refreshing board in your terminal:
 
 - **This Mac:** load, free memory, and agent sessions per repo
-- **Workers:** lanes in use, memory, load, connection type, power, throttling, Docker
+- **Workers:** lanes in use, memory, load, connection type, power, throttling, OrbStack
 - **Repos:** sessions, lanes, approved and proposed work, caps and priority
 - **Lanes and queue:** every running lane and open proposal, selectable
 - **Insights:** the top parallelism findings
@@ -161,10 +162,25 @@ cmux new-workspace --name "fleet board" --command "fleet top"
 | Held by overlapping paths, held by caps | drain waited on `touches` or `max_lanes` | split work by directory, or raise caps |
 | Approval or start waits | median time from proposed to approved, or approved to running | approve routine work at proposal time |
 
+## How do I move from Docker Desktop to OrbStack?
+
+OrbStack's own migration copies containers, images and volumes in one command. The risk is stopping a stack that another agent session is using. `fleet engines` turns the move into a checklist every session can read:
+
+```sh
+fleet engines status --all            # each Mac: engines, docker context, Docker Desktop stacks per repo
+fleet engines plan                    # one checklist entry per stack (this Mac; --host <worker> for others)
+fleet engines handoff web-app         # run by each repo's session at a safe point: stops its stack, keeps the data
+fleet engines migrate                 # once every stack is handed off: copy into OrbStack, switch the context
+fleet engines resume web-app          # each session starts its stack again, now on OrbStack
+fleet engines retire                  # quit Docker Desktop
+```
+
+Progress appears on `fleet board` and in a panel in `fleet top`. `fleet doctor` flags two engines running at once, and a docker context still pointing at Docker Desktop. The `fleet-orbstack` skill walks each session through its part. OrbStack's copy leaves Docker Desktop's data in place, so you can delete it once everything runs.
+
 ## How does mac-fleet decide which Mac runs a job?
 
-1. **Probe.** `fleet probe` makes one SSH round trip per Mac. It reads memory pressure, load, running lanes, whether the Mac is on the charger, thermal throttling, Docker, installed tools, which repos are already there, and the connection type from `tailscale ping` (local network, direct or relayed). No agent runs on the workers.
-2. **Filter.** A Mac is skipped if it's unprovisioned, unreachable, on battery, the wrong chip type, missing a tool, without Docker when the job needs it, out of free lanes or memory, or on a relayed link for a heavy-data job.
+1. **Probe.** `fleet probe` makes one SSH round trip per Mac. It reads memory pressure, load, running lanes, whether the Mac is on the charger, thermal throttling, whether OrbStack is running, installed tools, which repos are already there, and the connection type from `tailscale ping` (local network, direct or relayed). No agent runs on the workers.
+2. **Filter.** A Mac is skipped if it's unprovisioned, unreachable, on battery, the wrong chip type, missing a tool, without a running OrbStack when the job needs Docker, out of free lanes or memory, or on a relayed link for a heavy-data job.
 3. **Score.** The rest are ranked by free lanes, free memory, whether the repo is already there, connection type, thermal headroom and load.
 4. **Explain.** The pick comes with one line of reasons, and every rejected Mac says why. Interactive jobs and jobs shorter than `local_below_min` (3 minutes by default) stay on the driver.
 
@@ -209,7 +225,8 @@ It catches, among other things:
 - an agent CLI that isn't logged in on a worker, from auth errors in lane logs
 - outdated lane runners, by hash
 - Macs that keep dropping off, from the probe history
-- thermal throttling, Docker down, low disk, and Macs on battery
+- thermal throttling, OrbStack not running, low disk, and Macs on battery
+- Docker Desktop and OrbStack running at the same time, or a docker context still pointing at Docker Desktop
 - stuck or lost lanes and failing notifiers
 
 ## How does mac-fleet compare to other options?
@@ -282,6 +299,8 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 ## Requirements and testing
 
 - **Driver:** macOS with uv, git and Tailscale. Workers: macOS (Intel or Apple Silicon) set up with `bootstrap.sh`. Provisioning uses [pyinfra](https://pyinfra.com).
+- **Docker engine:** wherever mac-fleet says Docker, it means the Docker engine, and that engine is [OrbStack](https://orbstack.dev). `fleet up` installs OrbStack on workers, a job's `docker = true` means "only Macs where OrbStack is running", and remote contexts talk to each worker's OrbStack.
+- **OrbStack license:** OrbStack is [free for personal use and $8 per user per month for business, commercial or freelance use](https://docs.orbstack.dev/faq), with one license per person across their Macs. If that doesn't fit, remove `orbstack` from the roles in `fleet.toml` and install another engine yourself. Placement only needs a working `docker` socket.
 - **Tests:** the suite (`uv run --group dev pytest`) drives the real lane runner end to end against simulated workers: done, failed, stopped, lost and collected. It also covers fair drain across two repos, auto-drain, the board, insights from synthetic logs, placement, audit, doctor, the cmux adapter against a fake cmux, and the plugin layout. The plugin and marketplace pass `claude plugin validate`.
 - **Not yet covered:** broad testing on real hardware. The cmux adapter is built from cmux's documentation, so check it with its `doctor` command. Reports from real fleets are welcome.
 
@@ -298,11 +317,11 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 bootstrap.sh            run once on each worker Mac
 fleet                   CLI entry point (uv)
 fleet.toml              packages, roles, lanes, offload thresholds, notifiers
-fleet_lib/              init, audit, probe, place, lanes, queue, drain, board, top, insights, doctor, logs, events
+fleet_lib/              init, audit, probe, place, lanes, queue, drain, board, top, insights, engines, doctor, logs, events
 inventory.py, deploy.py pyinfra provisioning
 worker/lane             lane runner installed on workers (bash 3.2)
 adapters/cmux/          cmux notifier
-plugin/                 Claude Code plugin: five skills + bin/fleet
+plugin/                 Claude Code plugin: six skills + bin/fleet
 .claude-plugin/         marketplace entry
 examples/               job.toml + brief.md
 llms.txt                short overview for AI tools

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import audit as audit_mod
 from . import board as board_mod
-from . import config, discover, doctor, drain, events, insights, lanes, logs, mesh, probe, queue
+from . import config, discover, doctor, drain, engines, events, insights, lanes, logs, mesh, probe, queue
 from . import init as init_mod
 from .config import ADMIN_KEY, HOSTS, KEYS, RETIRED, ROOT, STATE, TARGETS
 from .place import Needs, place
@@ -103,7 +103,7 @@ def sync_driver(known: dict[str, dict]) -> list[str]:
             }
         )
     if wants_ctx and not docker:
-        notes.append("Docker CLI not found here, so no docker contexts were created. `brew install docker` and rerun.")
+        notes.append("No docker CLI here, so no Docker contexts were created. Install OrbStack (it includes the CLI) or `brew install docker`, then rerun.")
     (STATE / "fleet.json").write_text(
         json.dumps(
             {
@@ -238,7 +238,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
     if not views:
         print("No machines known yet. Run `fleet up`.")
         return 1
-    rows = [("NAME", "UP", "ARCH", "LANES", "MEM FREE", "LOAD", "POWER", "CPU", "DOCKER", "LINK", "TOOLS")]
+    rows = [("NAME", "UP", "ARCH", "LANES", "MEM FREE", "LOAD", "POWER", "CPU", "ORBSTACK", "LINK", "TOOLS")]
     for v in views:
         if not v.get("reachable"):
             rows.append((v["name"], "no", "-", "-", "-", "-", "-", "-", "-", "-", v.get("error", "")[:40]))
@@ -457,7 +457,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
 def cmd_doctor(args: argparse.Namespace) -> int:
     cfg = config.load()
     collected = doctor.collect_workers() if args.collect else None
-    r = doctor.run(cfg, hours=args.hours, fresh=not args.no_probe)
+    r = doctor.run(cfg, hours=args.hours, fresh=not args.no_probe, engines_check=not args.no_engines)
     if collected:
         r["worker_snapshots"] = collected
     if args.bundle:
@@ -585,6 +585,58 @@ def cmd_insights(args: argparse.Namespace) -> int:
     return 0
 
 
+def _engine_line(s: dict) -> str:
+    if not s.get("reachable"):
+        return f"{s['host']:<8} unreachable: {s.get('error', '')[:60]}"
+    d, o = s["desktop"], s["orbstack"]
+    on_desktop = [st for st in s["stacks"] if st["engine"] == "desktop"]
+    return (f"{s['host']:<8} {s['verdict']:<36} context={s['context'] or '-':<14} "
+            f"Docker Desktop: {len(on_desktop)} stack(s), {d['volumes']} vol, {d['images']} img · "
+            f"OrbStack: {'up' if o['running'] else 'down'}" + (f" · migration: {s['phase']}" if s.get("phase") else ""))
+
+
+def cmd_engines(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    host = args.host or config.DRIVER
+    act = args.action
+    if act == "status":
+        hosts = [config.DRIVER] + sorted(mesh.load_known()) if args.all else [host]
+        res = [engines.status(h) for h in hosts]
+        if args.json:
+            _json(res)
+            return 0
+        for s in res:
+            print(_engine_line(s))
+            for st in s.get("stacks", []):
+                if st["engine"] == "desktop":
+                    print(f"    {st['key']:<28} repo={st['repo'] or '-':<18} {st['running']}/{len(st['containers'])} running"
+                          + (f"  {st['working_dir']}" if st["working_dir"] else ""))
+        return 0
+    if act in ("handoff", "resume") and not args.target:
+        print(f"fleet engines {act} needs a repo or compose project name", file=sys.stderr)
+        return 1
+    if act == "plan":
+        out = engines.plan(cfg, host)
+    elif act == "handoff":
+        out = {"stopped": engines.handoff(cfg, host, args.target, args.by), "state": engines.load(host)}
+    elif act == "migrate":
+        out = engines.migrate(cfg, host, force=args.force)
+    elif act == "resume":
+        out = {"resumed": engines.resume(cfg, host, args.target), "state": engines.load(host)}
+    else:
+        out = engines.retire(cfg, host, force=args.force)
+    if args.json:
+        _json(out)
+        return 0
+    state = out.get("state", out)
+    print(f"{host}: migration phase {state.get('phase')}")
+    for k, v in (state.get("stacks") or {}).items():
+        print(f"  {k:<28} {v.get('repo') or '-':<18} {v['status']}" + (f" (by {v['by']})" if v.get("by") else ""))
+    for m in out.get("manual", []):
+        print(f"  manual: {m}")
+    return 0
+
+
 def cmd_rm(args: argparse.Namespace) -> int:
     name = args.name
     known = mesh.load_known()
@@ -654,6 +706,13 @@ def main(argv: list[str] | None = None) -> int:
     dn.add_argument("--limit", type=int)
     dn.add_argument("--watch", action="store_true", help="keep draining until Ctrl-C")
     dn.add_argument("--interval", type=int)
+    en = add("engines", cmd_engines, "Docker Desktop → OrbStack: status, plan, handoff, migrate, resume, retire", True)
+    en.add_argument("action", choices=["status", "plan", "handoff", "migrate", "resume", "retire"])
+    en.add_argument("target", nargs="?", help="repo or compose project (handoff, resume)")
+    en.add_argument("--host", help=f"machine (default: {config.DRIVER}, this Mac)")
+    en.add_argument("--all", action="store_true", help="status for this Mac and every worker")
+    en.add_argument("--by", help="who is handing off (session label)")
+    en.add_argument("--force", action="store_true", help="migrate or retire even with stacks not handed off or resumed")
     ins = add("insights", cmd_insights, "where parallelism is being lost, from the logs", True)
     ins.add_argument("--hours", type=float, default=24 * 7)
     dr = add("doctor", cmd_doctor, "check the driver, workers, lanes and logs; say what to fix", True)
@@ -661,6 +720,7 @@ def main(argv: list[str] | None = None) -> int:
     dr.add_argument("--bundle", action="store_true", help="write a shareable tarball of logs and state (no keys)")
     dr.add_argument("--hours", type=float, default=24 * 7, help="history window (default 168)")
     dr.add_argument("--no-probe", action="store_true", help="use the last probe instead of probing now")
+    dr.add_argument("--no-engines", action="store_true", help="skip the Docker Desktop / OrbStack checks")
     up = add("up", cmd_up, "discover, onboard and provision every online fleet Mac")
     up.add_argument("--only", help="comma-separated short names to provision")
     up.add_argument("--plan", action="store_true", help="discover and write targets, but don't connect")

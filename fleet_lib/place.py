@@ -59,7 +59,7 @@ def _reject(view: dict, needs: Needs, pending: int) -> str | None:
     if not view.get("on_ac", True):
         return "on battery"
     if needs.docker and not view.get("docker"):
-        return "Docker isn't running"
+        return "OrbStack (Docker engine) isn't running"
     missing = [t for t in needs.tools if not view.get("tools", {}).get(t)]
     if missing:
         return f"missing {', '.join(missing)}"

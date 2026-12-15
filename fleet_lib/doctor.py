@@ -97,7 +97,7 @@ def check_driver(cfg: config.Config) -> list[Finding]:
     hosts = [json.loads(p.read_text()) for p in config.HOSTS.glob("*.json")] if config.HOSTS.exists() else []
     if any("orbstack" in (h.get("profile") or {}).get("casks", []) for h in hosts) and not shutil.which("docker"):
         out.append(Finding("info", "driver", "docker cli", "No docker CLI here, so no Docker contexts for workers",
-                           "brew install docker, then `fleet up`"))
+                           "Install OrbStack here (it includes the docker CLI) or `brew install docker`, then `fleet up`"))
     return out
 
 
@@ -160,7 +160,7 @@ def check_hosts(cfg: config.Config, views: list[dict], since: float) -> list[Fin
             for m in prof.get("manual", []):
                 add("info", "manual step", m)
         if "orbstack" in prof_casks and not v.get("docker"):
-            add("warn", "docker", "OrbStack is installed but Docker isn't running", "Open OrbStack once on that Mac")
+            add("warn", "docker", "OrbStack is installed but not running, so there's no Docker engine", "Open OrbStack once on that Mac")
         if (v.get("link") or {}).get("class") == "relay":
             add("info", "link", "Traffic is relayed through Tailscale's servers, not direct",
                 "Put it on the same network or check the firewall; heavy-data jobs won't be placed here")
@@ -227,10 +227,47 @@ def check_lanes(cfg: config.Config, since: float) -> list[Finding]:
     return out
 
 
-def run(cfg: config.Config, hours: float = 24 * 7, fresh: bool = True) -> dict:
+def check_engines(cfg: config.Config, views: list[dict]) -> list[Finding]:
+    """Docker Desktop vs OrbStack on this Mac and every reachable worker."""
+    from . import engines
+    out: list[Finding] = []
+    hosts = [config.DRIVER] + [v["name"] for v in views if v.get("reachable")]
+    for s in remote.parallel(engines.status, hosts):
+        if not s.get("reachable"):
+            continue
+        h = s["host"]
+        flag = f" --host {h}" if h != config.DRIVER else ""
+        phase = s.get("phase")
+        state = engines.load(h)
+        if s["verdict"] == "both engines running":
+            fix = (f"fleet engines retire{flag}" if phase == "migrated"
+                   else f"fleet engines plan{flag}, then each repo hands off, then `fleet engines migrate{flag}`")
+            out.append(Finding("warn", "engines", "two docker engines", "Docker Desktop and OrbStack are both running; "
+                               "they split containers and memory between them", fix, h))
+        elif s["verdict"] == "docker desktop only":
+            out.append(Finding("info", "engines", "docker desktop", "Still on Docker Desktop",
+                               f"Install OrbStack, then `fleet engines plan{flag}`", h))
+        if s["orbstack"]["running"] and s.get("context") == engines.DESKTOP_CTX:
+            out.append(Finding("warn", "engines", "docker context", "docker commands still go to Docker Desktop (context desktop-linux)",
+                               "docker context use orbstack" + (f" (on {h})" if h != config.DRIVER else ""), h))
+        pending = [v.get("repo") or k for k, v in state.get("stacks", {}).items() if v["status"] == "pending"]
+        if state.get("phase") in ("handoff", "ready") and pending:
+            out.append(Finding("info", "engines", "migration waiting", f"Waiting on handoff from {', '.join(pending)}",
+                               "In each of those repos: `fleet engines handoff <repo>` at a safe point", h))
+        unresumed = [v.get("repo") or k for k, v in state.get("stacks", {}).items()
+                     if state.get("phase") == "migrated" and v.get("was_running") and v["status"] != "resumed"]
+        if unresumed:
+            out.append(Finding("info", "engines", "resume on orbstack", f"Not restarted on OrbStack yet: {', '.join(unresumed)}",
+                               "In each of those repos: `fleet engines resume <repo>`", h))
+    return out
+
+
+def run(cfg: config.Config, hours: float = 24 * 7, fresh: bool = True, engines_check: bool = True) -> dict:
     since = time.time() - hours * 3600
     views = probe.probe_all(cfg) if fresh else (probe.cached(cfg, 10**9) or [])
     findings = check_driver(cfg) + check_notify(cfg, since) + check_hosts(cfg, views, since) + check_lanes(cfg, since)
+    if engines_check:
+        findings += check_engines(cfg, views)
     findings.sort(key=lambda f: (SEVERITY[f.severity], f.host or "", f.check))
     counts = {s: sum(f.severity == s for f in findings) for s in SEVERITY}
     report = {"ts": int(time.time()), "window_hours": hours, "counts": counts,

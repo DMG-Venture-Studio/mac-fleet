@@ -42,6 +42,7 @@ description: Diagnose mac-fleet problems from checks and locally collected logs,
 | Mac never chosen | On battery, Docker down, no free lanes, missing tool, or a relayed link for heavy jobs | `fleet place <job> --json` → `rejected` |
 | Mac unreachable | Asleep, Tailscale off, or Remote Login off | `tailscale status` on the driver |
 | cmux not updating | No watcher running, or cmux calls failing | the `watcher` and `cmux calls failing` findings |
+| Containers "missing" or the wrong engine answers | Docker Desktop and OrbStack both running, or the context still on `desktop-linux` | the `two docker engines` and `docker context` findings; use the `fleet-orbstack` skill |
 
 ## Slow rather than broken
 

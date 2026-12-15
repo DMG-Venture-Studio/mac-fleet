@@ -171,7 +171,7 @@ def analyze(cfg: config.Config, hours: float = 24 * 7) -> list[dict]:
         out.append(Insight(f"rejected-{host}-{re.sub(r'[^a-z]+', '-', why.lower())[:30]}", "warn",
                            f"{host} keeps being skipped: {why}",
                            f"{n} placement decisions skipped {host} for this reason",
-                           {"on battery": f"Plug {host} in.", "Docker isn't running": f"Open OrbStack on {host}."}.get(
+                           {"on battery": f"Plug {host} in.", "OrbStack (Docker engine) isn't running": f"Open OrbStack on {host}."}.get(
                                why, f"Fix it on {host} (see `fleet doctor`), or stop requiring it in those jobs."), n))
     held = Counter(d["held"].split(" (")[0] for d in decisions if d.get("held"))
     overlap_holds = sum(n for k, n in held.items() if k.startswith("overlaps"))

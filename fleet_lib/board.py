@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import time
 
-from . import config, insights, lanes, local, probe, queue
+from . import config, engines, insights, lanes, local, probe, queue
 
 
 def snapshot(cfg: config.Config, fresh: bool = False, with_insights: bool = True, reconcile: bool = True) -> dict:
@@ -70,6 +70,13 @@ def snapshot(cfg: config.Config, fresh: bool = False, with_insights: bool = True
                    "approved": sum(p["state"] == "approved" for p in props),
                    "proposed": sum(p["state"] == "proposed" for p in props),
                    "sessions_here": sum(n for r, n in driver["sessions_by_repo"].items() if r != "(no repo)")},
+        "engines": [
+            {"host": e["host"], "phase": e.get("phase"),
+             "waiting_handoff": [v.get("repo") or k for k, v in e.get("stacks", {}).items() if v["status"] == "pending"],
+             "waiting_resume": [v.get("repo") or k for k, v in e.get("stacks", {}).items()
+                                if e.get("phase") in ("migrated", "retired") and v["status"] != "resumed" and v.get("was_running")]}
+            for e in engines.all_states() if e.get("phase") != "retired"
+        ],
         "auto_drain": cfg.auto_drain,
         "watcher": lanes.watcher_alive(),
         "insights": insights.analyze(cfg, 24)[:5] if with_insights else [],

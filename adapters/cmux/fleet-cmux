@@ -156,8 +156,21 @@ def _target(ws: dict) -> list[str]:
     return ["--workspace", t] if t else []
 
 
+ENGINE_NOTIFY = {
+    "engine.planned": "OrbStack move planned: hand off your stacks",
+    "engine.ready": "Every stack handed off: ready to migrate",
+    "engine.migrated": "Moved to OrbStack: resume your stacks",
+    "engine.retired": "Docker Desktop retired",
+}
+
+
 def handle(ev: dict) -> None:
-    t, lane, host = ev["type"], ev["lane"], ev.get("host") or ev["lane"].get("host")
+    t = ev["type"]
+    if t.startswith("engine."):  # machine-wide, not tied to a lane workspace
+        if t in ENGINE_NOTIFY:
+            call("notify", "--title", ENGINE_NOTIFY[t], "--subtitle", ev.get("host") or "", "--body", ev.get("text", ""))
+        return
+    lane, host = ev["lane"], ev.get("host") or ev["lane"].get("host")
     m = load_map()
     ws = m["lanes"].get(lane["id"])
     if t == "lane.dispatched" and ws is None:
