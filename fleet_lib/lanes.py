@@ -1,0 +1,335 @@
+"""Lanes: hand a job to a worker, track it with a lease, bring the result back as a git branch.
+
+Brief out: the job's committed repo state is pushed to the worker, the command and
+optional brief go over as a small payload, and the worker runs it in tmux.
+Artifact back: the worker commits into lane/<id>; `fleet collect` fetches that branch.
+Waiting is a lease file on disk, never a held connection. If a worker vanishes past
+the lease, the lane is marked lost and the caller decides what to do next.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tarfile
+import time
+import tomllib
+from datetime import datetime
+from pathlib import Path
+
+from . import config, events, logs, remote
+
+ACTIVE = {"dispatched", "starting", "running"}
+TERMINAL = {"done", "failed", "stopped", "lost"}
+
+
+class LaneError(Exception):
+    pass
+
+
+# ---------- job spec ----------
+
+def load_job(path: str | Path) -> dict:
+    p = Path(path).expanduser().resolve()
+    job = tomllib.loads(p.read_text())
+    if not job.get("command"):
+        raise LaneError(f"{p}: `command` is required")
+    if job.get("brief"):
+        brief = (p.parent / job["brief"]).expanduser()
+        if not brief.exists():
+            raise LaneError(f"{p}: brief file {brief} not found")
+        job["brief"] = str(brief.resolve())
+    if job.get("repo"):
+        job["repo"] = str((p.parent / job["repo"]).expanduser().resolve())
+    return job
+
+
+# ---------- leases ----------
+
+def new_id() -> str:
+    return f"{datetime.now():%m%d}-{secrets.token_hex(2)}"
+
+
+def _path(lane_id: str) -> Path:
+    return config.LANES / f"{lane_id}.json"
+
+
+def get(lane_id: str) -> dict:
+    p = _path(lane_id)
+    if not p.exists():
+        raise LaneError(f"no lane {lane_id}")
+    return json.loads(p.read_text())
+
+
+def save(lease: dict) -> None:
+    config.LANES.mkdir(parents=True, exist_ok=True)
+    lease["updated"] = events.now_iso()
+    tmp = _path(lease["id"]).with_suffix(".tmp")
+    tmp.write_text(json.dumps(lease, indent=2) + "\n")
+    tmp.replace(_path(lease["id"]))
+
+
+def all_leases() -> list[dict]:
+    if not config.LANES.exists():
+        return []
+    return sorted((json.loads(p.read_text()) for p in config.LANES.glob("*.json")), key=lambda x: x["created_ts"])
+
+
+def pending_by_host(since_ts: float) -> dict[str, int]:
+    """Lanes started after the last probe, which that probe couldn't have counted."""
+    out: dict[str, int] = {}
+    for lease in all_leases():
+        if lease["state"] in ACTIVE and lease["created_ts"] > since_ts:
+            out[lease["host"]] = out.get(lease["host"], 0) + 1
+    return out
+
+
+# ---------- git helpers (driver side) ----------
+
+def _git(repo: str, *args: str, check: bool = True) -> str:
+    res = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    if check and res.returncode != 0:
+        raise LaneError(f"git {' '.join(args)}: {res.stderr.strip()}")
+    return res.stdout.strip()
+
+
+def repo_info(path: str | None) -> tuple[str, str]:
+    root = _git(path or os.getcwd(), "rev-parse", "--show-toplevel")
+    name = re.sub(r"[^A-Za-z0-9._-]", "-", Path(root).name)
+    return root, name
+
+
+def _payload(command: str, brief: str | None) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        def add(name: str, data: bytes) -> None:
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.mtime = len(data), 0o644, int(time.time())
+            tar.addfile(info, io.BytesIO(data))
+        add("cmd.sh", (command.rstrip() + "\n").encode())
+        if brief:
+            add("BRIEF.md", Path(brief).read_bytes())
+    return buf.getvalue()
+
+
+def _check(res: subprocess.CompletedProcess, what: str) -> str:
+    if res.returncode != 0:
+        msg = (res.stderr or b"").decode(errors="replace").strip() or (res.stdout or b"").decode(errors="replace").strip()
+        raise LaneError(f"{what}: {msg or f'exit {res.returncode}'}")
+    return (res.stdout or b"").decode(errors="replace").strip()
+
+
+# ---------- operations ----------
+
+def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id: str | None = None) -> dict:
+    if os.environ.get("FLEET_LANE"):
+        raise LaneError("this is already a lane; lanes don't start lanes (hand the work back to the driver instead)")
+    lane_id = lane_id or job.get("id") or new_id()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", lane_id):
+        raise LaneError(f"bad lane id {lane_id!r}")
+    if _path(lane_id).exists():
+        raise LaneError(f"lane {lane_id} already exists")
+    repo, name = repo_info(job.get("repo"))
+    ref = job.get("ref", "HEAD")
+    sha = _git(repo, "rev-parse", f"{ref}^{{commit}}")
+    dirty = bool(_git(repo, "status", "--porcelain"))
+    branch = job.get("branch") or f"lane/{lane_id}"
+
+    _check(remote.run(host, [config.LANE_BIN, "prepare", name]), f"{host}: prepare {name}")
+    push = subprocess.run(
+        ["git", "-C", repo, "push", "--quiet", "--force", remote.repo_url(host, name), f"{sha}:refs/fleet/base/{lane_id}"],
+        capture_output=True, text=True,
+    )
+    if push.returncode != 0:
+        raise LaneError(f"push to {host}: {push.stderr.strip()}")
+    _check(
+        remote.run(host, [config.LANE_BIN, "start", lane_id, name, f"refs/fleet/base/{lane_id}", branch],
+                   stdin=_payload(job["command"], job.get("brief"))),
+        f"{host}: start lane",
+    )
+    now = time.time()
+    lease = {
+        "id": lane_id,
+        "title": job.get("title") or job["command"][:60],
+        "host": host,
+        "state": "starting",
+        "created": events.now_iso(),
+        "created_ts": now,
+        "lease_until": now + cfg.lease_ttl_min * 60,
+        "repo_path": repo,
+        "repo_name": name,
+        "base_sha": sha,
+        "branch": branch,
+        "command": job["command"],
+        "brief": bool(job.get("brief")),
+        "needs": job.get("needs", {}),
+        "placement": reason,
+        "dirty_at_dispatch": dirty,
+    }
+    save(lease)
+    events.emit(cfg, "lane.dispatched", lease, f"lane {lane_id} → {host}: {lease['title']}")
+    return lease
+
+
+def _parse_status(text: str) -> dict[str, dict]:
+    rows = {}
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            parts += [""] * (6 - len(parts))
+            rows[parts[0]] = {"state": parts[1], "rc": parts[2], "started": parts[3], "ended": parts[4], "branch": parts[5]}
+    return rows
+
+
+def _transition(cfg: config.Config, lease: dict, state: str, note: str = "") -> dict:
+    lease["state"] = state
+    rc = f" rc={lease['rc']}" if lease.get("rc") not in (None, "") else ""
+    text = f"lane {lease['id']} {state} on {lease['host']}{rc}: {lease['title']}" + (f" ({note})" if note else "")
+    save(lease)
+    return events.emit(cfg, f"lane.{state}", lease, text)
+
+
+def reconcile(cfg: config.Config) -> list[dict]:
+    """Ask each host about its active lanes, renew leases, emit an event per state change."""
+    changes: list[dict] = []
+    active = [lease for lease in all_leases() if lease["state"] in ACTIVE]
+    by_host: dict[str, list[dict]] = {}
+    for lease in active:
+        by_host.setdefault(lease["host"], []).append(lease)
+
+    def ask(host: str):
+        try:
+            return host, remote.run(host, [config.LANE_BIN, "status"], timeout=15)
+        except subprocess.TimeoutExpired:
+            return host, None
+
+    now = time.time()
+    for host, res in remote.parallel(ask, by_host):
+        if res is None or res.returncode != 0:
+            for lease in by_host[host]:
+                if now > lease["lease_until"]:
+                    changes.append(_transition(cfg, lease, "lost", f"{host} unreachable past the lease"))
+            continue
+        rows = _parse_status(res.stdout.decode(errors="replace"))
+        for lease in by_host[host]:
+            row = rows.get(lease["id"])
+            if not row:
+                changes.append(_transition(cfg, lease, "lost", "lane missing on host"))
+                continue
+            lease.update(rc=row["rc"], started=row["started"], ended=row["ended"])
+            lease["lease_until"] = now + cfg.lease_ttl_min * 60
+            state = "lost" if row["state"] == "dead" else row["state"]
+            if state != lease["state"]:
+                if state in ("done", "failed", "stopped"):
+                    _pull_log(lease)
+                note = "session ended without a result (reboot or crash?)" if row["state"] == "dead" else ""
+                changes.append(_transition(cfg, lease, state, note))
+            else:
+                save(lease)
+    return changes
+
+
+def _pull_log(lease: dict) -> None:
+    """Keep a local copy of the lane's output so doctor can read it later, even if the worker is gone."""
+    try:
+        res = remote.run(lease["host"], [config.LANE_BIN, "log", lease["id"], "100000"], timeout=30)
+        if res.returncode == 0:
+            path = logs.save_lane_log(lease["id"], res.stdout.decode(errors="replace"))
+            lease["log"] = str(path)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def collect(cfg: config.Config, lane_id: str, clean: bool = False) -> dict:
+    lease = get(lane_id)
+    url = remote.repo_url(lease["host"], lease["repo_name"])
+    b = lease["branch"]
+    fetch = subprocess.run(["git", "-C", lease["repo_path"], "fetch", "--quiet", url, f"+refs/heads/{b}:refs/heads/{b}"],
+                           capture_output=True, text=True)
+    if fetch.returncode != 0:
+        raise LaneError(f"fetch from {lease['host']}: {fetch.stderr.strip()}")
+    rng = f"{lease['base_sha']}..{b}"
+    commits = _git(lease["repo_path"], "log", "--oneline", rng).splitlines()
+    stat = _git(lease["repo_path"], "diff", "--shortstat", rng)
+    result = {"id": lane_id, "branch": b, "repo": lease["repo_path"], "commits": commits, "diffstat": stat,
+              "state": lease["state"], "review": f"git -C {lease['repo_path']} diff {rng}"}
+    if lease["state"] in TERMINAL:
+        lease["outcome"] = lease["state"]
+        lease["collected"] = events.now_iso()
+        _transition(cfg, lease, "collected", f"{len(commits)} commit(s), {stat or 'no changes'}")
+        if clean:
+            _check(remote.run(lease["host"], [config.LANE_BIN, "clean", lane_id]), f"{lease['host']}: clean")
+    return result
+
+
+def stop(cfg: config.Config, lane_id: str) -> dict:
+    lease = get(lane_id)
+    _check(remote.run(lease["host"], [config.LANE_BIN, "stop", lane_id], timeout=20), f"{lease['host']}: stop")
+    reconcile(cfg)
+    return get(lane_id)
+
+
+def lane_log(lane_id: str, lines: int = 200) -> str:
+    """Live output from the worker; falls back to the local copy if the worker can't be reached."""
+    lease = get(lane_id)
+    try:
+        res = remote.run(lease["host"], [config.LANE_BIN, "log", lane_id, str(lines)], timeout=20)
+        if res.returncode == 0:
+            return res.stdout.decode(errors="replace").strip()
+    except subprocess.TimeoutExpired:
+        pass
+    local = config.LANE_LOGS / f"{lane_id}.log"
+    if local.exists():
+        return "\n".join(local.read_text().splitlines()[-lines:]) + f"\n[local copy: {local}]"
+    raise LaneError(f"{lease['host']} unreachable and no local copy of lane {lane_id}'s log")
+
+
+def attach(lane_id: str) -> int:
+    lease = get(lane_id)
+    return remote.interactive(lease["host"], [config.LANE_BIN, "attach", lane_id])
+
+
+# ---------- watcher ----------
+
+def watcher_alive() -> bool:
+    try:
+        os.kill(int(config.WATCH_PID.read_text()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def ensure_watcher() -> None:
+    """Start a background `fleet watch` if none is running. It exits once no lanes are active."""
+    if os.environ.get("FLEET_NO_WATCH") or watcher_alive():
+        return
+    config.LOGS.mkdir(parents=True, exist_ok=True)
+    log = config.WATCH_LOG.open("a")
+    subprocess.Popen(
+        [sys.executable, "-m", "fleet_lib", "watch"],
+        cwd=config.ROOT, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True,
+        env={**os.environ, "PYTHONPATH": str(config.ROOT)},
+    )
+
+
+def watch(cfg: config.Config, forever: bool = False, interval: int | None = None, out=print) -> None:
+    config.WATCH_PID.parent.mkdir(parents=True, exist_ok=True)
+    config.WATCH_PID.write_text(str(os.getpid()))
+    try:
+        while True:
+            for ev in reconcile(cfg):
+                out(f"{ev['ts']} {ev['text']}")
+            if not forever and not any(lease["state"] in ACTIVE for lease in all_leases()):
+                return
+            time.sleep(interval or cfg.watch_interval_s)
+    finally:
+        try:
+            if config.WATCH_PID.read_text() == str(os.getpid()):
+                config.WATCH_PID.unlink()
+        except OSError:
+            pass

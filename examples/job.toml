@@ -1,0 +1,19 @@
+# fleet run examples/job.toml   (from inside the repo you want worked on)
+title = "Stream the CSV export instead of buffering it"
+
+# Any command. It runs in a fresh worktree of your repo's last commit, in a login shell.
+# $FLEET_BRIEF points at the brief below; $FLEET_LANE is the lane id.
+command = 'claude -p "$(cat "$FLEET_BRIEF")" --permission-mode acceptEdits'
+brief = "brief.md"            # optional, relative to this file
+
+# repo = "../my-app"          # default: the git repo you run fleet from
+# ref = "main"                # default: HEAD
+# branch = "lane/csv-stream"  # default: lane/<id>
+
+[needs]
+ram_gb = 6                    # free memory the job needs
+tools = ["claude"]            # binaries that must exist on the worker
+docker = false
+arch = "any"                  # any | x86_64 | arm64
+data = "light"                # heavy = never over a relayed (DERP) link
+est_min = 40                  # under local_below_min it stays on this machine

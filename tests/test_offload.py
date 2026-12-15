@@ -1,0 +1,306 @@
+"""Probe parsing, placement, the real lane runner end to end, events, the cmux adapter, the plugin."""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from fleet_lib import config, events, lanes, mesh
+from fleet_lib.place import Needs, place
+from fleet_lib.probe import classify_ping, parse_probe
+from fleet_lib import specs as sp
+
+ROOT = Path(__file__).resolve().parent.parent
+needs_tmux = pytest.mark.skipif(not shutil.which("tmux"), reason="tmux not installed")
+
+
+def view(name="i9a", **kw):
+    v = {
+        "name": name, "provisioned": True, "reachable": True, "lane_runner": True, "arch": "x86_64",
+        "on_ac": True, "docker": True, "tools": {"claude": True, "git": True}, "lanes_capacity": 14,
+        "lanes_running": 2, "mem_total_gb": 64, "mem_free_pct": 60, "load1": 1.0, "cpus": 16,
+        "cpu_speed_limit": 100, "repos": [], "link": {"class": "lan", "ms": 1.0},
+    }
+    v.update(kw)
+    return v
+
+
+# ---------- probe parsing ----------
+
+def test_parse_probe_macos_output():
+    text = "ts=1700000000\narch=x86_64\ncpus=16\nmem_bytes=68719476736\nmem_free_pct=54\nload1=2.31\non_ac=1\n" \
+           "cpu_speed_limit=72\ndisk_free_kb=262144000\ndocker=1\nlane_runner=1\nlanes_running=3\n" \
+           "repos=web-app,data-pipeline\ntool_claude=1\ntool_codex=0\n"
+    p = parse_probe(text, ["claude", "codex"])
+    assert p["mem_total_gb"] == 64 and p["mem_free_pct"] == 54 and p["cpu_speed_limit"] == 72
+    assert p["repos"] == ["web-app", "data-pipeline"] and p["tools"] == {"claude": True, "codex": False}
+
+
+@pytest.mark.parametrize("out,cls,ms", [
+    ("pong from fleet-i9a (100.64.0.11) via 192.168.1.23:41641 in 2ms", "lan", 2.0),
+    ("pong from fleet-i9a (100.64.0.11) via 73.12.4.9:41641 in 18ms", "direct", 18.0),
+    ("pong from fleet-i9a (100.64.0.11) via DERP(ord) in 41ms", "relay", 41.0),
+    ("pong from fleet-i9a (100.64.0.11) via [fd00::5]:41641 in 3ms", "direct", 3.0),
+    ("no reply", "unknown", None),
+])
+def test_classify_ping(out, cls, ms):
+    assert classify_ping(out) == {"class": cls, "ms": ms}
+
+
+# ---------- placement ----------
+
+def test_place_prefers_free_lanes_and_explains():
+    d = place(Needs(ram_gb=4, tools=["claude"]), [view("i9a", lanes_running=10), view("i9b", lanes_running=1)])
+    assert d.host == "i9b"
+    assert "13/14 lanes free" in d.reason
+    assert [r["host"] for r in d.ranked] == ["i9b", "i9a"]
+
+
+def test_place_rejections_say_why():
+    views = [
+        view("bat", on_ac=False),
+        view("arm", arch="arm64"),
+        view("nodock", docker=False),
+        view("full", lanes_running=14),
+        view("tight", mem_free_pct=5),
+        view("relay", link={"class": "relay", "ms": 40}),
+        view("noclaude", tools={"claude": False}),
+        view("down", reachable=False, error="timeout"),
+        view("new", provisioned=False),
+    ]
+    d = place(Needs(ram_gb=8, docker=True, arch="x86_64", tools=["claude"], data="heavy"), views)
+    assert d.host is None
+    r = d.rejected
+    assert r["bat"] == "on battery" and "arch is arm64" in r["arm"] and "Docker" in r["nodock"]
+    assert "no free lanes" in r["full"] and "GB free" in r["tight"] and "relayed" in r["relay"]
+    assert "missing claude" in r["noclaude"] and "unreachable" in r["down"] and "not provisioned" in r["new"]
+
+
+def test_place_counts_pending_lanes():
+    d = place(Needs(), [view("i9a", lanes_capacity=3, lanes_running=2)], pending={"i9a": 1})
+    assert d.host is None and "1 starting" in d.rejected["i9a"]
+
+
+def test_place_short_and_interactive_stay_local():
+    assert place(Needs(est_min=1), [view()]).host == "local"
+    assert place(Needs(interactive=True), [view()]).host == "local"
+    assert place(Needs(est_min=30), [view()]).host == "i9a"
+
+
+def test_warm_repo_and_throttle_affect_score():
+    d = place(Needs(repo="web-app"), [view("cold"), view("warm", repos=["web-app"])])
+    assert d.host == "warm" and "repo warm" in d.reason
+    d = place(Needs(), [view("hot", cpu_speed_limit=40), view("cool")])
+    assert d.host == "cool"
+
+
+def test_needs_validation():
+    with pytest.raises(ValueError):
+        Needs.from_dict({"ram": 4})
+    with pytest.raises(ValueError):
+        Needs.from_dict({"arch": "ppc"})
+
+
+def test_env_file_matches_bootstrap():
+    boot = (ROOT / "bootstrap.sh").read_text()
+    heredoc = re.search(r"<<'EOF'\n(.*?)\nEOF\n", boot, re.S).group(1) + "\n"
+    assert heredoc == sp.ENV_FILE
+
+
+# ---------- lanes end to end on the real runner (local transport) ----------
+
+@pytest.fixture
+def worker(tmp_path, monkeypatch):
+    hosts = tmp_path / "hosts"
+    monkeypatch.setenv("FLEET_TRANSPORT", "local")
+    monkeypatch.setenv("FLEET_FAKE_HOME", str(hosts))
+    monkeypatch.setenv("FLEET_NO_WATCH", "1")
+    monkeypatch.setenv("FLEET_NOTIFY", "0")
+    for d in (config.LANES, config.HOSTS):
+        shutil.rmtree(d, ignore_errors=True)
+    bin_dir = hosts / "w1" / ".fleet" / "bin"
+    bin_dir.mkdir(parents=True)
+    shutil.copy(ROOT / "worker" / "lane", bin_dir / "lane")
+    mesh.save_known({"w1": {"hostname": "fleet-w1", "ip": "100.64.0.21", "user": "me"}})
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for k, v in (("user.email", "t@t"), ("user.name", "t")):
+        subprocess.run(["git", "-C", str(repo), "config", k, v], check=True)
+    (repo / "a.txt").write_text("base\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    yield repo
+    subprocess.run(["tmux", "kill-server"], capture_output=True)
+
+
+def _wait(cfg, lane_id, states, timeout=15):
+    end = time.time() + timeout
+    while time.time() < end:
+        lanes.reconcile(cfg)
+        lease = lanes.get(lane_id)
+        if lease["state"] in states:
+            return lease
+        time.sleep(0.3)
+    raise AssertionError(f"lane {lane_id} stuck in {lanes.get(lane_id)['state']}")
+
+
+@needs_tmux
+def test_lane_done_then_collect(worker, tmp_path):
+    cfg = config.load()
+    brief = tmp_path / "b.md"
+    brief.write_text("make out.txt")
+    job = {"title": "t", "repo": str(worker), "brief": str(brief),
+           "command": 'cp "$FLEET_BRIEF" out.txt && git add out.txt && git commit -qm "lane work" && echo "lane=$FLEET_LANE"'}
+    lease = lanes.dispatch(cfg, job, "w1", "test", "e1")
+    assert lease["branch"] == "lane/e1" and lease["state"] == "starting"
+    done = _wait(cfg, "e1", {"done"})
+    assert done["rc"] == "0"
+    assert "lane=e1" in lanes.lane_log("e1")
+    assert (config.LANE_LOGS / "e1.log").exists()  # pulled locally when the lane ended
+    res = lanes.collect(cfg, "e1", clean=True)
+    assert len(res["commits"]) == 1 and "lane work" in res["commits"][0]
+    shown = subprocess.run(["git", "-C", str(worker), "show", "lane/e1:out.txt"], capture_output=True, text=True).stdout
+    assert shown == "make out.txt"
+    assert lanes.get("e1")["state"] == "collected" and lanes.get("e1")["outcome"] == "done"
+    types = [e["type"] for e in events.tail(10) if e["lane"]["id"] == "e1"]
+    assert types[0] == "lane.dispatched" and "lane.done" in types and types[-1] == "lane.collected"
+
+
+@needs_tmux
+def test_failed_lane_keeps_uncommitted_work(worker):
+    cfg = config.load()
+    lanes.dispatch(cfg, {"repo": str(worker), "command": "echo partial > wip.txt; exit 7"}, "w1", "", "e2")
+    lease = _wait(cfg, "e2", {"failed"})
+    assert lease["rc"] == "7"
+    res = lanes.collect(cfg, "e2")
+    assert any("uncommitted changes at exit (rc=7)" in c for c in res["commits"])
+
+
+@needs_tmux
+def test_stop_and_lost(worker):
+    cfg = config.load()
+    lanes.dispatch(cfg, {"repo": str(worker), "command": "sleep 60"}, "w1", "", "e3")
+    _wait(cfg, "e3", {"running"})
+    assert lanes.stop(cfg, "e3")["state"] == "stopped"
+
+    lanes.dispatch(cfg, {"repo": str(worker), "command": "sleep 60"}, "w1", "", "e4")
+    _wait(cfg, "e4", {"running"})
+    subprocess.run(["tmux", "kill-session", "-t", "lane-e4"], check=True)  # simulate a reboot
+    assert _wait(cfg, "e4", {"lost"})["state"] == "lost"
+
+
+@needs_tmux
+def test_lanes_cannot_start_lanes(worker, monkeypatch):
+    monkeypatch.setenv("FLEET_LANE", "outer")
+    with pytest.raises(lanes.LaneError, match="lanes don't start lanes"):
+        lanes.dispatch(config.load(), {"repo": str(worker), "command": "true"}, "w1")
+
+
+def test_unreachable_host_lost_only_after_lease(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLEET_NOTIFY", "0")
+    shutil.rmtree(config.LANES, ignore_errors=True)
+    cfg = config.load()
+    base = {"title": "x", "host": "ghost", "repo_path": str(tmp_path), "repo_name": "r", "base_sha": "0",
+            "branch": "lane/g", "command": "true", "created": "", "created_ts": time.time()}
+    lanes.save({**base, "id": "g1", "state": "running", "lease_until": time.time() + 600})
+    lanes.save({**base, "id": "g2", "state": "running", "lease_until": time.time() - 1})
+    monkeypatch.setattr(lanes.remote, "run", lambda *a, **k: subprocess.CompletedProcess([], 255, b"", b"no route"))
+    lanes.reconcile(cfg)
+    assert lanes.get("g1")["state"] == "running" and lanes.get("g2")["state"] == "lost"
+
+
+# ---------- events and notifiers ----------
+
+def test_failing_notifier_never_breaks_the_core(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLEET_NOTIFY", raising=False)
+    bad = tmp_path / "bad"
+    bad.write_text("#!/bin/sh\necho boom >&2\nexit 9\n")
+    bad.chmod(0o755)
+    cfg = config.load()
+    cfg.notify = [str(bad)]
+    ev = events.emit(cfg, "lane.done", {"id": "n1", "host": "h", "title": "t"}, "lane n1 done")
+    assert ev["type"] == "lane.done"
+    assert "boom" in config.NOTIFY_LOG.read_text()
+
+
+FAKE_CMUX = r"""#!/bin/sh
+echo "$@" >> "$CALLS"
+case "$*" in
+  *"new-workspace"*"--focus false"*) [ -n "$NO_FOCUS" ] && { echo "unknown flag --focus" >&2; exit 2; }
+     echo '{"workspace":{"ref":"workspace:7","id":"11111111-2222-3333-4444-555555555555"}}' ;;
+  *new-workspace*) echo '{"workspace":{"ref":"workspace:7","id":"11111111-2222-3333-4444-555555555555"}}' ;;
+  *current-workspace*) echo '{"workspace":{"id":"99999999-8888-7777-6666-555555555555"}}' ;;
+  *"workspace.group.list"*) echo '{"groups":[]}' ;;
+  *"workspace.group.create"*) echo '{"group":{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","name":"fleet · i9a"}}' ;;
+  *) echo OK ;;
+esac
+"""
+
+
+@pytest.mark.parametrize("no_focus", [False, True])
+def test_cmux_adapter_groups_lane_workspaces(tmp_path, no_focus):
+    fake = tmp_path / "cmux"
+    fake.write_text(FAKE_CMUX)
+    fake.chmod(0o755)
+    calls = tmp_path / "calls"
+    env = {**os.environ, "CMUX_BIN": str(fake), "CALLS": str(calls), "FLEET_STATE": str(tmp_path / "state"),
+           "FLEET_BIN": "/x/fleet", "NO_FOCUS": "1" if no_focus else ""}
+    adapter = ROOT / "adapters" / "cmux" / "fleet-cmux"
+    lane = {"id": "1215-ab12", "host": "i9a", "title": "Stream export", "repo_path": str(tmp_path), "rc": ""}
+    for t in ("lane.dispatched", "lane.running", "lane.done"):
+        ev = {"v": 1, "type": t, "host": "i9a", "text": f"{t}", "lane": {**lane, "rc": "0" if t == "lane.done" else ""}}
+        subprocess.run([sys.executable, str(adapter)], input=json.dumps(ev).encode(), env=env, check=True)
+    log = calls.read_text().splitlines()
+    ws = [line for line in log if "new-workspace" in line]
+    assert "--command /x/fleet attach 1215-ab12" in ws[-1] and "⇢ i9a · Stream export" in ws[-1]
+    assert ("--focus false" in ws[0]) and (len(ws) == (2 if no_focus else 1))
+    create = next(i for i, line in enumerate(log) if "workspace.group.create" in line)
+    assert "fleet · i9a" in log[create]
+    assert any("workspace.group.remove" in line and "99999999" in line for line in log[create:])
+    assert any("workspace.group.add" in line and "11111111" in line for line in log)
+    pills = [line for line in log if line.startswith("set-status fleet")]
+    assert pills[0].startswith("set-status fleet starting on i9a") and "--workspace workspace:7" in pills[0]
+    assert pills[1].startswith("set-status fleet running on i9a")
+    assert pills[2].startswith("set-status fleet done · i9a") and "#30D158" in pills[2]
+    assert any(line.startswith("log --level success") for line in log)
+    assert any(line.startswith("notify --title Lane 1215-ab12 done") for line in log)
+
+
+def test_cmux_adapter_is_silent_without_cmux(tmp_path):
+    adapter = ROOT / "adapters" / "cmux" / "fleet-cmux"
+    env = {**os.environ, "CMUX_BIN": "/nonexistent", "PATH": "/usr/bin:/bin", "FLEET_STATE": str(tmp_path)}
+    res = subprocess.run([sys.executable, str(adapter)], input=b"{}", env=env, capture_output=True)
+    assert res.returncode == 0 and not res.stdout
+
+
+# ---------- plugin ----------
+
+def test_plugin_layout():
+    market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
+    entry = market["plugins"][0]
+    plugin = ROOT / entry["source"]
+    manifest = json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())
+    assert manifest["name"] == entry["name"] == "fleet"
+    assert os.access(plugin / "bin" / "fleet", os.X_OK)
+    assert sorted(d.name for d in (plugin / "skills").iterdir()) == ["fleet-audit", "fleet-doctor", "fleet-init", "fleet-offload"]
+    for skill in ("fleet-init", "fleet-audit", "fleet-offload", "fleet-doctor"):
+        text = (plugin / "skills" / skill / "SKILL.md").read_text()
+        front = re.match(r"---\n(.*?)\n---\n", text, re.S).group(1)
+        assert f"name: {skill}" in front and "description: " in front
+        # every fleet subcommand a skill mentions must exist
+        for cmd in set(re.findall(r"`fleet ([a-z]+)", text)):
+            assert cmd in {"init", "audit", "doctor", "ls", "probe", "events", "up", "rm", "place", "run", "lanes", "logs",
+                           "collect", "stop", "attach"}, cmd
+
+
+def test_cli_help_lists_every_skill_command():
+    out = subprocess.run([sys.executable, "-m", "fleet_lib", "--help"], cwd=ROOT, capture_output=True, text=True).stdout
+    for cmd in ("init", "audit", "doctor", "up", "ls", "rm", "probe", "place", "run", "lanes", "watch", "collect", "stop",
+                "attach", "logs", "events"):
+        assert cmd in out

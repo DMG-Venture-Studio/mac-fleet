@@ -1,0 +1,13 @@
+name: test
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq tmux shellcheck
+      - run: shellcheck bootstrap.sh fleet worker/lane plugin/bin/fleet
+      - run: uv run --group dev pytest -q

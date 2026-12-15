@@ -1,0 +1,183 @@
+#!/bin/bash
+# fleet lane runner. `fleet up` installs it on every worker at ~/.fleet/bin/lane.
+# The driver calls it over SSH; you can also run it by hand on the worker.
+# Bash 3.2 compatible (the version macOS ships).
+#
+#   lane prepare <repo>                      create ~/.fleet/repos/<repo>.git if missing
+#   lane start <id> <repo> <base-ref> <branch>   payload tar.gz on stdin (cmd.sh, optional BRIEF.md)
+#   lane status [id]                         TSV: id state rc started ended branch
+#   lane stop <id>
+#   lane log <id> [lines]
+#   lane attach <id>                         live tmux session, or the log if it has finished
+#   lane clean <id>                          remove the worktree and lane dir (branch stays)
+#   lane count | lane repos
+set -euo pipefail
+
+FLEET_DIR="$HOME/.fleet"
+LANES="$FLEET_DIR/lanes"
+REPOS="$FLEET_DIR/repos"
+WORK="$FLEET_DIR/work"
+SELF="$FLEET_DIR/bin/lane"
+[ -x "$SELF" ] || SELF="$0"
+
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+die() { echo "lane: $*" >&2; exit 1; }
+valid_id() { case "$1" in ''|*[!A-Za-z0-9._-]*) die "bad id: $1" ;; esac; }
+
+get() { # get <id> <key>
+  sed -n "s/^$2=//p" "$LANES/$1/status" 2>/dev/null | head -n 1
+}
+
+put() { # put <id> key=value ...   (atomic rewrite, keeps other keys)
+  local id="$1"; shift
+  local f="$LANES/$id/status" tmp
+  tmp="$(mktemp "$LANES/$id/.status.XXXXXX")"
+  [ -f "$f" ] && cp "$f" "$tmp"
+  local kv key
+  for kv in "$@"; do
+    key="${kv%%=*}"
+    grep -v "^$key=" "$tmp" > "$tmp.n" || true
+    echo "$kv" >> "$tmp.n"
+    mv "$tmp.n" "$tmp"
+  done
+  mv "$tmp" "$f"
+}
+
+session_alive() { tmux has-session -t "lane-$1" 2>/dev/null; }
+
+cmd_prepare() {
+  local repo="$1"; valid_id "$repo"
+  mkdir -p "$REPOS"
+  [ -d "$REPOS/$repo.git" ] || git init -q --bare "$REPOS/$repo.git"
+  echo "$REPOS/$repo.git"
+}
+
+cmd_start() {
+  local id="$1" repo="$2" base="$3" branch="$4"
+  valid_id "$id"; valid_id "$repo"
+  local dir="$LANES/$id" wt="$WORK/$id" bare="$REPOS/$repo.git"
+  [ -d "$bare" ] || die "repo $repo not prepared"
+  [ ! -e "$dir" ] || die "lane $id already exists"
+  mkdir -p "$dir/payload" "$WORK"
+  tar -xzf - -C "$dir/payload"
+  [ -f "$dir/payload/cmd.sh" ] || die "payload has no cmd.sh"
+  git -C "$bare" worktree add -q -b "$branch" "$wt" "$base"
+  put "$id" "state=starting" "repo=$repo" "branch=$branch" "base=$base" "worktree=$wt" "created=$(now)"
+  tmux new-session -d -s "lane-$id" -c "$wt" "$SELF _run $id"
+  echo "ok $id"
+}
+
+cmd_run() { # runs inside tmux
+  local id="$1" dir="$LANES/$1" wt
+  wt="$(get "$id" worktree)"
+  put "$id" "state=running" "started=$(now)"
+  local stopped=0
+  trap 'stopped=1' INT TERM
+  export FLEET_LANE="$id" FLEET_WORKTREE="$wt"
+  # Commits need an identity. Use the machine's if set, else a lane identity.
+  if ! git -C "$wt" config user.email >/dev/null 2>&1; then
+    export GIT_AUTHOR_NAME="fleet lane" GIT_COMMITTER_NAME="fleet lane"
+    GIT_AUTHOR_EMAIL="lane@$(hostname -s 2>/dev/null || echo worker)"
+    export GIT_AUTHOR_EMAIL GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+  fi
+  if [ -f "$dir/payload/BRIEF.md" ]; then export FLEET_BRIEF="$dir/payload/BRIEF.md"; fi
+  # Login shell so the command sees the same PATH you get in Terminal.
+  local sh=/bin/zsh; [ -x "$sh" ] || sh=/bin/bash
+  set +e
+  "$sh" -lc "cd \"\$FLEET_WORKTREE\" && . \"$dir/payload/cmd.sh\"" 2>&1 | tee -a "$dir/log"
+  local rc="${PIPESTATUS[0]}"
+  set -e
+  trap - INT TERM
+  # Never lose work: commit whatever the command left uncommitted.
+  if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+    git -C "$wt" add -A
+    git -C "$wt" commit -q -m "lane $id: uncommitted changes at exit (rc=$rc)" || true
+  fi
+  if [ "$stopped" = 1 ] || [ "$(get "$id" state)" = "stopped" ]; then
+    put "$id" "state=stopped" "rc=$rc" "ended=$(now)"
+  elif [ "$rc" = "0" ]; then
+    put "$id" "state=done" "rc=0" "ended=$(now)"
+  else
+    put "$id" "state=failed" "rc=$rc" "ended=$(now)"
+  fi
+}
+
+row() {
+  local id="$1" state
+  state="$(get "$id" state)"
+  if { [ "$state" = "running" ] || [ "$state" = "starting" ]; } && ! session_alive "$id"; then
+    state="dead"   # the session vanished without writing an end state (reboot, crash)
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$(get "$id" rc)" "$(get "$id" started)" "$(get "$id" ended)" "$(get "$id" branch)"
+}
+
+cmd_status() {
+  [ -d "$LANES" ] || return 0
+  if [ $# -gt 0 ]; then valid_id "$1"; [ -d "$LANES/$1" ] && row "$1"; return 0; fi
+  local d
+  for d in "$LANES"/*/; do [ -d "$d" ] && row "$(basename "$d")"; done
+}
+
+cmd_stop() {
+  local id="$1"; valid_id "$id"
+  put "$id" "state=stopped"
+  if session_alive "$id"; then
+    tmux send-keys -t "lane-$id" C-c
+    sleep 3
+    session_alive "$id" && tmux kill-session -t "lane-$id"
+  fi
+  put "$id" "ended=$(now)"
+  echo "stopped $id"
+}
+
+cmd_log() { valid_id "$1"; tail -n "${2:-200}" "$LANES/$1/log" 2>/dev/null || true; }
+
+cmd_attach() {
+  valid_id "$1"
+  if session_alive "$1"; then exec tmux attach -t "lane-$1"; fi
+  echo "lane $1 is $(get "$1" state) (rc=$(get "$1" rc)). Last output:"
+  cmd_log "$1" 200
+}
+
+cmd_clean() {
+  local id="$1"; valid_id "$id"
+  local wt repo
+  wt="$(get "$id" worktree)"; repo="$(get "$id" repo)"
+  session_alive "$id" && die "lane $id is still running; stop it first"
+  [ -n "$wt" ] && [ -n "$repo" ] && git -C "$REPOS/$repo.git" worktree remove --force "$wt" 2>/dev/null || true
+  rm -rf "${LANES:?}/${id:?}"
+  echo "cleaned $id"
+}
+
+cmd_count() {
+  local n=0 d
+  if [ -d "$LANES" ]; then
+    for d in "$LANES"/*/; do
+      [ -d "$d" ] || continue
+      case "$(get "$(basename "$d")" state)" in running|starting) n=$((n + 1)) ;; esac
+    done
+  fi
+  echo "$n"
+}
+
+cmd_repos() {
+  [ -d "$REPOS" ] || { echo; return 0; }
+  local out="" d
+  for d in "$REPOS"/*.git; do [ -d "$d" ] && out="$out${out:+,}$(basename "$d" .git)"; done
+  echo "$out"
+}
+
+sub="${1:-}"; shift || true
+case "$sub" in
+  prepare) cmd_prepare "$@" ;;
+  start) cmd_start "$@" ;;
+  _run) cmd_run "$@" ;;
+  status) cmd_status "$@" ;;
+  stop) cmd_stop "$@" ;;
+  log) cmd_log "$@" ;;
+  attach) cmd_attach "$@" ;;
+  clean) cmd_clean "$@" ;;
+  count) cmd_count ;;
+  repos) cmd_repos ;;
+  *) sed -n '2,16p' "$0"; exit 2 ;;
+esac

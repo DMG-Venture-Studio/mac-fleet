@@ -1,0 +1,14 @@
+{
+  "name": "mac-fleet",
+  "description": "mac-fleet: use spare Macs as a build and agent farm for Claude Code",
+  "owner": {
+    "name": "DMG Studio"
+  },
+  "plugins": [
+    {
+      "name": "fleet",
+      "source": "./plugin",
+      "description": "Use spare Macs as a build and agent farm: set up workers, audit what to offload, run it as git-branch lanes, and diagnose problems."
+    }
+  ]
+}

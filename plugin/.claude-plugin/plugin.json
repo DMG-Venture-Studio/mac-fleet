@@ -1,0 +1,21 @@
+{
+  "name": "fleet",
+  "version": "0.3.0",
+  "description": "Use spare Macs as a build and agent farm: set up workers, audit what to offload, run it as git-branch lanes, and diagnose problems.",
+  "author": {
+    "name": "DMG Studio",
+    "url": "https://github.com/DMG-Venture-Studio"
+  },
+  "keywords": [
+    "offload",
+    "agents",
+    "lanes",
+    "macos",
+    "tailscale",
+    "claude-code",
+    "parallel"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/DMG-Venture-Studio/mac-fleet",
+  "repository": "https://github.com/DMG-Venture-Studio/mac-fleet"
+}

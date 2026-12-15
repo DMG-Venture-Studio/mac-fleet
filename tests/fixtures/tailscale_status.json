@@ -1,0 +1,9 @@
+{
+  "Self": {"HostName": "Alexs-MacBook-Air", "OS": "macOS", "TailscaleIPs": ["100.64.0.1"], "Online": true},
+  "Peer": {
+    "nodekey:a": {"HostName": "fleet-i9a", "DNSName": "fleet-i9a.tail1234.ts.net.", "OS": "macOS", "TailscaleIPs": ["100.64.0.11", "fd7a:115c:a1e0::b"], "Online": true},
+    "nodekey:b": {"HostName": "Fleet-I9B", "DNSName": "fleet-i9b.tail1234.ts.net.", "OS": "macOS", "TailscaleIPs": ["100.64.0.12"], "Online": false},
+    "nodekey:c": {"HostName": "alexs-iphone", "OS": "iOS", "TailscaleIPs": ["100.64.0.20"], "Online": true},
+    "nodekey:d": {"HostName": "fleet-pi", "OS": "linux", "TailscaleIPs": ["100.64.0.30"], "Online": true}
+  }
+}

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# fleet: run on your main Mac. `fleet --help` lists commands.
+# Keeps your current directory (so `fleet run` sees your repo) and records where
+# this checkout lives, so the Claude Code plugin's `fleet` shim can find it.
+set -euo pipefail
+SELF="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+ROOT="$(cd "$(dirname "$SELF")" && pwd)"
+command -v uv >/dev/null || { echo "uv not found: brew install uv" >&2; exit 1; }
+mkdir -p "$HOME/.config/fleet" && printf '%s\n' "$ROOT" > "$HOME/.config/fleet/home"
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec uv run --quiet --project "$ROOT" python -m fleet_lib "$@"

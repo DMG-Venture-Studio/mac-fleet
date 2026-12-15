@@ -1,0 +1,5 @@
+# Private keys and per-run state live here. Never commit it.
+state/
+.venv/
+__pycache__/
+.pytest_cache/

@@ -1,0 +1,145 @@
+"""Live capacity of each worker: one SSH round trip per host, no agent running on it."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from . import config, discover, logs, mesh, remote
+from .specs import parse_kv
+
+# Piped to `sh -s` on the worker. macOS first, Linux fallbacks so tests run anywhere.
+PROBE_SCRIPT = r"""
+L=.fleet/bin/lane
+echo "ts=$(date +%s)"
+echo "arch=$(uname -m)"
+C=$(sysctl -n hw.logicalcpu 2>/dev/null); [ -n "$C" ] || C=$(getconf _NPROCESSORS_ONLN 2>/dev/null); echo "cpus=$C"
+M=$(sysctl -n hw.memsize 2>/dev/null); [ -n "$M" ] || M=$(awk '/MemTotal/ {print $2*1024}' /proc/meminfo 2>/dev/null); echo "mem_bytes=$M"
+F=$(memory_pressure -Q 2>/dev/null | awk -F': ' '/free percentage/ {gsub("%","",$2); print $2}')
+[ -n "$F" ] || F=$(awk '/MemTotal/ {t=$2} /MemAvailable/ {a=$2} END {if (t) printf "%d", a*100/t}' /proc/meminfo 2>/dev/null)
+echo "mem_free_pct=$F"
+L1=$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}'); [ -n "$L1" ] || L1=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null); echo "load1=$L1"
+if pmset -g ps 2>/dev/null | grep -q "Battery Power"; then echo on_ac=0; else echo on_ac=1; fi
+S=$(pmset -g therm 2>/dev/null | awk -F'= ' '/CPU_Speed_Limit/ {print $2}'); echo "cpu_speed_limit=${S:-100}"
+set -- $(df -k / | tail -n 1); echo "disk_free_kb=$4"
+if [ -S "$HOME/.orbstack/run/docker.sock" ] || [ -S /var/run/docker.sock ]; then echo docker=1; else echo docker=0; fi
+if [ -x "$L" ]; then echo "lane_runner=1"; echo "lanes_running=$($L count)"; echo "repos=$($L repos)"
+  H=$( (shasum -a 256 "$L" 2>/dev/null || sha256sum "$L" 2>/dev/null) | cut -d' ' -f1); echo "lane_sha=$H"
+else echo lane_runner=0; echo lanes_running=0; echo repos=; fi
+for t in __TOOLS__; do if command -v "$t" >/dev/null 2>&1; then echo "tool_$t=1"; else echo "tool_$t=0"; fi; done
+"""
+
+
+def _f(v: str | None, default: float = 0.0) -> float:
+    try:
+        return float(v) if v not in (None, "") else default
+    except ValueError:
+        return default
+
+
+def parse_probe(text: str, tools: list[str]) -> dict:
+    d = parse_kv(text)
+    return {
+        "ts": int(_f(d.get("ts"), time.time())),
+        "arch": d.get("arch", ""),
+        "cpus": int(_f(d.get("cpus"), 1)) or 1,
+        "mem_total_gb": round(_f(d.get("mem_bytes")) / 2**30, 1),
+        "mem_free_pct": _f(d.get("mem_free_pct"), 0),
+        "load1": _f(d.get("load1")),
+        "on_ac": d.get("on_ac", "1") == "1",
+        "cpu_speed_limit": _f(d.get("cpu_speed_limit"), 100),
+        "disk_free_gb": int(_f(d.get("disk_free_kb")) // (1024 * 1024)),
+        "docker": d.get("docker") == "1",
+        "lane_runner": d.get("lane_runner") == "1",
+        "lanes_running": int(_f(d.get("lanes_running"))),
+        "repos": [r for r in (d.get("repos") or "").split(",") if r],
+        "lane_sha": d.get("lane_sha", ""),
+        "tools": {t: d.get(f"tool_{t}") == "1" for t in tools},
+    }
+
+
+PRIVATE_V4 = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")]
+
+
+def classify_ping(output: str) -> dict:
+    """Read `tailscale ping` output: is the path the local network, direct over the internet, or relayed?"""
+    ms = re.search(r"in ([\d.]+)\s*ms", output)
+    latency = float(ms.group(1)) if ms else None
+    if "via DERP" in output:
+        return {"class": "relay", "ms": latency}
+    via = re.search(r"via \[([0-9a-fA-F:.]+)\]:\d+", output) or re.search(r"via ([0-9.]+):\d+", output)
+    if via:
+        try:
+            ip = ipaddress.ip_address(via.group(1))
+            local = ip.version == 4 and any(ip in n for n in PRIVATE_V4)
+            return {"class": "lan" if local else "direct", "ms": latency}
+        except ValueError:
+            pass
+    return {"class": "unknown", "ms": latency}
+
+
+def _tailscale() -> str | None:
+    return shutil.which("tailscale") or (discover.APP_CLI if Path(discover.APP_CLI).exists() else None)
+
+
+def link(ip: str) -> dict:
+    exe = _tailscale()
+    if not exe or remote._local():
+        return {"class": "unknown", "ms": None}
+    try:
+        out = subprocess.run([exe, "ping", "-c", "1", "--timeout", "3s", ip], capture_output=True, text=True, timeout=8)
+        return classify_ping(out.stdout + out.stderr)
+    except (subprocess.TimeoutExpired, OSError):
+        return {"class": "unknown", "ms": None}
+
+
+def _capacity(name: str) -> tuple[int, str | None]:
+    p = config.HOSTS / f"{name}.json"
+    if not p.exists():
+        return 0, None
+    h = json.loads(p.read_text())
+    prof = h.get("profile") or {}
+    return int(prof.get("lanes", 0)), prof.get("role")
+
+
+def probe_host(name: str, cfg: config.Config) -> dict:
+    known = mesh.load_known().get(name, {})
+    view: dict = {"name": name, "hostname": known.get("hostname"), "ip": known.get("ip")}
+    cap, role = _capacity(name)
+    view.update(lanes_capacity=cap, role=role, provisioned=role is not None)
+    script = PROBE_SCRIPT.replace("__TOOLS__", " ".join(cfg.tools) or "true")
+    try:
+        res = remote.run_script(name, script, timeout=15)
+        ok = res.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        ok, res = False, None
+    if not ok:
+        err = (res.stderr.decode(errors="replace").strip().splitlines() or ["timeout"])[-1] if res else "timeout"
+        view.update(reachable=False, error=err, ts=int(time.time()))
+        return view
+    view.update(reachable=True, **parse_probe(res.stdout.decode(errors="replace"), cfg.tools))
+    view["link"] = link(view["ip"]) if view.get("ip") else {"class": "unknown", "ms": None}
+    return view
+
+
+def probe_all(cfg: config.Config, names: list[str] | None = None) -> list[dict]:
+    names = names or sorted(mesh.load_known())
+    views = remote.parallel(lambda n: probe_host(n, cfg), names)
+    config.PROBE.parent.mkdir(parents=True, exist_ok=True)
+    config.PROBE.write_text(json.dumps({"ts": int(time.time()), "hosts": views}, indent=2) + "\n")
+    logs.probe(views)
+    return views
+
+
+def cached(cfg: config.Config, max_age: int | None = None) -> list[dict] | None:
+    if not config.PROBE.exists():
+        return None
+    data = json.loads(config.PROBE.read_text())
+    if time.time() - data.get("ts", 0) > (cfg.probe_max_age_s if max_age is None else max_age):
+        return None
+    return data["hosts"]

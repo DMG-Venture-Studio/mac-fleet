@@ -1,0 +1,560 @@
+"""fleet: provision your Macs and offload work to whichever one has room."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import audit as audit_mod
+from . import config, discover, doctor, events, lanes, logs, mesh, probe
+from . import init as init_mod
+from .config import ADMIN_KEY, HOSTS, KEYS, RETIRED, ROOT, STATE, TARGETS
+from .place import Needs, place
+
+
+def _ssh_dir() -> Path:
+    return Path(os.environ.get("FLEET_SSH_DIR", Path.home() / ".ssh"))
+
+
+def _ssh_base(user: str, ip: str) -> list[str]:
+    return [
+        "ssh",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=8",
+        f"{user}@{ip}",
+    ]
+
+
+def authorize(t: dict) -> bool:
+    """Make sure the admin key works on the target; ask for its password once if not."""
+    key_ok = subprocess.run(
+        ["ssh", "-i", str(ADMIN_KEY), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes"]
+        + _ssh_base(t["user"], t["ip"])[1:]
+        + ["true"],
+        capture_output=True,
+    )
+    if key_ok.returncode == 0:
+        return True
+    print(f"\n{t['hostname']}: first contact. Enter the macOS password for {t['user']} on that Mac.")
+    remote = "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+    res = subprocess.run(
+        ["ssh", "-o", "PubkeyAuthentication=no"] + _ssh_base(t["user"], t["ip"])[1:] + [remote],
+        input=mesh.pub(ADMIN_KEY) + "\n",
+        text=True,
+    )
+    if res.returncode != 0:
+        print(f"{t['hostname']}: could not install the key. Is Remote Login on, and is {t['user']} the right account?")
+        return False
+    return True
+
+
+def _load_hosts() -> list[dict]:
+    if not HOSTS.exists():
+        return []
+    return [json.loads(p.read_text()) for p in sorted(HOSTS.glob("*.json"))]
+
+
+def sync_driver(known: dict[str, dict]) -> list[str]:
+    """Write ssh config and docker contexts on this machine, and state/fleet.json."""
+    notes: list[str] = []
+    ssh_dir = _ssh_dir()
+    mesh.ensure_include_local(ssh_dir)
+    out = ssh_dir / "config.d" / "fleet"
+    out.write_text(mesh.render_config(known, str(ADMIN_KEY)))
+    out.chmod(0o600)
+
+    hosts = _load_hosts()
+    docker = shutil.which("docker")
+    wants_ctx = False
+    summary = []
+    for h in hosts:
+        prof = h.get("profile") or {}
+        ctx = None
+        if "orbstack" in prof.get("casks", []):
+            wants_ctx = True
+            ctx = h["hostname"]
+            if docker:
+                exists = subprocess.run([docker, "context", "inspect", ctx], capture_output=True).returncode == 0
+                desc = f"fleet {prof['role']} ({h['specs']['ram_gb']} GB, {prof['lanes']} lanes)"
+                subprocess.run(
+                    [docker, "context", "update" if exists else "create", ctx,
+                     "--docker", f"host=ssh://{h['name']}", "--description", desc],
+                    capture_output=True,
+                )
+        summary.append(
+            {
+                "name": h["name"],
+                "ssh": h["name"],
+                "docker_context": ctx if docker else None,
+                "role": prof.get("role"),
+                "lanes": prof.get("lanes", 0),
+                "ram_gb": h["specs"]["ram_gb"],
+                "arch": h["specs"]["arch"],
+                "x86": prof.get("x86", False),
+                "error": h.get("error"),
+            }
+        )
+    if wants_ctx and not docker:
+        notes.append("Docker CLI not found here, so no docker contexts were created. `brew install docker` and rerun.")
+    (STATE / "fleet.json").write_text(
+        json.dumps(
+            {
+                "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "total_lanes": sum(s["lanes"] or 0 for s in summary if not s["error"]),
+                "hosts": summary,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    return notes
+
+
+def print_table() -> None:
+    hosts = _load_hosts()
+    if not hosts:
+        print("No machines provisioned yet. Run `fleet up`.")
+        return
+    rows = [("NAME", "ROLE", "CPU", "C/T", "RAM", "LANES", "MACOS", "POWER", "DOCKER")]
+    for h in hosts:
+        s, p, hl = h["specs"], h.get("profile") or {}, h.get("health") or {}
+        rows.append(
+            (
+                h["name"],
+                p.get("role", "-") if not h.get("error") else "ERROR",
+                s["cpu"][:28],
+                f"{s['cores']}/{s['threads']}",
+                f"{s['ram_gb']}G",
+                str(p.get("lanes", "-")),
+                s["macos"],
+                "battery" if s["laptop"] else "AC",
+                hl.get("docker", "-"),
+            )
+        )
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
+    total = sum((h.get("profile") or {}).get("lanes", 0) for h in hosts if not h.get("error"))
+    print(f"\nTotal lane capacity: {total}")
+    for h in hosts:
+        p = h.get("profile") or {}
+        items = ([h["error"]] if h.get("error") else []) + p.get("warnings", []) + p.get("manual", [])
+        if items:
+            print(f"\n{h['name']}:")
+            for i in items:
+                print(f"  - {i}")
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    peers, notes = discover.fleet_peers(discover.tailscale_status(), cfg.prefix)
+    known = mesh.load_known()
+    mesh.ensure_key(ADMIN_KEY, "fleet-admin")
+    for p in peers:
+        over = cfg.machines.get(p.name, {})
+        known[p.name] = {"hostname": p.hostname, "ip": p.ip, "user": over.get("ssh_user", cfg.ssh_user)}
+        mesh.ensure_key(KEYS / p.name, p.hostname)
+    mesh.save_known(known)
+
+    seen = {p.name for p in peers}
+    print("Fleet on the tailnet:")
+    for p in peers:
+        print(f"  {p.name:<12} {p.ip:<16} {'online' if p.online else 'offline'}")
+    for name in sorted(set(known) - seen):
+        print(f"  {name:<12} {known[name]['ip']:<16} not on tailnet (run `fleet rm {name}` to retire)")
+    for n in notes:
+        print(f"  note: {n}")
+
+    online = [p for p in peers if p.online]
+    if args.only:
+        wanted = {x.strip() for x in args.only.split(",")}
+        online = [p for p in online if p.name in wanted]
+    if not online:
+        print("\nNothing online to provision. On a new Mac, run: bash bootstrap.sh <name>")
+        return 1
+
+    targets = [{"name": p.name, "hostname": p.hostname, "ip": p.ip, "user": known[p.name]["user"]} for p in online]
+    TARGETS.write_text(json.dumps(targets, indent=2) + "\n")
+    if args.plan:
+        print(f"\nPlan: provision {', '.join(t['name'] for t in targets)}. Wrote {TARGETS}.")
+        return 0
+
+    targets = [t for t in targets if authorize(t)]
+    TARGETS.write_text(json.dumps(targets, indent=2) + "\n")
+    if not targets:
+        return 1
+
+    # --dry shows pyinfra's change table; -y would skip it.
+    cmd = [sys.executable, "-m", "pyinfra", "inventory.py", "deploy.py"]
+    cmd += ["--dry"] if args.dry else ["-y"]
+    log_path = logs.up_log_path()
+    with log_path.open("w") as log, subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            log.write(line)
+    rc = proc.returncode
+    print(f"(full output saved to {log_path})")
+    for n in sync_driver(known):
+        print(f"note: {n}")
+    print()
+    print_table()
+    return rc
+
+
+
+def _json(obj) -> None:
+    print(json.dumps(obj, indent=2, default=str))
+
+
+def _table(rows: list[tuple]) -> None:
+    widths = [max(len(str(r[i])) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip())
+
+
+def cmd_ls(args: argparse.Namespace) -> int:
+    if args.json:
+        fleet_json = STATE / "fleet.json"
+        _json({"fleet": json.loads(fleet_json.read_text()) if fleet_json.exists() else None, "hosts": _load_hosts()})
+        return 0
+    print_table()
+    return 0
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    views = probe.probe_all(cfg, args.hosts or None)
+    if args.json:
+        _json(views)
+        return 0
+    if not views:
+        print("No machines known yet. Run `fleet up`.")
+        return 1
+    rows = [("NAME", "UP", "ARCH", "LANES", "MEM FREE", "LOAD", "POWER", "CPU", "DOCKER", "LINK", "TOOLS")]
+    for v in views:
+        if not v.get("reachable"):
+            rows.append((v["name"], "no", "-", "-", "-", "-", "-", "-", "-", "-", v.get("error", "")[:40]))
+            continue
+        link = v.get("link", {})
+        rows.append((
+            v["name"], "yes", v["arch"], f"{v['lanes_running']}/{v['lanes_capacity']}",
+            f"{v['mem_free_pct']:.0f}% of {v['mem_total_gb']:.0f}G", f"{v['load1']:.1f}",
+            "AC" if v["on_ac"] else "battery", f"{v['cpu_speed_limit']:.0f}%", "up" if v["docker"] else "down",
+            f"{link.get('class')}" + (f" {link['ms']:g}ms" if link.get("ms") is not None else ""),
+            ",".join(t for t, ok in v.get("tools", {}).items() if ok) or "-",
+        ))
+    _table(rows)
+    return 0
+
+
+def _views(cfg: config.Config, fresh: bool) -> tuple[list[dict], float]:
+    views = None if fresh else probe.cached(cfg)
+    if views is None:
+        views = probe.probe_all(cfg)
+    ts = json.loads(config.PROBE.read_text())["ts"] if config.PROBE.exists() else 0
+    return views, ts
+
+
+def _decide(cfg: config.Config, job: dict, fresh: bool):
+    needs = Needs.from_dict(job.get("needs"))
+    if needs.repo is None:
+        try:
+            needs.repo = lanes.repo_info(job.get("repo"))[1]
+        except lanes.LaneError:
+            pass
+    views, ts = _views(cfg, fresh)
+    return place(needs, views, lanes.pending_by_host(ts), cfg.local_below_min)
+
+
+def _job_from_args(args: argparse.Namespace) -> dict:
+    if args.job:
+        return lanes.load_job(args.job)
+    return {"command": "true", "needs": json.loads(args.needs or "{}")}
+
+
+def cmd_place(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    d = _decide(cfg, _job_from_args(args), args.fresh)
+    if args.json:
+        _json(d.to_dict())
+    else:
+        print(f"→ {d.host or 'nowhere'}: {d.reason}")
+        for r in d.ranked[1:]:
+            print(f"  also {r['host']} (score {r['score']}): {r['why']}")
+        for h, why in d.rejected.items():
+            print(f"  not {h}: {why}")
+    return 0 if d.host else 2
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    job = lanes.load_job(args.job)
+    if args.host:
+        host, reason = args.host, "host chosen by caller"
+        if host not in mesh.load_known():
+            print(f"{host} is not in the fleet.", file=sys.stderr)
+            return 1
+    else:
+        d = _decide(cfg, job, args.fresh)
+        if d.host in (None, "local"):
+            if args.json:
+                _json({"dispatched": False, **d.to_dict()})
+            else:
+                print(f"Not offloaded: {d.reason}")
+                for h, why in d.rejected.items():
+                    print(f"  not {h}: {why}")
+            return 3 if d.host == "local" else 2
+        host, reason = d.host, d.reason
+    lease = lanes.dispatch(cfg, job, host, reason, args.id)
+    lanes.ensure_watcher()
+    if args.json:
+        _json({"dispatched": True, "lane": lease})
+    else:
+        print(f"lane {lease['id']} → {host} ({reason})")
+        if lease["dirty_at_dispatch"]:
+            print("  note: you have uncommitted changes; the lane got the last commit only")
+        print(f"  fleet lanes · fleet attach {lease['id']} · fleet logs {lease['id']} · fleet collect {lease['id']}")
+    return 0
+
+
+def cmd_lanes(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    lanes.reconcile(cfg)
+    rows = lanes.all_leases()
+    if not args.all:
+        rows = [r for r in rows if r["state"] in lanes.ACTIVE or r["state"] in lanes.TERMINAL]
+    if args.json:
+        _json(rows)
+        return 0
+    if not rows:
+        print("No lanes.")
+        return 0
+    table = [("ID", "HOST", "STATE", "RC", "STARTED", "TITLE")]
+    for r in rows:
+        table.append((r["id"], r["host"], r["state"], r.get("rc") or "", (r.get("started") or "")[5:16], r["title"][:50]))
+    _table(table)
+    return 0
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    lanes.watch(config.load(), forever=args.forever, interval=args.interval, out=lambda s: print(s, flush=True))
+    return 0
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    res = lanes.collect(config.load(), args.id, clean=args.clean)
+    if args.json:
+        _json(res)
+        return 0
+    print(f"{res['branch']} fetched into {res['repo']} ({res['state']})")
+    print(f"  {len(res['commits'])} commit(s){', ' + res['diffstat'] if res['diffstat'] else ''}")
+    for c in res["commits"][:10]:
+        print(f"  {c}")
+    print(f"  review: {res['review']}")
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    lease = lanes.stop(config.load(), args.id)
+    print(f"lane {lease['id']}: {lease['state']}")
+    return 0
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    print(lanes.lane_log(args.id, args.lines))
+    return 0
+
+
+def cmd_attach(args: argparse.Namespace) -> int:
+    return lanes.attach(args.id)
+
+
+def cmd_events(args: argparse.Namespace) -> int:
+    evs = events.tail(args.n)
+    if args.json:
+        _json(evs)
+    else:
+        for e in evs:
+            print(f"{e['ts']} {e['text']}")
+    return 0
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    r = init_mod.init(link=args.link)
+    if args.json:
+        _json(r)
+        return 0 if r["ready"] else 1
+    for c in r["checks"]:
+        mark = "ok  " if c["ok"] else ("MISS" if c["required"] else "--  ")
+        print(f"{mark} {c['name']:<11} {c['detail']}" + (f"   → {c['fix']}" if c["fix"] else ""))
+    if r["linked"]:
+        lk = r["linked"]
+        print(f"\nfleet command: {lk['path']} ({lk['status']})" + (f"\n  {lk['fix']}" if lk["fix"] else ""))
+    if r["on_tailnet"]:
+        print(f"\nFleet Macs already on your tailnet: {', '.join(r['on_tailnet'])}")
+    print("\nReady." if r["ready"] else "\nFix the MISS items first.")
+    print("Next:")
+    for step in r["next"]:
+        print(f"  {step}")
+    return 0 if r["ready"] else 1
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    r = audit_mod.audit(args.path, issues=args.issues, use_gh=not args.no_gh)
+    cached = probe.cached(config.load(), 3600) or []
+    free = sum(max(0, v.get("lanes_capacity", 0) - v.get("lanes_running", 0)) for v in cached if v.get("reachable"))
+    r["capacity"] = {"free_lanes": free, "probe_age_ok": bool(cached)}
+    if args.write:
+        r["written"] = [str(p) for p in audit_mod.write_jobs(r, Path(args.write))]
+    if args.json:
+        _json(r)
+        return 0
+    print(f"{r['repo']} @ {r['head']}{' (uncommitted changes: lanes get the last commit)' if r['dirty'] else ''}")
+    s = r["summary"]
+    print(f"{s['good']} good, {s['maybe']} maybe, {s['no']} not offloadable · {free} free lanes on the fleet" +
+          ("" if cached else " (run `fleet probe` for capacity)"))
+    rows = [("VERDICT", "SCORE", "KIND", "EST", "WHAT", "FROM")]
+    for c in r["candidates"]:
+        est = f"{c['est_min']:g}m" if c.get("est_min") is not None else "-"
+        rows.append((c["verdict"], str(c["score"]), c["kind"], est, c["title"][:44], c["source"][:40]))
+    if len(rows) > 1:
+        print()
+        _table(rows)
+    for c in r["candidates"]:
+        if c["blockers"] and c["verdict"] != "no":
+            print(f"\n{c['title']}:")
+            for b in c["blockers"]:
+                print(f"  - {b}")
+    if r.get("written"):
+        print(f"\nWrote {len(r['written'])} job file(s) to {args.write}. Review them, then `fleet run <file>`.")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    collected = doctor.collect_workers() if args.collect else None
+    r = doctor.run(cfg, hours=args.hours, fresh=not args.no_probe)
+    if collected:
+        r["worker_snapshots"] = collected
+    if args.bundle:
+        r["bundle"] = str(doctor.bundle())
+    if args.json:
+        _json(r)
+    else:
+        c = r["counts"]
+        hosts = ", ".join(f"{h['name']} {'up' if h['reachable'] else 'DOWN'}" for h in r["hosts"]) or "no machines yet"
+        print(f"{c['error']} error(s), {c['warn']} warning(s), {c['info']} note(s) · {hosts}")
+        for f in r["findings"]:
+            where = f" [{f['host']}]" if f["host"] else ""
+            print(f"\n{f['severity'].upper():<5} {f['check']}{where}: {f['detail']}")
+            if f["fix"]:
+                print(f"      fix: {f['fix']}")
+        if collected:
+            print(f"\nWorker snapshots: {', '.join(collected.values())}")
+        if r.get("bundle"):
+            print(f"\nBundle (no keys; lane logs may contain secrets, read before sharing): {r['bundle']}")
+        print(f"\nLogs: {config.LOGS}")
+    return 1 if r["counts"]["error"] else 0
+
+
+def cmd_rm(args: argparse.Namespace) -> int:
+    name = args.name
+    known = mesh.load_known()
+    if name not in known:
+        print(f"{name} is not in the fleet.")
+        return 1
+    RETIRED.mkdir(parents=True, exist_ok=True)
+    for suffix in ("", ".pub"):
+        src = KEYS / f"{name}{suffix}"
+        if src.exists():
+            src.replace(RETIRED / f"{name}{suffix}")
+    hostname = known.pop(name)["hostname"]
+    mesh.save_known(known)
+    (HOSTS / f"{name}.json").unlink(missing_ok=True)
+    if docker := shutil.which("docker"):
+        subprocess.run([docker, "context", "rm", "-f", hostname], capture_output=True)
+    sync_driver(known)
+    print(f"Retired {name}. Run `fleet up` to revoke its key on the other machines.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="fleet", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name: str, fn, help: str, json_flag: bool = False) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=help)
+        if json_flag:
+            p.add_argument("--json", action="store_true", help="machine-readable output")
+        p.set_defaults(fn=fn)
+        return p
+
+    it = add("init", cmd_init, "check this Mac, create the admin key, print next steps", True)
+    it.add_argument("--link", action="store_true", help="symlink fleet into ~/.local/bin")
+    au = add("audit", cmd_audit, "find work in a repo that could run on another Mac", True)
+    au.add_argument("path", nargs="?", help="repo (default: current)")
+    au.add_argument("--issues", nargs="?", const=True, metavar="LABEL", help="include open GitHub issues as agent tasks")
+    au.add_argument("--no-gh", action="store_true", help="skip GitHub Actions durations and issues")
+    au.add_argument("--write", metavar="DIR", help="write a job file per good candidate")
+    dr = add("doctor", cmd_doctor, "check the driver, workers, lanes and logs; say what to fix", True)
+    dr.add_argument("--collect", action="store_true", help="pull a snapshot from each worker into state/logs/workers")
+    dr.add_argument("--bundle", action="store_true", help="write a shareable tarball of logs and state (no keys)")
+    dr.add_argument("--hours", type=float, default=24 * 7, help="history window (default 168)")
+    dr.add_argument("--no-probe", action="store_true", help="use the last probe instead of probing now")
+    up = add("up", cmd_up, "discover, onboard and provision every online fleet Mac")
+    up.add_argument("--only", help="comma-separated short names to provision")
+    up.add_argument("--plan", action="store_true", help="discover and write targets, but don't connect")
+    up.add_argument("--dry", action="store_true", help="show what would change without changing it")
+    add("ls", cmd_ls, "specs, roles and lane capacity from the last `up`", True)
+    rm = add("rm", cmd_rm, "retire a machine; the next `up` revokes its key everywhere")
+    rm.add_argument("name")
+
+    pr = add("probe", cmd_probe, "live load, memory, power, link and tools on each machine", True)
+    pr.add_argument("hosts", nargs="*")
+    for name, fn, help in (("place", cmd_place, "pick a machine for a job without starting it"),
+                           ("run", cmd_run, "place a job and start it as a lane")):
+        p = add(name, fn, help, True)
+        p.add_argument("job", nargs="?" if name == "place" else None, help="job.toml")
+        p.add_argument("--fresh", action="store_true", help="probe now instead of using a recent probe")
+        if name == "place":
+            p.add_argument("--needs", help='JSON instead of a job file, e.g. \'{"ram_gb": 6, "docker": true}\'')
+        else:
+            p.add_argument("--host", help="skip placement and use this machine")
+            p.add_argument("--id", help="lane id (default: generated)")
+    ln = add("lanes", cmd_lanes, "refresh and list lanes", True)
+    ln.add_argument("--all", action="store_true", help="include collected lanes")
+    w = add("watch", cmd_watch, "poll lanes and emit events until none are active")
+    w.add_argument("--forever", action="store_true")
+    w.add_argument("--interval", type=int)
+    c = add("collect", cmd_collect, "fetch a lane's branch into your repo", True)
+    c.add_argument("id")
+    c.add_argument("--clean", action="store_true", help="also remove the worktree on the worker")
+    for name, fn, help in (("stop", cmd_stop, "stop a running lane"), ("attach", cmd_attach, "open the lane's live terminal"),
+                           ("logs", cmd_logs, "print a lane's output")):
+        p = add(name, fn, help)
+        p.add_argument("id")
+        if name == "logs":
+            p.add_argument("-n", "--lines", type=int, default=200)
+    ev = add("events", cmd_events, "recent lane events", True)
+    ev.add_argument("-n", type=int, default=20)
+
+    args = ap.parse_args(argv)
+    STATE.mkdir(parents=True, exist_ok=True)
+    started, error, rc = time.time(), None, 1
+    try:
+        rc = args.fn(args)
+        return rc
+    except (lanes.LaneError, ValueError) as e:
+        error = str(e)
+        print(f"fleet: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if args.cmd not in ("watch", "attach"):
+            logs.command(sys.argv[1:] if argv is None else argv, rc, time.time() - started, error)

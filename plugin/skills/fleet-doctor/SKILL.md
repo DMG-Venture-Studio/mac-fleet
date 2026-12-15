@@ -1,0 +1,54 @@
+---
+name: fleet-doctor
+description: Diagnose mac-fleet problems from checks and locally collected logs, explain them, and fix the safe ones with permission. Use when a lane failed or got lost, a Mac is unreachable or not picked, cmux isn't updating, setup seems wrong, or the user asks "what's wrong with the fleet", "fleet status" or "fleet doctor".
+---
+
+# fleet-doctor: find out what's wrong and what to do about it
+
+`fleet doctor` runs deterministic checks on the driver, each worker, recent lanes and notifiers. Each finding has a `severity` (`error`, `warn`, `info`), the evidence and a `fix`. Doctor only reads; it never changes anything.
+
+## Steps
+
+1. **Run** `fleet doctor --json`. Add `--collect` when a specific machine or lane is misbehaving. It pulls a snapshot from each worker (lanes, tmux, disk, power, tools, the tail of failed lane logs) into `state/logs/workers/<name>.txt`.
+2. **Report** errors first, then warnings, grouped by machine. One line each: what's wrong, then the fix. Leave notes out unless they explain the user's problem.
+3. **Dig into the evidence** before guessing. Everything is local on the driver under `state/logs/`:
+
+   | File | What's in it |
+   |---|---|
+   | `lanes/<id>.log` | a lane's full output, saved when it ended (also `fleet logs <id>`) |
+   | `fleet.jsonl` | every fleet command: arguments, exit code, duration, error |
+   | `probe.jsonl` | every probe; use it for trends like flapping, throttling or memory |
+   | `up-*.log` | full provisioning output |
+   | `workers/<name>.txt` | latest worker snapshot (`--collect`) |
+   | `notify.log`, `cmux.log`, `watch.log` | notifier and watcher output |
+
+   `fleet events --json -n 50` shows the lane state history, and `state/lanes/<id>.json` holds each lane's lease.
+4. **Fix.** Propose the exact command. Run it only after the user agrees, and only fixes from this list:
+   - `fleet up --only <name>`: reinstall the lane runner, repair PATH, power settings or SSH config. Changes that machine, so confirm.
+   - `fleet lanes`: reconcile lanes and restart event flow. Safe.
+   - `fleet collect <id>`: recover a finished lane's branch. Safe.
+   - `fleet stop <id>`: stop a stuck lane. Interrupts work, so confirm.
+   - `adapters/cmux/fleet-cmux doctor`, run from the fleet checkout: shows which cmux calls work on the user's version. Safe.
+
+   Anything that needs hands on a worker (logging in an agent CLI, opening OrbStack, plugging in power, Tailscale login, Remote Login) goes to the user as a clear instruction.
+5. **Verify** by running `fleet doctor --json` again and showing what changed.
+
+## Common causes
+
+| Symptom | Likely cause | Check |
+|---|---|---|
+| Lane fails in under 20s | Tool missing, bad command, or the agent CLI isn't logged in on that Mac | the `harness auth` / `fast failure` findings, `fleet logs <id>` |
+| Lane `lost` | The Mac slept, rebooted (FileVault waits at the unlock screen) or left the tailnet | the `lost lanes` finding, `probe.jsonl`, that Mac's snapshot |
+| Mac never chosen | On battery, Docker down, no free lanes, missing tool, or a relayed link for heavy jobs | `fleet place <job> --json` → `rejected` |
+| Mac unreachable | Asleep, Tailscale off, or Remote Login off | `tailscale status` on the driver |
+| cmux not updating | No watcher running, or cmux calls failing | the `watcher` and `cmux calls failing` findings |
+
+## Sharing
+
+`fleet doctor --bundle` writes a tarball of logs and state without keys. Lane logs may contain secrets a command printed, so tell the user to read it before sharing.
+
+## Don't
+
+- Don't open or print anything in `state/keys/`.
+- Don't delete logs or lanes to make findings go away.
+- Don't run fixes outside the list above without the user asking.

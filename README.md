@@ -1,0 +1,245 @@
+# mac-fleet
+
+**mac-fleet is an open-source command-line tool and Claude Code plugin that turns spare Macs into a build and agent farm.** It provisions each Mac over Tailscale, finds work in your repo worth offloading, picks the Mac with room for each job, runs the job in a git worktree there, and brings the result back as a branch you review.
+
+*Last updated: December 15, 2026 · v0.3.0 · MIT license · maintained by [DMG Studio](https://github.com/DMG-Venture-Studio)*
+
+```sh
+fleet init                      # check this Mac
+fleet up                        # provision every worker Mac
+fleet audit                     # what in this repo could run elsewhere?
+fleet run .fleet/jobs/pytest.toml   # lane 1215-a3f9 → i9a (13/14 lanes free, 61% mem free, lan 1ms, load 0.4)
+fleet collect 1215-a3f9         # fetch branch lane/1215-a3f9 into your repo
+fleet doctor                    # what's wrong, and how to fix it
+```
+
+## What does mac-fleet do?
+
+It covers four steps. Each one is a CLI command and a Claude Code skill.
+
+| Step | Command | Skill | What happens |
+|---|---|---|---|
+| Set up | `fleet init`, `fleet up` | `fleet-init` | Checks the main Mac, then provisions every worker: packages, power settings, SSH between all machines, Docker contexts, and a lane runner |
+| Find work | `fleet audit` | `fleet-audit` | Inventories scripts, Makefile targets, test suites, CI jobs, Dockerfiles and open issues, then marks each as good, maybe or not offloadable, and why |
+| Offload | `fleet place`, `fleet run`, `fleet collect` | `fleet-offload` | Picks the best idle Mac, runs the job there in tmux, returns the work as branch `lane/<id>` |
+| Diagnose | `fleet doctor` | `fleet-doctor` | Checks the main Mac, each worker, lanes and notifiers against logs kept on the main Mac, and gives a fix for each finding |
+
+## Who is it for?
+
+People with one main Mac and one or more spare Macs who run long or parallel work: test suites, builds, data jobs, or several AI coding agents at once (Claude Code, Codex, or any CLI). It was built for a desk with two 2019 Intel MacBook Pros and one M1 Mac.
+
+Older Intel Macs are still useful as workers. As of December 2026, a 16-inch 2019 MacBook Pro with an i9-9980HK scores about [6,900 multi-core in Geekbench 6](https://browser.geekbench.com/v6/cpu/14884380), against about 8,600 for an M1 Mac mini ([Geekbench Mac chart](https://browser.geekbench.com/macs/434)). Two of those Intel machines together have about 1.6× the multi-core throughput of the M1, and 128 GB of RAM against its 16 GB. The M1 stays fast and quiet for interactive work, and the Intel machines take the heavy jobs.
+
+## How do I get started?
+
+1. **On your main Mac (the driver):** install [uv](https://docs.astral.sh/uv/) and [Tailscale](https://tailscale.com/download), then:
+   ```sh
+   git clone https://github.com/DMG-Venture-Studio/mac-fleet ~/code/mac-fleet
+   cd ~/code/mac-fleet && ./fleet init --link
+   ```
+2. **On each worker Mac,** in Terminal. It names the Mac `fleet-<name>` and installs Homebrew and Tailscale. It also turns on SSH and allows passwordless `pmset`, and nothing else.
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/DMG-Venture-Studio/mac-fleet/main/bootstrap.sh | bash -s -- i9a
+   ```
+3. **Back on the driver:** run `fleet up`. On first contact it asks for each new Mac's password once. Then run `fleet doctor`.
+4. **Optional, in Claude Code:**
+   ```
+   /plugin marketplace add DMG-Venture-Studio/mac-fleet
+   /plugin install fleet@mac-fleet
+   ```
+
+## How do I find out what to offload?
+
+Run `fleet audit` in a repo. It reads the commands the repo already defines and reports each one as a candidate:
+
+| Source | Example candidate |
+|---|---|
+| `package.json` scripts | `pnpm run test:e2e`, `pnpm run build` |
+| `pyproject.toml` / `tests/` | `uv run pytest -q`, `uv run ruff check .`, `uv run mypy .` |
+| `Makefile`, `justfile` | `make test`, `just bench` |
+| `.github/workflows/*.yml` | each job's `run:` steps, with service containers and secrets flagged |
+| `Dockerfile` | `docker build` |
+| GitHub issues (`--issues`) | agent tasks that need a brief |
+
+Each candidate gets guessed needs (tools, Docker, RAM) and blockers:
+
+- **Not offloadable:** watch, serve and dev commands, interactive UIs, deploys.
+- **Needs work first:** GitHub secrets, CI actions with no local equivalent.
+
+Durations come from earlier lanes, or from GitHub Actions medians when `gh` is set up. `fleet audit --write .fleet/jobs` writes a job file for each good candidate.
+
+The `fleet-audit` skill does the judgment part. It weighs the candidates against free capacity and what you're working on, then proposes a plan. Nothing runs until you approve it.
+
+## How do I offload a job to another Mac?
+
+A job file says what the work needs, never which Mac runs it:
+
+```toml
+title = "Stream CSV export"
+command = 'claude -p "$(cat "$FLEET_BRIEF")" --permission-mode acceptEdits'   # any CLI
+brief = "brief.md"
+
+[needs]
+ram_gb = 6
+tools = ["claude"]     # only Macs that have these
+docker = false
+arch = "any"           # any | x86_64 | arm64
+data = "light"         # heavy = never over a relayed link
+est_min = 40           # short jobs stay on the driver
+```
+
+Then:
+
+```sh
+fleet place job.toml     # where it would go, and why every other Mac was rejected
+fleet run job.toml       # start it
+fleet lanes              # starting / running / done / failed / stopped / lost
+fleet attach <id>        # live terminal
+fleet collect <id>       # fetch the branch, show commits and diffstat
+```
+
+Commit first: a lane gets your last commit, not uncommitted changes.
+
+## How does mac-fleet decide which Mac runs a job?
+
+1. **Probe.** `fleet probe` makes one SSH round trip per Mac. It reads memory pressure, load, running lanes, whether the Mac is on the charger, thermal throttling, Docker, installed tools, which repos are already there, and the connection type from `tailscale ping` (local network, direct or relayed). No agent runs on the workers.
+2. **Filter.** A Mac is skipped if it's unprovisioned, unreachable, on battery, the wrong chip type, missing a tool, without Docker when the job needs it, out of free lanes or memory, or on a relayed link for a heavy-data job.
+3. **Score.** The rest are ranked by free lanes, free memory, whether the repo is already there, connection type, thermal headroom and load.
+4. **Explain.** The pick comes with one line of reasons, and every rejected Mac says why. Interactive jobs and jobs shorter than `local_below_min` (3 minutes by default) stay on the driver.
+
+Lane capacity per Mac is `(RAM − 8 GB) / 4 GB`, so a 64 GB machine gets 14 lanes. You can change both numbers in `fleet.toml`.
+
+## How do results come back?
+
+1. **Hand off:** the driver pushes your commit to a bare repo on the worker over SSH, then sends the command and brief.
+2. **Run:** the worker creates a worktree, runs the command in tmux in a login shell, and commits anything left uncommitted when the command exits.
+3. **Collect:** `fleet collect` fetches branch `lane/<id>` into your repo. Nothing merges automatically, and workers never need GitHub credentials.
+
+While a lane runs, a lease file on the driver tracks it, and a background watcher reports state changes. If a worker stops answering for longer than the lease (15 minutes by default), the lane is marked `lost`. Its output is still saved on the driver, and mac-fleet doesn't retry on its own. Lanes can't start other lanes.
+
+## How do I see offloaded work in cmux?
+
+If you use [cmux](https://cmux.com), the included adapter (`adapters/cmux/fleet-cmux`) adds:
+
+- a workspace group per worker, named **fleet · i9a**
+- a workspace per lane running `fleet attach <id>`
+- a status pill showing starting, running, done, failed or lost
+- a notification when a lane finishes or fails
+
+It targets the cmux CLI documented for 0.64.20 and later. Run `adapters/cmux/fleet-cmux doctor` to check which calls your version supports. The core doesn't depend on it: remove it from `[notify]` in `fleet.toml` to turn it off.
+
+## How do I diagnose problems?
+
+`fleet doctor` runs checks and gives a fix for each finding. Add `--collect` to pull a snapshot from every worker, or `--bundle` to get a shareable tarball with no keys.
+
+Everything doctor reads is stored on the driver under `state/logs/`:
+
+| File | Contents |
+|---|---|
+| `lanes/<id>.log` | each lane's full output, saved when it ends |
+| `fleet.jsonl` | every command: arguments, exit code, duration, error |
+| `probe.jsonl` | every probe, for trends like flapping, throttling or memory |
+| `up-*.log` | full provisioning output |
+| `workers/<name>.txt` | worker snapshots: lanes, tmux, disk, power, tools, failed-lane tails |
+| `notify.log`, `cmux.log`, `watch.log` | notifier and watcher output |
+
+It catches, among other things:
+
+- an agent CLI that isn't logged in on a worker, from auth errors in lane logs
+- outdated lane runners, by hash
+- Macs that keep dropping off, from the probe history
+- thermal throttling, Docker down, low disk, and Macs on battery
+- stuck or lost lanes and failing notifiers
+
+## How does mac-fleet compare to other options?
+
+| | mac-fleet | GitHub Actions self-hosted runners | Ray | ssh + tmux by hand | exo |
+|---|---|---|---|---|---|
+| Runs | any command or agent session, when you ask | CI workflows triggered by GitHub events | Python functions and actors | anything | LLM inference |
+| Picks the machine | yes, with reasons | by runner labels | yes | you do | splits one model across machines |
+| Results come back as | a git branch | CI status and artifacts | Python objects | whatever you copy back | API responses |
+| Intel Macs | yes | yes | [no prebuilt macOS Intel wheels after 2.48](https://discuss.ray.io/t/deprecation-notice-macos-x86-64-wheels/22939) | yes | no; needs Apple Silicon |
+| Multi-machine on macOS | yes | yes | [officially Linux-only](https://github.com/ray-project/ray/blob/master/doc/source/cluster/getting-started.md) | yes | [RDMA over Thunderbolt 5 on macOS 26.2+](https://github.com/exo-explore/exo) |
+| Agent-friendly | JSON CLI, Claude Code plugin, event stream | no | no | no | OpenAI-compatible API |
+
+mac-fleet doesn't pool CPUs into one machine. No tool can make several Macs act as one, and a VM always runs on a single host. mac-fleet sends whole jobs to whichever Mac has room.
+
+## Can I use it from another agent harness?
+
+Yes. The contract is the CLI, which outputs JSON, plus an event stream.
+
+| Command | Output | Exit codes |
+|---|---|---|
+| `fleet audit --json` | candidates with needs, blockers, durations, verdicts | |
+| `fleet probe --json` | live state per machine | |
+| `fleet place job.toml --json` | `{host, reason, ranked, rejected}`; host is a name, `"local"` or `null` | 0 placed, 2 nothing fits |
+| `fleet run job.toml --json` | `{dispatched, lane}` | 0 started, 3 stay local, 2 nothing fits, 1 error |
+| `fleet lanes --json`, `fleet collect <id> --json` | lane records, branch, commits, diffstat | |
+| `fleet doctor --json` | findings with severity, evidence and fix | 1 if any error |
+
+Each lane event is appended to `state/events.jsonl` and sent as JSON to every command listed under `[notify]`:
+
+```json
+{"v": 1, "type": "lane.done", "ts": "2026-12-15T19:59:49Z", "host": "i9a", "text": "lane 1215-a3f9 done on i9a rc=0: Stream CSV export", "lane": {"id": "1215-a3f9", "branch": "lane/1215-a3f9", "rc": "0"}}
+```
+
+Event types: `lane.dispatched`, `lane.running`, `lane.done`, `lane.failed`, `lane.stopped`, `lane.lost`, `lane.collected`.
+
+## FAQ
+
+**Do I need Tailscale?**
+Yes, for now: workers are found through Tailscale. When two Macs are on the same network, traffic between them goes directly over the LAN, so Ethernet still helps.
+
+**Can I mix Intel and Apple Silicon Macs?**
+Yes. Placement knows each Mac's chip type, and a job can require `x86_64` or `arm64`. Intel workers build amd64 Docker images natively.
+
+**Can it run Claude Code sessions on another Mac?**
+Yes. A lane runs any command, including headless `claude -p`. The agent CLI must be logged in on the worker. `fleet doctor` flags lanes that fail with authentication errors.
+
+**Does my code leave my machines?**
+No. Code moves between your own Macs over SSH. Tailscale coordinates the connections but doesn't carry your repository.
+
+**What happens if a worker sleeps or reboots mid-job?**
+The lane is marked `lost` once its lease expires. The output saved so far stays on the driver, and any commits stay on the worker. Run it again with `fleet run`, and placement picks a Mac that's up.
+
+**Does it merge results automatically?**
+No. You get a branch and a diffstat, and merging is up to you.
+
+**Can laptops be workers?**
+Yes. Provisioning installs AlDente so you can cap the charge for always-plugged-in laptops. A laptop running on battery is never chosen.
+
+**Does it support Linux workers?**
+Not yet. Provisioning is macOS-specific, though the lane runner is portable bash.
+
+## Requirements and testing
+
+- **Driver:** macOS with uv, git and Tailscale. Workers: macOS (Intel or Apple Silicon) set up with `bootstrap.sh`. Provisioning uses [pyinfra](https://pyinfra.com).
+- **Tests:** the suite (`uv run --group dev pytest`) drives the real lane runner end to end against simulated workers: done, failed, stopped, lost and collected. It also covers placement, probe parsing, audit, doctor, the cmux adapter against a fake cmux, and the plugin layout. The plugin and marketplace pass `claude plugin validate`.
+- **Not yet covered:** broad testing on real hardware. The cmux adapter is built from cmux's documentation, so check it with its `doctor` command. Reports from real fleets are welcome.
+
+## Security
+
+- `state/keys/` holds a private key for each machine. It lives only on the driver, and `state/` is gitignored.
+- Workers allow passwordless sudo for `/usr/bin/pmset` only.
+- Every fleet Mac trusts every other fleet Mac over SSH. `fleet rm <name>` followed by `fleet up` revokes a machine.
+- Lane commands run as your user on the worker, with whatever that machine's agent CLI is allowed to do.
+
+## Project layout
+
+```
+bootstrap.sh            run once on each worker Mac
+fleet                   CLI entry point (uv)
+fleet.toml              packages, roles, lanes, offload thresholds, notifiers
+fleet_lib/              init, audit, probe, place, lanes, doctor, logs, events, provisioning helpers
+inventory.py, deploy.py pyinfra provisioning
+worker/lane             lane runner installed on workers (bash 3.2)
+adapters/cmux/          cmux notifier
+plugin/                 Claude Code plugin: four skills + bin/fleet
+.claude-plugin/         marketplace entry
+examples/               job.toml + brief.md
+llms.txt                short overview for AI tools
+```
+
+## License and maintainers
+
+MIT. Built and maintained by [DMG Studio](https://github.com/DMG-Venture-Studio), an agent-native venture studio. Issues and pull requests are welcome. See [CHANGELOG.md](CHANGELOG.md) for what changed.

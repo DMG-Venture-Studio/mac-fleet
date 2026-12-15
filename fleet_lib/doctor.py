@@ -1,0 +1,270 @@
+"""fleet doctor: deterministic checks over the driver, each worker, and the local logs.
+
+Every finding has a severity, the evidence, and a fix. Doctor never changes anything;
+it tells you (or an agent) what to run.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import config, discover, lanes, logs, mesh, probe, remote
+
+SEVERITY = {"error": 0, "warn": 1, "info": 2}
+AUTH_RE = re.compile(
+    r"not logged in|please run /login|invalid api key|authentication (failed|error)|unauthorized|\b401\b|"
+    r"keychain|oauth token|credentials? (not found|expired)",
+    re.I,
+)
+
+WORKER_SNAPSHOT = r"""
+L=.fleet/bin/lane
+echo "## host"; hostname; sw_vers 2>/dev/null; uptime
+echo "## disk"; df -h / | tail -n 1
+echo "## power"; pmset -g batt 2>/dev/null | head -n 2; pmset -g therm 2>/dev/null | grep -i limit
+echo "## lane runner"; ls -l "$L" 2>&1; (shasum -a 256 "$L" 2>/dev/null || sha256sum "$L" 2>/dev/null)
+echo "## lanes"; [ -x "$L" ] && "$L" status
+echo "## tmux"; tmux ls 2>&1
+echo "## git identity"; git config --global user.name; git config --global user.email
+echo "## tools"; for t in claude codex docker uv git tmux; do printf "%s: " "$t"; command -v "$t" >/dev/null 2>&1 && ("$t" --version 2>/dev/null | head -n 1) || echo missing; done
+echo "## recent failed lanes"
+for d in .fleet/lanes/*/; do [ -f "$d/status" ] || continue
+  if grep -q "^state=failed" "$d/status"; then echo "--- $(basename "$d")"; tail -n 20 "$d/log" 2>/dev/null; fi
+done 2>/dev/null | tail -n 120
+"""
+
+
+@dataclass
+class Finding:
+    severity: str  # error | warn | info
+    area: str  # driver | host | lanes | notify
+    check: str
+    detail: str
+    fix: str = ""
+    host: str | None = None
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _iso_to_ts(s: str) -> float:
+    try:
+        return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return 0
+
+
+def check_driver(cfg: config.Config) -> list[Finding]:
+    out: list[Finding] = []
+    ts = probe._tailscale()
+    if not ts:
+        out.append(Finding("error", "driver", "tailscale", "Tailscale CLI not found on this Mac",
+                           "Install Tailscale and log in; fleet finds workers through it"))
+    elif not remote._local():
+        try:
+            st = discover.tailscale_status()
+            if st.get("BackendState") not in (None, "Running"):
+                out.append(Finding("error", "driver", "tailscale", f"Tailscale is {st.get('BackendState')}",
+                                   "Open Tailscale and connect"))
+        except (subprocess.CalledProcessError, ValueError, SystemExit) as e:
+            out.append(Finding("error", "driver", "tailscale", f"`tailscale status` failed: {e}", "Open Tailscale and log in"))
+    if not config.ADMIN_KEY.exists():
+        out.append(Finding("warn", "driver", "admin key", "No admin key yet", "Run `fleet init`, then `fleet up`"))
+    elif stat.S_IMODE(config.ADMIN_KEY.stat().st_mode) & 0o077:
+        out.append(Finding("error", "driver", "admin key", f"{config.ADMIN_KEY} is readable by other users",
+                           f"chmod 600 {config.ADMIN_KEY}"))
+    if (config.ROOT / ".git").exists():
+        ignored = subprocess.run(["git", "-C", str(config.ROOT), "check-ignore", "-q", "state/keys/admin"]).returncode == 0
+        if not ignored:
+            out.append(Finding("error", "driver", "state ignored by git", "state/ is not gitignored; private keys could be committed",
+                               "Add `state/` to .gitignore"))
+    ssh_cfg = Path(os.environ.get("FLEET_SSH_DIR", Path.home() / ".ssh")) / "config"
+    if mesh.load_known() and (not ssh_cfg.exists() or mesh.INCLUDE not in ssh_cfg.read_text()):
+        out.append(Finding("warn", "driver", "ssh config", "~/.ssh/config doesn't include ~/.ssh/config.d/*",
+                           "Run `fleet up`; it adds the Include line"))
+    hosts = [json.loads(p.read_text()) for p in config.HOSTS.glob("*.json")] if config.HOSTS.exists() else []
+    if any("orbstack" in (h.get("profile") or {}).get("casks", []) for h in hosts) and not shutil.which("docker"):
+        out.append(Finding("info", "driver", "docker cli", "No docker CLI here, so no Docker contexts for workers",
+                           "brew install docker, then `fleet up`"))
+    return out
+
+
+def check_notify(cfg: config.Config, since: float) -> list[Finding]:
+    out: list[Finding] = []
+    for cmd in cfg.notify:
+        exe = cmd.split()[0]
+        path = exe if os.path.isabs(exe) else str(config.ROOT / exe)
+        if not os.access(path, os.X_OK) and not shutil.which(exe):
+            out.append(Finding("warn", "notify", "notifier", f"{cmd} isn't executable", f"chmod +x {path} or remove it from [notify]"))
+    if config.NOTIFY_LOG.exists():
+        recent = [line for line in config.NOTIFY_LOG.read_text().splitlines()[-200:] if _iso_to_ts(line.split(" ")[0]) >= since]
+        if recent:
+            out.append(Finding("warn", "notify", "notifier errors", f"{len(recent)} failed notifier call(s); last: {recent[-1][:200]}",
+                               f"See {config.NOTIFY_LOG}"))
+    cmux_log = config.LOGS / "cmux.log"
+    if cmux_log.exists():
+        fails = [line for line in cmux_log.read_text().splitlines()[-300:] if " rc=" in line and " rc=0 " not in line]
+        if fails:
+            out.append(Finding("warn", "notify", "cmux calls failing", f"{len(fails)} recent cmux call(s) failed; last: {fails[-1][:200]}",
+                               "Run `adapters/cmux/fleet-cmux doctor` to see which calls your cmux version supports"))
+    return out
+
+
+def check_hosts(cfg: config.Config, views: list[dict], since: float) -> list[Finding]:
+    out: list[Finding] = []
+    lane_sha = _sha(config.ROOT / "worker" / "lane")
+    history = logs.read_jsonl(config.PROBE_HISTORY, since)
+    for v in views:
+        n = v["name"]
+
+        def add(sev: str, check: str, detail: str, fix: str = "") -> None:
+            out.append(Finding(sev, "host", check, detail, fix, n))
+
+        if not v.get("provisioned"):
+            add("warn", "provisioned", "Known on the tailnet but never provisioned", f"fleet up --only {n}")
+        if not v.get("reachable"):
+            add("error", "reachable", f"Can't reach it: {v.get('error', 'no answer')}",
+                "Wake the Mac, check it's on Tailscale (`tailscale status`), and that Remote Login is on")
+            continue
+        if not v.get("lane_runner"):
+            add("warn", "lane runner", "Lane runner isn't installed", f"fleet up --only {n}")
+        elif v.get("lane_sha") and v["lane_sha"] != lane_sha:
+            add("warn", "lane runner", "Lane runner is out of date", f"fleet up --only {n}")
+        if not v.get("on_ac", True):
+            add("warn", "power", "On battery; placement skips it", "Plug it in")
+        if v.get("cpu_speed_limit", 100) < 100:
+            add("warn", "thermal", f"CPU limited to {v['cpu_speed_limit']:.0f}% (thermal throttling)",
+                "Give it airflow or a stand; lanes will run slower here")
+        if v.get("disk_free_gb", 999) < 20:
+            add("warn", "disk", f"{v['disk_free_gb']} GB free", "Clear space; worktrees and Docker images need room")
+        if v.get("mem_free_pct", 100) < 10:
+            add("warn", "memory", f"{v['mem_free_pct']:.0f}% memory free", "Check running lanes and containers")
+        prof_casks = []
+        hp = config.HOSTS / f"{n}.json"
+        if hp.exists():
+            h = json.loads(hp.read_text())
+            prof = h.get("profile") or {}
+            prof_casks = prof.get("casks", [])
+            for m in prof.get("manual", []):
+                add("info", "manual step", m)
+        if "orbstack" in prof_casks and not v.get("docker"):
+            add("warn", "docker", "OrbStack is installed but Docker isn't running", "Open OrbStack once on that Mac")
+        if (v.get("link") or {}).get("class") == "relay":
+            add("info", "link", "Traffic is relayed through Tailscale's servers, not direct",
+                "Put it on the same network or check the firewall; heavy-data jobs won't be placed here")
+        missing = [t for t, ok in (v.get("tools") or {}).items() if not ok]
+        if missing:
+            add("info", "tools", f"Not installed: {', '.join(missing)}", "Jobs that need these won't be placed here")
+        flips = 0
+        prev = None
+        for row in history:
+            hv = next((x for x in row.get("hosts", []) if x.get("name") == n), None)
+            if hv is None:
+                continue
+            if prev is not None and hv.get("reachable") != prev:
+                flips += 1
+            prev = hv.get("reachable")
+        if flips >= 3:
+            add("warn", "flapping", f"Went up and down {flips} times in the probe history", "Check sleep settings and Wi-Fi vs Ethernet")
+    return out
+
+
+def check_lanes(cfg: config.Config, since: float) -> list[Finding]:
+    out: list[Finding] = []
+    leases = lanes.all_leases()
+    now = time.time()
+    active = [x for x in leases if x["state"] in lanes.ACTIVE]
+    if active and not lanes.watcher_alive():
+        out.append(Finding("warn", "lanes", "watcher", f"{len(active)} active lane(s) but no watcher; events won't fire",
+                           "Run `fleet lanes` (or `fleet watch`) to reconcile"))
+    for x in active:
+        if x["state"] == "starting" and now - x["created_ts"] > 300:
+            out.append(Finding("warn", "lanes", "stuck starting", f"Lane {x['id']} has been starting for {int((now - x['created_ts']) / 60)} min",
+                               f"fleet logs {x['id']}; fleet stop {x['id']} if it's wedged", x["host"]))
+    per_host: dict[str, dict[str, int]] = {}
+    for x in leases:
+        if x["created_ts"] < since:
+            continue
+        s = x.get("outcome") or x["state"]
+        per_host.setdefault(x["host"], {}).setdefault(s, 0)
+        per_host[x["host"]][s] += 1
+        log = config.LANE_LOGS / f"{x['id']}.log"
+        if s == "failed" and log.exists():
+            m = AUTH_RE.search(log.read_text()[-20000:])
+            if m:
+                out.append(Finding("error", "lanes", "harness auth", f"Lane {x['id']} failed with “{m.group(0)}”",
+                                   "Log the agent CLI in on that Mac (run it there once, then /login or set its API key)", x["host"]))
+        if s == "failed" and x.get("started") and x.get("ended"):
+            dur = _iso_to_ts(x["ended"]) - _iso_to_ts(x["started"])
+            if 0 <= dur < 20:
+                out.append(Finding("info", "lanes", "fast failure", f"Lane {x['id']} failed after {dur:.0f}s (rc={x.get('rc')})",
+                                   f"fleet logs {x['id']}: usually a missing tool, auth, or a bad command", x["host"]))
+    for host, counts in per_host.items():
+        failed, lost = counts.get("failed", 0), counts.get("lost", 0)
+        total = sum(counts.values())
+        if failed >= 2 and failed / total > 0.5:
+            out.append(Finding("warn", "lanes", "failure rate", f"{failed} of {total} lanes failed here in the window",
+                               "Read the lane logs in state/logs/lanes/", host))
+        if lost:
+            out.append(Finding("warn", "lanes", "lost lanes", f"{lost} lane(s) lost here in the window",
+                               "The Mac slept, rebooted or dropped off; check pmset and FileVault", host))
+    waiting = [x for x in leases if x["state"] in ("done", "failed") and now - x["created_ts"] > 3 * 86400]
+    if waiting:
+        out.append(Finding("info", "lanes", "uncollected", f"{len(waiting)} finished lane(s) older than 3 days not collected",
+                           "fleet collect <id> --clean"))
+    return out
+
+
+def run(cfg: config.Config, hours: float = 24 * 7, fresh: bool = True) -> dict:
+    since = time.time() - hours * 3600
+    views = probe.probe_all(cfg) if fresh else (probe.cached(cfg, 10**9) or [])
+    findings = check_driver(cfg) + check_notify(cfg, since) + check_hosts(cfg, views, since) + check_lanes(cfg, since)
+    findings.sort(key=lambda f: (SEVERITY[f.severity], f.host or "", f.check))
+    counts = {s: sum(f.severity == s for f in findings) for s in SEVERITY}
+    report = {"ts": int(time.time()), "window_hours": hours, "counts": counts,
+              "hosts": [{"name": v["name"], "reachable": v.get("reachable")} for v in views],
+              "findings": [asdict(f) for f in findings]}
+    config.LOGS.mkdir(parents=True, exist_ok=True)
+    (config.LOGS / "doctor-last.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def collect_workers(names: list[str] | None = None) -> dict[str, str]:
+    """Snapshot each worker's lanes, tmux, disk, power, tools and recent failures into state/logs/workers/."""
+    names = names or sorted(mesh.load_known())
+    config.WORKER_LOGS.mkdir(parents=True, exist_ok=True)
+
+    def one(n: str) -> tuple[str, str]:
+        try:
+            res = remote.run_script(n, WORKER_SNAPSHOT, timeout=30)
+            text = res.stdout.decode(errors="replace") + (res.stderr.decode(errors="replace") if res.returncode else "")
+        except (subprocess.TimeoutExpired, OSError) as e:
+            text = f"unreachable: {e}\n"
+        path = config.WORKER_LOGS / f"{n}.txt"
+        path.write_text(f"# {datetime.now().isoformat(timespec='seconds')}\n{text}")
+        return n, str(path)
+
+    return dict(remote.parallel(one, names))
+
+
+def bundle() -> Path:
+    """Tarball of logs and state for sharing, without keys. Lane logs can contain secrets a command printed; read before sharing."""
+    out = config.LOGS / f"doctor-bundle-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
+    with tarfile.open(out, "w:gz") as tar:
+        for p in [config.LOGS, config.LANES, config.HOSTS, config.PROBE, config.KNOWN, config.EVENTS, config.ROOT / "fleet.toml"]:
+            if p.exists():
+                tar.add(p, arcname=str(p.relative_to(config.STATE)) if config.STATE in p.parents or p == config.STATE else p.name,
+                        filter=lambda ti: None if ("keys" in Path(ti.name).parts or ti.name.endswith(".tar.gz")) else ti)
+    return out

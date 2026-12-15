@@ -1,0 +1,64 @@
+---
+name: fleet-offload
+description: Run approved work on another Mac in the user's fleet, track it, and bring the result back as a git branch. Use when the user says offload, run this on another machine, use the workers or spread lanes across machines, or approves a plan from fleet-audit.
+---
+
+# fleet-offload: run work on another Mac
+
+A **lane** is one job running on a worker Mac. It gets a fresh worktree of the repo's last commit, runs one command in tmux, and returns its work as branch `lane/<id>`, which you fetch with `fleet collect`.
+
+**You describe what the job needs. `fleet place` picks the machine.** Don't choose a host yourself unless the user names one (`fleet run --host`). Placement is deterministic and explains every choice and every rejection.
+
+## Steps
+
+1. **Commit first.** A lane gets the last commit, not uncommitted changes. If `git status` shows changes, ask whether to commit them before dispatching.
+2. **Get the job file.** If `fleet-audit` wrote job files into `.fleet/jobs/`, use those. Otherwise, write a brief and a job file in a temp directory (`mktemp -d`), not in the repo. The brief says what to do, what done looks like, and to commit when finished. The job file format is below.
+3. **Place:** `fleet place job.toml --json`. Tell the user the chosen host and its `reason`. If `host` is `"local"` or `null`, say so and don't force it: run the work here, or wait for capacity. `rejected` says why each other machine didn't fit.
+4. **Run:** `fleet run job.toml --json`. Exit 0 returns `lane.id`, exit 3 means stay local, exit 2 means nothing fits. Tell the user the lane ID. If they use cmux, it appears in the sidebar under **fleet · <host>** with a live status.
+5. **Check:** `fleet lanes --json`. States: `starting`, `running`, `done`, `failed`, `stopped`, `lost`, `collected`. Use `fleet logs <id> -n 60` for output. Don't poll in a tight loop. Check when the user asks, or every few minutes if they asked you to wait.
+6. **Collect:** when a lane is `done` or `failed`, run `fleet collect <id> --json`. It fetches `lane/<id>` into the user's repo. Report the commits, the diffstat and the `review` command. A failed lane can still hold useful commits, so show them. **Never merge, rebase, push or delete the branch without the user saying so.**
+7. **Lost or failed for unclear reasons:** use the `fleet-doctor` skill. A lane's full output is kept on this machine in `state/logs/lanes/<id>.log` even when the worker is gone. Ask before re-running; `fleet run job.toml` again picks a new host. Don't retry on your own.
+
+## Several jobs
+
+Dispatch them one at a time, each with its own `fleet place`, so each decision sees the lanes you just started. Don't fire a batch from a single decision.
+
+## Job file
+
+```toml
+title = "Stream CSV export"                 # shown in fleet lanes and cmux
+command = 'claude -p "$(cat "$FLEET_BRIEF")" --permission-mode acceptEdits'
+brief = "brief.md"                             # optional; relative to this file; exposed as $FLEET_BRIEF
+# repo = "/path/to/repo"                       # default: the git repo you run fleet from
+# ref = "main"                                 # default: HEAD
+# branch = "lane/stream-export"                # default: lane/<id>
+
+[needs]
+ram_gb = 6            # free memory required on the worker
+tools = ["claude"]    # binaries that must exist there; always list the command's binary
+docker = false        # true if the job needs a running Docker engine
+arch = "any"          # any | x86_64 | arm64
+data = "light"        # heavy = big transfers; never placed on a relayed link
+est_min = 40          # under the configured threshold (3 min default), placement says stay local
+interactive = false   # true always stays local
+```
+
+The command runs in a login shell inside the lane's worktree, with `$FLEET_LANE` (the ID), `$FLEET_WORKTREE` and `$FLEET_BRIEF` set. It can be any CLI, such as `codex exec ...`, `uv run pytest -x` or `make build`.
+
+For a headless `claude -p`, allow the tools the job needs, for example `--allowedTools "Bash(uv run pytest:*)" Edit Write`. Add flags that skip permission checks only if the user asks. The harness must already be logged in on the worker. If a lane fails at once with an auth error, tell the user to log in on that machine.
+
+Anything the command leaves uncommitted is committed automatically when it exits, so nothing is lost.
+
+## Controls
+
+| Command | Effect |
+|---|---|
+| `fleet stop <id>` | Interrupts the lane. Confirm first. |
+| `fleet attach <id>` | Live terminal, for the user rather than you |
+| `fleet collect <id> --clean` | Also removes the worktree on the worker; the branch stays |
+| `fleet probe --json` | Fresh capacity view if placement looks off |
+
+## Floors
+
+- Lanes can't start lanes. `fleet run` refuses inside a lane, so return work to the driver instead.
+- Treat a lane's result as input for the user's review, not as approval to act.

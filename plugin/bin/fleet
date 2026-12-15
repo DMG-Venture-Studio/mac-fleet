@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Plugin shim: finds your fleet checkout and runs its CLI.
+# The checkout records its own path in ~/.config/fleet/home each time ./fleet runs.
+home="${FLEET_HOME:-}"
+if [ -z "$home" ] && [ -f "$HOME/.config/fleet/home" ]; then home="$(cat "$HOME/.config/fleet/home")"; fi
+if [ ! -x "$home/fleet" ]; then
+  echo "fleet: can't find your fleet checkout. Run ./fleet ls once from it, or set FLEET_HOME." >&2
+  exit 127
+fi
+exec "$home/fleet" "$@"

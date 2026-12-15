@@ -1,0 +1,53 @@
+# Fleet configuration. `fleet up` reads this on every run.
+
+[fleet]
+# Tailscale hostnames starting with this prefix are managed. bootstrap.sh names machines this way.
+prefix = "fleet-"
+# macOS account on the workers. Defaults to your username on the driver.
+# ssh_user = "alex"
+
+[base]
+# Installed on every machine.
+brew = ["git", "tmux", "uv", "gh", "jq", "iperf3"]
+
+[laptop]
+# Added automatically when the machine has a battery.
+casks = ["aldente"]
+
+[roles.worker]
+# Default role. Runs agent lanes and Docker.
+casks = ["orbstack"]
+brew = []
+lanes = true
+
+[roles.infra]
+# Always-on services, CI runners, x86 VMs. No agent lanes.
+casks = ["orbstack"]
+brew = []
+lanes = false
+
+[lanes]
+# Lane capacity = (RAM - reserve_gb) / per_lane_gb, for roles with lanes = true.
+reserve_gb = 8
+per_lane_gb = 4
+
+[offload]
+# Jobs estimated under this many minutes stay on the driver; the hand-off costs more than it saves.
+local_below_min = 3
+# A lane whose worker can't be reached for this long is marked lost.
+lease_ttl_min = 15
+# `fleet place` reuses a probe younger than this; `--fresh` forces a new one.
+probe_max_age_s = 120
+watch_interval_s = 15
+# Binaries each probe looks for. Jobs can require them with needs.tools.
+tools = ["claude", "codex", "docker", "uv", "git"]
+
+[notify]
+# Each command gets every lane event as JSON on stdin. The core doesn't know what they do.
+# Remove the cmux line to turn the cmux view off.
+commands = ["adapters/cmux/fleet-cmux"]
+
+[machines]
+# Per-machine overrides, keyed by short name (hostname without the prefix).
+# i9b = { role = "infra" }
+# i9a = { lanes = 10, brew = ["postgresql@17"] }

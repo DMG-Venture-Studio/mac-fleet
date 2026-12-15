@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""cmux view for fleet lanes. fleet pipes each lane event to this script as JSON on stdin.
+
+Each worker gets a cmux workspace group named "fleet · <host>". Each lane gets a workspace
+in that group that runs `fleet attach <id>`, so you can watch it live, plus a status pill
+that follows the lane: starting, running, done, failed, lost. A notification fires when a
+lane finishes, fails or is lost.
+
+The fleet core doesn't depend on this. Remove it from [notify] in fleet.toml and nothing
+else changes. Every cmux call is best-effort and logged to state/logs/cmux.log.
+
+Built against the cmux CLI as documented for 0.64.20+: new-workspace, set-status, log,
+notify, and `cmux rpc workspace.group.*`. Run `fleet-cmux doctor` to see which of those
+work on your version.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+STATE = Path(os.environ.get("FLEET_STATE", ROOT / "state"))
+MAP = STATE / "cmux.json"
+LOG = STATE / "logs" / "cmux.log"
+FLEET_BIN = os.environ.get("FLEET_BIN") or str(ROOT / "fleet")
+UUID = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+REF = re.compile(r"workspace:\d+")
+
+# event -> (pill text, SF Symbol, color)
+STYLE = {
+    "lane.dispatched": ("starting on {host}", "arrow.up.forward.circle", "#0A84FF"),
+    "lane.starting": ("starting on {host}", "arrow.up.forward.circle", "#0A84FF"),
+    "lane.running": ("running on {host}", "bolt.circle", "#0A84FF"),
+    "lane.done": ("done · {host}", "checkmark.circle", "#30D158"),
+    "lane.failed": ("failed rc={rc} · {host}", "xmark.octagon", "#FF453A"),
+    "lane.stopped": ("stopped · {host}", "stop.circle", "#8E8E93"),
+    "lane.lost": ("lost · {host}", "exclamationmark.triangle", "#FF9F0A"),
+    "lane.collected": ("collected · {outcome}", "tray.and.arrow.down", "#8E8E93"),
+}
+LOG_LEVEL = {"lane.done": "success", "lane.failed": "error", "lane.lost": "warning", "lane.stopped": "warning"}
+NOTIFY = {"lane.done", "lane.failed", "lane.lost"}
+
+
+def cmux_bin() -> str | None:
+    for c in (os.environ.get("CMUX_BIN"), shutil.which("cmux"),
+              "/Applications/cmux.app/Contents/Resources/bin/cmux", "/Applications/cmux.app/Contents/MacOS/cmux-cli"):
+        if c and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def _log(line: str) -> None:
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as f:
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {line}\n")
+
+
+def call(*args: str) -> tuple[int, str]:
+    exe = cmux_bin()
+    if not exe:
+        return 127, ""
+    try:
+        res = subprocess.run([exe, *args], capture_output=True, text=True, timeout=10)
+        out = (res.stdout or "") + (res.stderr or "")
+        _log(f"rc={res.returncode} cmux {shlex.join(args)} -> {out.strip()[:300]}")
+        return res.returncode, out
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _log(f"error cmux {shlex.join(args)}: {e}")
+        return 1, ""
+
+
+def load_map() -> dict:
+    try:
+        m = json.loads(MAP.read_text())
+    except (OSError, ValueError):
+        m = {}
+    m.setdefault("groups", {})
+    m.setdefault("lanes", {})
+    return m
+
+
+def save_map(m: dict) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    MAP.write_text(json.dumps(m, indent=2) + "\n")
+
+
+def _find_id(obj, name: str | None = None) -> str | None:
+    """Pull a group id out of whatever JSON shape cmux returns. With name, match that group."""
+    if isinstance(obj, dict):
+        if name is None or obj.get("name") == name or obj.get("title") == name:
+            for key in ("group_id", "id", "uuid", "ref"):
+                if isinstance(obj.get(key), str):
+                    return obj[key]
+        for v in obj.values():
+            found = _find_id(v, name)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _find_id(v, name)
+            if found:
+                return found
+    return None
+
+
+def _json(out: str):
+    try:
+        return json.loads(out)
+    except ValueError:
+        return None
+
+
+def ensure_group(host: str) -> str | None:
+    name = f"fleet · {host}"
+    rc, out = call("rpc", "workspace.group.list")
+    if rc == 0:
+        gid = _find_id(_json(out), name)
+        if gid:
+            return gid
+    # Creating a group also pulls the focused workspace into it, so note that one and put it back.
+    _, cur = call("--json", "--id-format", "uuids", "current-workspace")
+    current = UUID.search(cur)
+    rc, out = call("rpc", "workspace.group.create", json.dumps({"name": name}, ensure_ascii=False))
+    if rc != 0:
+        return None
+    gid = _find_id(_json(out)) or (UUID.search(out).group(0) if UUID.search(out) else None)
+    if gid and current:
+        call("rpc", "workspace.group.remove", json.dumps({"group_id": gid, "workspace_id": current.group(0)}))
+    return gid
+
+
+def open_workspace(lane: dict, host: str) -> dict:
+    name = f"⇢ {host} · {lane.get('title', lane['id'])[:40]}"
+    cmd = f"{shlex.quote(FLEET_BIN)} attach {lane['id']}"
+    cwd = lane.get("repo_path") or str(Path.home())
+    base = ["--json", "--id-format", "both", "new-workspace", "--name", name, "--cwd", cwd, "--command", cmd]
+    rc, out = call(*base, "--focus", "false")  # don't steal focus, where supported
+    if rc != 0:
+        rc, out = call(*base)
+    if rc != 0:
+        return {}
+    uuid, ref = UUID.search(out), REF.search(out)
+    return {"uuid": uuid.group(0) if uuid else None, "ref": ref.group(0) if ref else None}
+
+
+def _target(ws: dict) -> list[str]:
+    t = ws.get("ref") or ws.get("uuid")
+    return ["--workspace", t] if t else []
+
+
+def handle(ev: dict) -> None:
+    t, lane, host = ev["type"], ev["lane"], ev.get("host") or ev["lane"].get("host")
+    m = load_map()
+    ws = m["lanes"].get(lane["id"])
+    if t == "lane.dispatched" and ws is None:
+        ws = open_workspace(lane, host)
+        gid = ensure_group(host)
+        if gid and (ws.get("uuid") or ws.get("ref")):
+            call("rpc", "workspace.group.add", json.dumps({"group_id": gid, "workspace_id": ws.get("uuid") or ws["ref"]}))
+        m = load_map()
+        m["groups"][host] = gid
+        m["lanes"][lane["id"]] = ws
+        save_map(m)
+    ws = ws or {}
+    if t in STYLE and _target(ws):
+        text, icon, color = STYLE[t]
+        text = text.format(host=host, rc=lane.get("rc") or "?", outcome=lane.get("outcome", ""))
+        call("set-status", "fleet", text, "--icon", icon, "--color", color, *_target(ws))
+        if t in LOG_LEVEL:
+            call("log", "--level", LOG_LEVEL[t], "--source", "fleet", *_target(ws), "--", ev.get("text", t))
+    if t in NOTIFY:
+        call("notify", "--title", f"Lane {lane['id']} {t.split('.')[1]}", "--subtitle", host,
+             "--body", lane.get("title", ""), *_target(ws))
+
+
+def doctor() -> int:
+    exe = cmux_bin()
+    print(f"cmux binary: {exe or 'not found (set CMUX_BIN or symlink cmux into PATH)'}")
+    if not exe:
+        return 1
+    checks = [
+        ("version", ["--version"]),
+        ("list workspaces", ["--json", "list-workspaces"]),
+        ("current workspace", ["--json", "--id-format", "uuids", "current-workspace"]),
+        ("workspace groups", ["rpc", "workspace.group.list"]),
+    ]
+    for label, args in checks:
+        rc, out = call(*args)
+        print(f"{'ok  ' if rc == 0 else 'FAIL'} {label}: {out.strip().splitlines()[0][:100] if out.strip() else ''}")
+    print(f"log: {LOG}")
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "doctor":
+        return doctor()
+    if not cmux_bin():
+        return 0  # no cmux on this machine; nothing to show
+    try:
+        handle(json.loads(sys.stdin.read()))
+    except Exception as e:  # a display problem must never break fleet
+        _log(f"error handling event: {e!r}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
