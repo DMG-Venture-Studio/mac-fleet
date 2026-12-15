@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 (2026-12-15)
+
+- **One shared queue across repos:** `fleet propose`, `fleet queue`, `fleet approve`, `fleet reject`, and `fleet audit --propose [--approve]`. Proposals record their repo and session, and re-proposing the same job is ignored.
+- **`fleet drain`, the orchestrator:** fair share across repos by running lanes per unit of priority, `[repos.<name>] max_lanes` caps, a `touches` overlap guard, and `--dry` to see why work waits. `auto_drain = true` lets the background watcher keep draining.
+- **`fleet board`:** one view of this Mac (load, memory, live agent sessions per repo), the workers, every lane, the queue, and a per-repo rollup.
+- **`fleet top`:** live interactive board with keys to attach, approve, drain, toggle auto-drain, collect, stop and reject.
+- **`fleet insights`:** finds lost parallelism in the logs (main Mac saturated while workers idle, queue not draining, capacity-bound time with a `per_lane_gb` check, hot repos, tiny lanes, repeated rejections, overlap and cap holds, approval and start waits).
+- **More logs:** placement decisions go to `logs/placements.jsonl`, and probe history now records the main Mac and queue depth.
+- **New `fleet-board` skill.** `fleet-audit` and `fleet-offload` now take the board into account.
+- **Fix:** the lane runner now finds its own folders from where it's installed rather than from `$HOME`.
+
 ## 0.3.0 (2026-12-15)
 
 - `fleet init`: checks the driver, creates the admin key, links `fleet` into `~/.local/bin`, and prints the bootstrap one-liner.

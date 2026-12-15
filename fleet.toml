@@ -42,6 +42,17 @@ watch_interval_s = 15
 # Binaries each probe looks for. Jobs can require them with needs.tools.
 tools = ["claude", "codex", "docker", "uv", "git"]
 
+[board]
+# Processes counted as agent sessions on this Mac, per repo, on `fleet board` and `fleet top`.
+agents = ["claude", "codex", "aider", "gemini", "opencode", "cursor-agent"]
+# When true, the background watcher starts approved queue items as lanes free up.
+auto_drain = false
+
+# Per-repo limits for `fleet drain`, keyed by repo folder name.
+# [repos.web-app]
+# max_lanes = 6     # never more than this many lanes at once for this repo
+# priority = 2      # higher goes first when lanes are scarce (default 1)
+
 [notify]
 # Each command gets every lane event as JSON on stdin. The core doesn't know what they do.
 # Remove the cmux line to turn the cmux view off.

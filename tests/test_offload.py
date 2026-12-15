@@ -288,19 +288,20 @@ def test_plugin_layout():
     manifest = json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())
     assert manifest["name"] == entry["name"] == "fleet"
     assert os.access(plugin / "bin" / "fleet", os.X_OK)
-    assert sorted(d.name for d in (plugin / "skills").iterdir()) == ["fleet-audit", "fleet-doctor", "fleet-init", "fleet-offload"]
-    for skill in ("fleet-init", "fleet-audit", "fleet-offload", "fleet-doctor"):
+    assert sorted(d.name for d in (plugin / "skills").iterdir()) == ["fleet-audit", "fleet-board", "fleet-doctor", "fleet-init", "fleet-offload"]
+    for skill in ("fleet-init", "fleet-audit", "fleet-board", "fleet-offload", "fleet-doctor"):
         text = (plugin / "skills" / skill / "SKILL.md").read_text()
         front = re.match(r"---\n(.*?)\n---\n", text, re.S).group(1)
         assert f"name: {skill}" in front and "description: " in front
         # every fleet subcommand a skill mentions must exist
         for cmd in set(re.findall(r"`fleet ([a-z]+)", text)):
             assert cmd in {"init", "audit", "doctor", "ls", "probe", "events", "up", "rm", "place", "run", "lanes", "logs",
-                           "collect", "stop", "attach"}, cmd
+                           "collect", "stop", "attach", "board", "top", "propose", "queue", "approve", "reject", "drain",
+                           "insights"}, cmd
 
 
 def test_cli_help_lists_every_skill_command():
     out = subprocess.run([sys.executable, "-m", "fleet_lib", "--help"], cwd=ROOT, capture_output=True, text=True).stdout
     for cmd in ("init", "audit", "doctor", "up", "ls", "rm", "probe", "place", "run", "lanes", "watch", "collect", "stop",
-                "attach", "logs", "events"):
+                "attach", "logs", "events", "board", "top", "propose", "queue", "approve", "reject", "drain", "insights"):
         assert cmd in out

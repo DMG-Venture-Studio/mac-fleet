@@ -8,7 +8,7 @@
     {
       "name": "fleet",
       "source": "./plugin",
-      "description": "Use spare Macs as a build and agent farm: set up workers, audit what to offload, run it as git-branch lanes, and diagnose problems."
+      "description": "Use spare Macs as a build and agent farm: set up workers, audit what to offload, orchestrate a shared queue across repos, run lanes, and diagnose problems."
     }
   ]
 }

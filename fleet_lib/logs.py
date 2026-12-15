@@ -33,13 +33,23 @@ def command(argv: list[str], rc: int, secs: float, error: str | None = None) -> 
     _append(config.CMD_LOG, {"ts": int(time.time()), "argv": argv, "rc": rc, "secs": round(secs, 2), "error": error})
 
 
-def probe(views: list[dict]) -> None:
+def probe(views: list[dict], driver: dict | None = None, queue: dict | None = None) -> None:
+    """One row per probe. `driver` is the main Mac; `queue` counts approved work waiting, per repo."""
     keep = ("name", "reachable", "error", "lanes_running", "lanes_capacity", "mem_free_pct", "load1",
             "cpu_speed_limit", "on_ac", "docker", "disk_free_gb")
-    _append(config.PROBE_HISTORY, {
+    row = {
         "ts": int(time.time()),
         "hosts": [{**{k: v.get(k) for k in keep}, "link": (v.get("link") or {}).get("class")} for v in views],
-    })
+    }
+    if driver:
+        row["driver"] = {k: driver.get(k) for k in ("load_ratio", "mem_free_pct", "sessions_by_repo")}
+    if queue is not None:
+        row["queue"] = queue
+    _append(config.PROBE_HISTORY, row)
+
+
+def placement(record: dict) -> None:
+    _append(config.PLACEMENTS, {"ts": int(time.time()), **record})
 
 
 def read_jsonl(path: Path, since: float = 0) -> list[dict]:

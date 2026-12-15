@@ -13,7 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import audit as audit_mod
-from . import config, discover, doctor, events, lanes, logs, mesh, probe
+from . import board as board_mod
+from . import config, discover, doctor, drain, events, insights, lanes, logs, mesh, probe, queue
 from . import init as init_mod
 from .config import ADMIN_KEY, HOSTS, KEYS, RETIRED, ROOT, STATE, TARGETS
 from .place import Needs, place
@@ -270,7 +271,10 @@ def _decide(cfg: config.Config, job: dict, fresh: bool):
         except lanes.LaneError:
             pass
     views, ts = _views(cfg, fresh)
-    return place(needs, views, lanes.pending_by_host(ts), cfg.local_below_min)
+    d = place(needs, views, lanes.pending_by_host(ts), cfg.local_below_min)
+    logs.placement({"source": "place", "repo": needs.repo, "title": job.get("title") or job["command"][:60],
+                    "host": d.host, "reason": d.reason, "rejected": d.rejected})
+    return d
 
 
 def _job_from_args(args: argparse.Namespace) -> dict:
@@ -413,6 +417,15 @@ def cmd_audit(args: argparse.Namespace) -> int:
     r["capacity"] = {"free_lanes": free, "probe_age_ok": bool(cached)}
     if args.write:
         r["written"] = [str(p) for p in audit_mod.write_jobs(r, Path(args.write))]
+    if args.propose:
+        verdicts = ("good", "maybe") if args.include_maybe else ("good",)
+        cfg = config.load()
+        r["proposed"] = []
+        for c in r["candidates"]:
+            if c["verdict"] in verdicts and c["kind"] != "agent-task":
+                prop, created = queue.propose(cfg, queue.job_from_candidate(c, r["root"]), source=f"audit:{c['id']}",
+                                              approve=args.approve, proposed_by=args.by)
+                r["proposed"].append({"id": prop["id"], "title": c["title"], "state": prop["state"], "new": created})
     if args.json:
         _json(r)
         return 0
@@ -434,6 +447,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 print(f"  - {b}")
     if r.get("written"):
         print(f"\nWrote {len(r['written'])} job file(s) to {args.write}. Review them, then `fleet run <file>`.")
+    if r.get("proposed") is not None:
+        new_n = sum(p["new"] for p in r["proposed"])
+        print(f"\nQueued {new_n} new proposal(s) ({len(r['proposed']) - new_n} already queued). See `fleet board`; "
+              + ("they're approved, `fleet drain` starts them." if args.approve else "approve with `fleet approve --repo " + r["repo"] + "`."))
     return 0
 
 
@@ -462,6 +479,110 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(f"\nBundle (no keys; lane logs may contain secrets, read before sharing): {r['bundle']}")
         print(f"\nLogs: {config.LOGS}")
     return 1 if r["counts"]["error"] else 0
+
+
+def cmd_propose(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    job = lanes.load_job(args.job)
+    job["touches"] = queue.valid_touches(job.get("touches"))
+    p, created = queue.propose(cfg, job, priority=args.priority, proposed_by=args.by, approve=args.approve)
+    if args.json:
+        _json({"created": created, "proposal": p})
+    else:
+        print(f"{'queued' if created else 'already queued'} {p['id']} ({p['state']}) in {p['repo_name']}: {p['job']['title']}")
+    return 0
+
+
+def _queue_rows(ps: list[dict]) -> None:
+    rows = [("ID", "REPO", "STATE", "PRI", "AGE", "BY", "WHAT")]
+    now = time.time()
+    for p in ps:
+        rows.append((p["id"], p["repo_name"], p["state"], str(p["priority"]), f"{int((now - p['created_ts']) / 60)}m",
+                     p["proposed_by"][:14], p["job"]["title"][:50] + (f"  [{p['note'][:40]}]" if p.get("note") else "")))
+    _table(rows)
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    ps = queue.all_proposals(None if args.all else queue.OPEN)
+    if args.repo:
+        ps = [p for p in ps if p["repo_name"] == args.repo]
+    if args.json:
+        _json(ps)
+    elif ps:
+        _queue_rows(ps)
+    else:
+        print("Queue is empty.")
+    return 0
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    if not args.ids and not args.all and not args.repo:
+        print("Name proposals, or use --all or --repo.", file=sys.stderr)
+        return 1
+    done = queue.approve_ids(config.load(), args.ids or None, args.repo)
+    print(f"approved {len(done)}: {', '.join(p['id'] for p in done) or '-'}")
+    return 0
+
+
+def cmd_reject(args: argparse.Namespace) -> int:
+    p = queue.reject(config.load(), args.id, args.reason or "")
+    print(f"rejected {p['id']}")
+    return 0
+
+
+def cmd_drain(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    if args.watch:
+        print("draining as lanes free up; Ctrl-C to stop", flush=True)
+        try:
+            while True:
+                lanes.reconcile(cfg)
+                rep = drain.drain(cfg)
+                for d in rep["dispatched"]:
+                    print(f"{events.now_iso()} {d['proposal']} → lane {d['lane']} on {d['host']} ({d['reason']})", flush=True)
+                time.sleep(args.interval or cfg.watch_interval_s)
+        except KeyboardInterrupt:
+            return 0
+    rep = drain.drain(cfg, dry=args.dry, limit=args.limit)
+    if args.json:
+        _json(rep)
+        return 0
+    verb = "would start" if args.dry else "started"
+    print(f"{verb} {len(rep['dispatched'])} lane(s)" + (f"; {rep.get('stopped')}" if rep.get("stopped") else ""))
+    for d in rep["dispatched"]:
+        print(f"  {d['proposal']} [{d['repo']}] → {d['host']}" + (f" as lane {d['lane']}" if d.get("lane") else "") + f": {d['reason']}")
+    for pid, why in {**rep["held"], **rep["skipped"]}.items():
+        print(f"  waiting {pid}: {why}")
+    return 0
+
+
+def cmd_board(args: argparse.Namespace) -> int:
+    snap = board_mod.snapshot(config.load(), fresh=args.fresh, with_insights=not args.no_insights)
+    if args.json:
+        _json(snap)
+        return 0
+    from . import top
+    from rich.console import Console
+    Console().print(top.render(snap, auto=snap["auto_drain"]))
+    return 0
+
+
+def cmd_top(args: argparse.Namespace) -> int:
+    from . import top
+    return top.run(config.load(), once=args.once, interval=args.interval)
+
+
+def cmd_insights(args: argparse.Namespace) -> int:
+    found = insights.analyze(config.load(), args.hours)
+    if args.json:
+        _json(found)
+        return 0
+    if not found:
+        print("Not enough history yet. Insights come from probes, placements, lanes and the queue; keep using fleet and check back.")
+        return 0
+    for i in found:
+        print(f"{'WARN' if i['severity'] == 'warn' else 'info'}  {i['title']}\n      {i['evidence']}\n      → {i['suggestion']}\n")
+    return 0
 
 
 def cmd_rm(args: argparse.Namespace) -> int:
@@ -503,6 +624,38 @@ def main(argv: list[str] | None = None) -> int:
     au.add_argument("--issues", nargs="?", const=True, metavar="LABEL", help="include open GitHub issues as agent tasks")
     au.add_argument("--no-gh", action="store_true", help="skip GitHub Actions durations and issues")
     au.add_argument("--write", metavar="DIR", help="write a job file per good candidate")
+    au.add_argument("--propose", action="store_true", help="add good candidates to the shared queue")
+    au.add_argument("--include-maybe", action="store_true", help="with --propose, also queue 'maybe' candidates")
+    au.add_argument("--approve", action="store_true", help="with --propose, approve them too")
+    au.add_argument("--by", help="who is proposing (default: $FLEET_PROPOSER or 'manual')")
+    bo = add("board", cmd_board, "one view across repos: this Mac, workers, lanes, queue, insights", True)
+    bo.add_argument("--fresh", action="store_true", help="probe now")
+    bo.add_argument("--no-insights", action="store_true")
+    tp = add("top", cmd_top, "live interactive board (keys: enter, a, d, A, c, x, q)")
+    tp.add_argument("--once", action="store_true", help="print one frame and exit")
+    tp.add_argument("--interval", type=float, default=5)
+    pr_ = add("propose", cmd_propose, "add a job to the shared queue", True)
+    pr_.add_argument("job")
+    pr_.add_argument("--priority", type=int)
+    pr_.add_argument("--approve", action="store_true")
+    pr_.add_argument("--by", help="who is proposing (default: $FLEET_PROPOSER or 'manual')")
+    qu = add("queue", cmd_queue, "list proposals across repos", True)
+    qu.add_argument("--repo")
+    qu.add_argument("--all", action="store_true", help="include dispatched and rejected")
+    ap_ = add("approve", cmd_approve, "approve proposals so drain can start them")
+    ap_.add_argument("ids", nargs="*")
+    ap_.add_argument("--all", action="store_true")
+    ap_.add_argument("--repo")
+    rj = add("reject", cmd_reject, "drop a proposal")
+    rj.add_argument("id")
+    rj.add_argument("--reason")
+    dn = add("drain", cmd_drain, "start approved work fairly across repos as lanes free up", True)
+    dn.add_argument("--dry", action="store_true", help="show what would start and why the rest waits")
+    dn.add_argument("--limit", type=int)
+    dn.add_argument("--watch", action="store_true", help="keep draining until Ctrl-C")
+    dn.add_argument("--interval", type=int)
+    ins = add("insights", cmd_insights, "where parallelism is being lost, from the logs", True)
+    ins.add_argument("--hours", type=float, default=24 * 7)
     dr = add("doctor", cmd_doctor, "check the driver, workers, lanes and logs; say what to fix", True)
     dr.add_argument("--collect", action="store_true", help="pull a snapshot from each worker into state/logs/workers")
     dr.add_argument("--bundle", action="store_true", help="write a shareable tarball of logs and state (no keys)")
@@ -556,5 +709,5 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fleet: {e}", file=sys.stderr)
         return 1
     finally:
-        if args.cmd not in ("watch", "attach"):
+        if args.cmd not in ("watch", "attach", "top"):
             logs.command(sys.argv[1:] if argv is None else argv, rc, time.time() - started, error)

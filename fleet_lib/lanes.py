@@ -170,6 +170,8 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
         "needs": job.get("needs", {}),
         "placement": reason,
         "dirty_at_dispatch": dirty,
+        "touches": job.get("touches") or [],
+        "proposal_id": job.get("proposal_id"),
     }
     save(lease)
     events.emit(cfg, "lane.dispatched", lease, f"lane {lane_id} → {host}: {lease['title']}")
@@ -322,9 +324,17 @@ def watch(cfg: config.Config, forever: bool = False, interval: int | None = None
     config.WATCH_PID.write_text(str(os.getpid()))
     try:
         while True:
-            for ev in reconcile(cfg):
+            changes = reconcile(cfg)
+            for ev in changes:
                 out(f"{ev['ts']} {ev['text']}")
-            if not forever and not any(lease["state"] in ACTIVE for lease in all_leases()):
+            waiting = False
+            if cfg.auto_drain:
+                from . import drain, queue  # the orchestrator rides the same loop when it's on
+                waiting = bool(queue.all_proposals(("approved",)))
+                if waiting and (changes or not any(x["state"] in ACTIVE for x in all_leases())):
+                    for d in drain.drain(cfg)["dispatched"]:
+                        out(f"{events.now_iso()} drain: {d['proposal']} → lane {d['lane']} on {d['host']}")
+            if not forever and not waiting and not any(lease["state"] in ACTIVE for lease in all_leases()):
                 return
             time.sleep(interval or cfg.watch_interval_s)
     finally:

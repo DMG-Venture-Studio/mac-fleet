@@ -3,7 +3,7 @@ name = "fleet"
 version = "0.1.0"
 description = "Provision a small fleet of Macs from one driver machine"
 requires-python = ">=3.11"
-dependencies = ["pyinfra>=3.11,<4", "pyyaml>=6"]
+dependencies = ["pyinfra>=3.11,<4", "pyyaml>=6", "rich>=13.7"]
 
 [dependency-groups]
 dev = ["pytest>=8"]

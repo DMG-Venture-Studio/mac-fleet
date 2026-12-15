@@ -2,25 +2,28 @@
 
 **mac-fleet is an open-source command-line tool and Claude Code plugin that turns spare Macs into a build and agent farm.** It provisions each Mac over Tailscale, finds work in your repo worth offloading, picks the Mac with room for each job, runs the job in a git worktree there, and brings the result back as a branch you review.
 
-*Last updated: December 15, 2026 · v0.3.0 · MIT license · maintained by [DMG Studio](https://github.com/DMG-Venture-Studio)*
+*Last updated: December 15, 2026 · v0.4.0 · MIT license · maintained by [DMG Studio](https://github.com/DMG-Venture-Studio)*
 
 ```sh
 fleet init                      # check this Mac
 fleet up                        # provision every worker Mac
-fleet audit                     # what in this repo could run elsewhere?
-fleet run .fleet/jobs/pytest.toml   # lane 1215-a3f9 → i9a (13/14 lanes free, 61% mem free, lan 1ms, load 0.4)
+fleet audit --propose           # queue what in this repo could run elsewhere
+fleet approve --repo web-app && fleet drain   # start it fairly across repos
+fleet top                       # live board: this Mac, workers, lanes, queue, insights
 fleet collect 1215-a3f9         # fetch branch lane/1215-a3f9 into your repo
+fleet insights                  # where parallelism is being lost
 fleet doctor                    # what's wrong, and how to fix it
 ```
 
 ## What does mac-fleet do?
 
-It covers four steps. Each one is a CLI command and a Claude Code skill.
+It covers five steps. Each one is a CLI command and a Claude Code skill.
 
 | Step | Command | Skill | What happens |
 |---|---|---|---|
 | Set up | `fleet init`, `fleet up` | `fleet-init` | Checks the main Mac, then provisions every worker: packages, power settings, SSH between all machines, Docker contexts, and a lane runner |
 | Find work | `fleet audit` | `fleet-audit` | Inventories scripts, Makefile targets, test suites, CI jobs, Dockerfiles and open issues, then marks each as good, maybe or not offloadable, and why |
+| Orchestrate | `fleet board`, `fleet top`, `fleet propose`, `fleet approve`, `fleet drain`, `fleet insights` | `fleet-board` | Keeps one shared queue across every repo and session, starts approved work fairly as lanes free up, and finds where parallelism is lost |
 | Offload | `fleet place`, `fleet run`, `fleet collect` | `fleet-offload` | Picks the best idle Mac, runs the job there in tmux, returns the work as branch `lane/<id>` |
 | Diagnose | `fleet doctor` | `fleet-doctor` | Checks the main Mac, each worker, lanes and notifiers against logs kept on the main Mac, and gives a fix for each finding |
 
@@ -100,6 +103,64 @@ fleet collect <id>       # fetch the branch, show commits and diffstat
 
 Commit first: a lane gets your last commit, not uncommitted changes.
 
+## How do I coordinate work across several repos and agent sessions?
+
+Find work per repo, but schedule it for the whole machine. Every repo and session proposes into **one shared queue** on the main Mac, and one orchestrator starts approved work fairly:
+
+1. **Propose.** Run `fleet audit --propose` in each repo, or `fleet propose job.toml` for agent tasks. Proposals record which repo and session they came from (`--by`), and the queue ignores a second copy of the same job.
+2. **Approve.** `fleet approve <ids>`, `--repo <name>` or `--all`. Routine work can be approved at proposal time with `--approve`.
+3. **Drain.** `fleet drain` starts approved work as lanes free up:
+   - The repo with the fewest running lanes per unit of priority goes first, then higher priority, then oldest.
+   - A repo at its `max_lanes` waits.
+   - A job whose `touches` paths overlap a running lane in the same repo waits.
+   - `fleet drain --dry` shows what would start and why everything else waits. `auto_drain = true` in `fleet.toml` lets the background watcher keep draining.
+
+Per-repo limits live in `fleet.toml`:
+
+```toml
+[repos.web-app]
+max_lanes = 6
+priority = 2
+```
+
+**Why not let sessions coordinate in conversation?** Each agent session only sees itself, and the conversation is gone when it ends. The board is on disk on the main Mac, so every session reads the same state. That includes which repos have live agent sessions on the main Mac right now: `fleet board` finds running `claude`, `codex`, `aider` and similar processes and maps each to its git repo.
+
+## Is there a live view?
+
+`fleet top` is an interactive, auto-refreshing board in your terminal:
+
+- **This Mac:** load, free memory, and agent sessions per repo
+- **Workers:** lanes in use, memory, load, connection type, power, throttling, Docker
+- **Repos:** sessions, lanes, approved and proposed work, caps and priority
+- **Lanes and queue:** every running lane and open proposal, selectable
+- **Insights:** the top parallelism findings
+
+Keys: ↑↓ select · enter attach to a lane / approve a proposal · `a` approve all · `d` drain · `A` toggle auto-drain · `c` collect · `x` stop · `X` reject · `i` insights · `q` quit.
+
+In cmux, give it its own workspace:
+
+```sh
+cmux new-workspace --name "fleet board" --command "fleet top"
+```
+
+`fleet board --json` gives agents the same snapshot.
+
+## How do I find out where parallelism is being lost?
+
+`fleet insights` reads the logs on the main Mac: probe history, placement decisions, lane durations and queue timestamps. Each finding comes with evidence, sample sizes and one suggestion:
+
+| Insight | What it means | Typical fix |
+|---|---|---|
+| Main Mac saturated while workers sat idle | this Mac was over 80% load or under 15% free memory while 2+ lanes were free | `fleet audit --propose` in the repos it names |
+| Busy repos that never offload | agent sessions ran in a repo in a quarter of probes, with no lanes from it | audit that repo |
+| Approved work waited while lanes were free | the stall lasted from one probe to the next | turn on `auto_drain` or keep `fleet top` on `A` |
+| Capacity-bound | all lanes were full with work waiting | lower `per_lane_gb` if workers' memory sat unused; otherwise add a worker or cap repos |
+| Hot repo | one repo used 60%+ of lane time while others waited | `max_lanes` or `priority` |
+| Lanes too short | many lanes finished faster than the hand-off is worth | batch quick checks, or run them locally |
+| A Mac keeps being skipped | the same rejection reason over and over, like battery or a missing tool | fix that Mac |
+| Held by overlapping paths, held by caps | drain waited on `touches` or `max_lanes` | split work by directory, or raise caps |
+| Approval or start waits | median time from proposed to approved, or approved to running | approve routine work at proposal time |
+
 ## How does mac-fleet decide which Mac runs a job?
 
 1. **Probe.** `fleet probe` makes one SSH round trip per Mac. It reads memory pressure, load, running lanes, whether the Mac is on the charger, thermal throttling, Docker, installed tools, which repos are already there, and the connection type from `tailscale ping` (local network, direct or relayed). No agent runs on the workers.
@@ -175,6 +236,10 @@ Yes. The contract is the CLI, which outputs JSON, plus an event stream.
 | `fleet place job.toml --json` | `{host, reason, ranked, rejected}`; host is a name, `"local"` or `null` | 0 placed, 2 nothing fits |
 | `fleet run job.toml --json` | `{dispatched, lane}` | 0 started, 3 stay local, 2 nothing fits, 1 error |
 | `fleet lanes --json`, `fleet collect <id> --json` | lane records, branch, commits, diffstat | |
+| `fleet board --json` | this Mac, workers, lanes, queue, per-repo rollup, insights | |
+| `fleet propose job.toml --json`, `fleet queue --json` | proposals across repos | |
+| `fleet drain --json [--dry]` | what started, and why everything else waits | |
+| `fleet insights --json` | parallelism findings with evidence and suggestion | |
 | `fleet doctor --json` | findings with severity, evidence and fix | 1 if any error |
 
 Each lane event is appended to `state/events.jsonl` and sent as JSON to every command listed under `[notify]`:
@@ -183,7 +248,7 @@ Each lane event is appended to `state/events.jsonl` and sent as JSON to every co
 {"v": 1, "type": "lane.done", "ts": "2026-12-15T19:59:49Z", "host": "i9a", "text": "lane 1215-a3f9 done on i9a rc=0: Stream CSV export", "lane": {"id": "1215-a3f9", "branch": "lane/1215-a3f9", "rc": "0"}}
 ```
 
-Event types: `lane.dispatched`, `lane.running`, `lane.done`, `lane.failed`, `lane.stopped`, `lane.lost`, `lane.collected`.
+Event types: `lane.dispatched`, `lane.running`, `lane.done`, `lane.failed`, `lane.stopped`, `lane.lost`, `lane.collected`, plus `queue.proposed`, `queue.approved`, `queue.rejected` and `queue.dispatched`.
 
 ## FAQ
 
@@ -202,6 +267,9 @@ No. Code moves between your own Macs over SSH. Tailscale coordinates the connect
 **What happens if a worker sleeps or reboots mid-job?**
 The lane is marked `lost` once its lease expires. The output saved so far stays on the driver, and any commits stay on the worker. Run it again with `fleet run`, and placement picks a Mac that's up.
 
+**I have agents running in several repos. Will offloading from one starve the others?**
+Not if the work goes through the queue. `fleet drain` gives each repo a fair share of free lanes, weighted by `priority` and capped by `max_lanes`. `fleet board` shows every repo's sessions, lanes and waiting work in one place.
+
 **Does it merge results automatically?**
 No. You get a branch and a diffstat, and merging is up to you.
 
@@ -214,7 +282,7 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 ## Requirements and testing
 
 - **Driver:** macOS with uv, git and Tailscale. Workers: macOS (Intel or Apple Silicon) set up with `bootstrap.sh`. Provisioning uses [pyinfra](https://pyinfra.com).
-- **Tests:** the suite (`uv run --group dev pytest`) drives the real lane runner end to end against simulated workers: done, failed, stopped, lost and collected. It also covers placement, probe parsing, audit, doctor, the cmux adapter against a fake cmux, and the plugin layout. The plugin and marketplace pass `claude plugin validate`.
+- **Tests:** the suite (`uv run --group dev pytest`) drives the real lane runner end to end against simulated workers: done, failed, stopped, lost and collected. It also covers fair drain across two repos, auto-drain, the board, insights from synthetic logs, placement, audit, doctor, the cmux adapter against a fake cmux, and the plugin layout. The plugin and marketplace pass `claude plugin validate`.
 - **Not yet covered:** broad testing on real hardware. The cmux adapter is built from cmux's documentation, so check it with its `doctor` command. Reports from real fleets are welcome.
 
 ## Security
@@ -230,11 +298,11 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 bootstrap.sh            run once on each worker Mac
 fleet                   CLI entry point (uv)
 fleet.toml              packages, roles, lanes, offload thresholds, notifiers
-fleet_lib/              init, audit, probe, place, lanes, doctor, logs, events, provisioning helpers
+fleet_lib/              init, audit, probe, place, lanes, queue, drain, board, top, insights, doctor, logs, events
 inventory.py, deploy.py pyinfra provisioning
 worker/lane             lane runner installed on workers (bash 3.2)
 adapters/cmux/          cmux notifier
-plugin/                 Claude Code plugin: four skills + bin/fleet
+plugin/                 Claude Code plugin: five skills + bin/fleet
 .claude-plugin/         marketplace entry
 examples/               job.toml + brief.md
 llms.txt                short overview for AI tools

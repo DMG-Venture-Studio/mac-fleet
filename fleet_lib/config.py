@@ -28,6 +28,9 @@ CMD_LOG = LOGS / "fleet.jsonl"
 PROBE_HISTORY = LOGS / "probe.jsonl"
 NOTIFY_LOG = LOGS / "notify.log"
 WATCH_LOG = LOGS / "watch.log"
+PLACEMENTS = LOGS / "placements.jsonl"
+QUEUE = STATE / "queue"
+DRIVER = "local"  # name the main Mac goes by on the board
 LANE_BIN = ".fleet/bin/lane"  # relative to the worker's home; SSH commands start there
 
 TOOL_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
@@ -49,6 +52,9 @@ class Config:
     watch_interval_s: int = 15
     tools: list[str] = field(default_factory=list)
     notify: list[str] = field(default_factory=list)
+    agents: list[str] = field(default_factory=list)
+    auto_drain: bool = False
+    repos: dict[str, dict] = field(default_factory=dict)
 
 
 def load(path: Path | None = None) -> Config:
@@ -73,4 +79,8 @@ def load(path: Path | None = None) -> Config:
         watch_interval_s=int(off.get("watch_interval_s", 15)),
         tools=tools,
         notify=list(raw.get("notify", {}).get("commands", [])),
+        agents=[a for a in raw.get("board", {}).get("agents", ["claude", "codex", "aider", "gemini", "opencode", "cursor-agent"])
+                if TOOL_RE.match(a)],
+        auto_drain=bool(raw.get("board", {}).get("auto_drain", False)),
+        repos=dict(raw.get("repos", {})),
     )

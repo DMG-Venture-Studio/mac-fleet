@@ -128,12 +128,26 @@ def probe_host(name: str, cfg: config.Config) -> dict:
 
 
 def probe_all(cfg: config.Config, names: list[str] | None = None) -> list[dict]:
+    from . import local, queue  # local imports keep probe usable on its own
     names = names or sorted(mesh.load_known())
     views = remote.parallel(lambda n: probe_host(n, cfg), names)
+    driver = local.probe_driver(cfg)
     config.PROBE.parent.mkdir(parents=True, exist_ok=True)
-    config.PROBE.write_text(json.dumps({"ts": int(time.time()), "hosts": views}, indent=2) + "\n")
-    logs.probe(views)
+    config.PROBE.write_text(json.dumps({"ts": int(time.time()), "hosts": views, "driver": driver}, indent=2) + "\n")
+    logs.probe(views, driver, queue.waiting_by_repo())
     return views
+
+
+def cached_ts() -> int | None:
+    if not config.PROBE.exists():
+        return None
+    return json.loads(config.PROBE.read_text()).get("ts")
+
+
+def cached_driver() -> dict | None:
+    if not config.PROBE.exists():
+        return None
+    return json.loads(config.PROBE.read_text()).get("driver")
 
 
 def cached(cfg: config.Config, max_age: int | None = None) -> list[dict] | None:

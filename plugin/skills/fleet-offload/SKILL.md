@@ -7,6 +7,8 @@ description: Run approved work on another Mac in the user's fleet, track it, and
 
 A **lane** is one job running on a worker Mac. It gets a fresh worktree of the repo's last commit, runs one command in tmux, and returns its work as branch `lane/<id>`, which you fetch with `fleet collect`.
 
+**Which path to use:** for one job now, use `fleet run` (below). For several jobs, or when other repos are also using the fleet, propose them to the shared queue and drain it (the `fleet-board` skill), so lanes are shared fairly and overlapping work waits.
+
 **You describe what the job needs. `fleet place` picks the machine.** Don't choose a host yourself unless the user names one (`fleet run --host`). Placement is deterministic and explains every choice and every rejection.
 
 ## Steps
@@ -32,6 +34,7 @@ brief = "brief.md"                             # optional; relative to this file
 # repo = "/path/to/repo"                       # default: the git repo you run fleet from
 # ref = "main"                                 # default: HEAD
 # branch = "lane/stream-export"                # default: lane/<id>
+touches = ["src/export/**"]                    # paths it edits; drain won't overlap two lanes in one repo
 
 [needs]
 ram_gb = 6            # free memory required on the worker

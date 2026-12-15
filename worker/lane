@@ -13,12 +13,12 @@
 #   lane count | lane repos
 set -euo pipefail
 
-FLEET_DIR="$HOME/.fleet"
+# Everything lives next to this script (~/.fleet), not wherever $HOME points inside tmux.
+FLEET_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 LANES="$FLEET_DIR/lanes"
 REPOS="$FLEET_DIR/repos"
 WORK="$FLEET_DIR/work"
 SELF="$FLEET_DIR/bin/lane"
-[ -x "$SELF" ] || SELF="$0"
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 die() { echo "lane: $*" >&2; exit 1; }

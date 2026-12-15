@@ -2,9 +2,9 @@
 
 > mac-fleet is an open-source command-line tool and Claude Code plugin that turns spare Macs into a build and agent farm. It provisions Macs over Tailscale, finds work in a repo worth offloading, picks the Mac with room for each job, runs the job in a git worktree there, and returns the result as a branch. MIT licensed, maintained by DMG Studio.
 
-Commands: `fleet init` (set up the driver), `fleet up` (provision workers), `fleet audit` (find offloadable work), `fleet place` / `fleet run` / `fleet collect` (offload and collect), `fleet doctor` (diagnose from local logs). Every read command supports `--json`.
+Commands: `fleet init` (set up the driver), `fleet up` (provision workers), `fleet audit` (find offloadable work), `fleet propose` / `fleet approve` / `fleet drain` (shared queue across repos, fair orchestration), `fleet board` / `fleet top` (one view across repos, live), `fleet insights` (where parallelism is lost), `fleet place` / `fleet run` / `fleet collect` (offload and collect), `fleet doctor` (diagnose from local logs). Every read command supports `--json`.
 
-Claude Code plugin: `/plugin marketplace add DMG-Venture-Studio/mac-fleet` then `/plugin install fleet@mac-fleet`. Skills: fleet-init, fleet-audit, fleet-offload, fleet-doctor.
+Claude Code plugin: `/plugin marketplace add DMG-Venture-Studio/mac-fleet` then `/plugin install fleet@mac-fleet`. Skills: fleet-init, fleet-audit, fleet-board, fleet-offload, fleet-doctor.
 
 ## Docs
 

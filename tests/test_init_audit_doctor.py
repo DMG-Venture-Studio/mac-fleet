@@ -105,12 +105,14 @@ def two_workers(tmp_path, monkeypatch):
         f.write("# older copy\n")
     hosts.mkdir(exist_ok=True)
     (hosts / "w2").write_text("")  # a file where the home should be: unreachable
+    before = mesh.load_known()
     mesh.save_known({"w1": {"hostname": "fleet-w1", "ip": "100.64.0.21", "user": "me"},
                      "w2": {"hostname": "fleet-w2", "ip": "100.64.0.22", "user": "me"}})
     config.HOSTS.mkdir(parents=True)
     (config.HOSTS / "w1.json").write_text(json.dumps({"name": "w1", "hostname": "fleet-w1", "specs": {"ram_gb": 64},
         "profile": {"role": "worker", "lanes": 4, "casks": ["orbstack"], "manual": ["Open OrbStack once."]}}))
-    return hosts
+    yield hosts
+    mesh.save_known(before)
 
 
 def test_doctor_findings_and_logs(two_workers):
@@ -176,7 +178,8 @@ def test_public_docs_agree_with_code():
     assert "/plugin install fleet@mac-fleet" in readme
     market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
     assert market["name"] == "mac-fleet"
-    assert "fleet-init" in readme and "fleet-audit" in readme and "fleet-doctor" in readme
+    for skill in ("fleet-init", "fleet-audit", "fleet-board", "fleet-offload", "fleet-doctor"):
+        assert skill in readme
     assert (ROOT / "LICENSE").read_text().startswith("MIT License")
 
 

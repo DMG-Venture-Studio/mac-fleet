@@ -43,6 +43,10 @@ description: Diagnose mac-fleet problems from checks and locally collected logs,
 | Mac unreachable | Asleep, Tailscale off, or Remote Login off | `tailscale status` on the driver |
 | cmux not updating | No watcher running, or cmux calls failing | the `watcher` and `cmux calls failing` findings |
 
+## Slow rather than broken
+
+If nothing is failing but work is slow or waiting, run `fleet insights --json`. It reports where parallelism is lost: this Mac saturated while workers sat idle, approved work not draining, capacity-bound time, tiny lanes, hot repos, and Macs that keep being skipped. Use the `fleet-board` skill to act on it.
+
 ## Sharing
 
 `fleet doctor --bundle` writes a tarball of logs and state without keys. Lane logs may contain secrets a command printed, so tell the user to read it before sharing.
