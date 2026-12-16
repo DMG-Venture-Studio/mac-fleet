@@ -15,6 +15,13 @@
 - The `fleet up` report shows each repo's setup result under each machine, with the script's last lines. Full output goes to `state/logs/setup/<machine>/<repo>.log`, and `fleet doctor` flags failed or skipped setups.
 - **`fleet doctor` checks version pins.** For each `[repos.<name>]` with a `path`, it reads `[tool.uv] required-version`, `.tool-versions`, `.nvmrc`, `.node-version` and `engines.node`. It compares them with the binary each worker finds first, both over plain SSH and in the lanes' login shell, and names the binary that wins and any matching copy further down `PATH`.
 - **Container lanes.** `[needs] image = "..."` runs the lane command inside that Docker image, with the worktree mounted at `/work`. It implies `docker = true`, so the worker needs only OrbStack. It wraps whatever command the job ends up with, including the one built from `[agent]`, and `needs.tools` are then not required on the worker.
+- **`fleet audit` finds a repo's real work** (#7):
+  - GitHub Actions matrix jobs become one candidate per combination, with `${{ matrix.* }}` filled in and `include`/`exclude` applied as GitHub does.
+  - Run steps honour `working-directory` (workflow and job `defaults.run`, and per step). Multi-line steps run under `bash -e -o pipefail` instead of being flattened with `&&`, which broke `if` blocks.
+  - A CI job whose command still holds `${{ ... }}` is left out and counted in `summary.skipped_unexpanded`.
+  - CI jobs that write to `$GITHUB_OUTPUT`, `$GITHUB_STEP_SUMMARY` and the like are marked maybe. Env var names CI sets are listed in the notes.
+  - Makefiles and justfiles in subfolders (up to 4 levels, skipping hidden, vendored and git-ignored folders) add their check, test, lint and build targets as `make -C <dir> <target>`. `check`, `test`, `ci` and `verify` targets count as test suites.
+  - Durations: this repo's finished fleet lanes for the same command first, then per-job GitHub Actions timings, then the whole-workflow median. Every estimate names its source; CI-derived ones are marked `est_guess` and shown as `~12m`.
 
 ## 0.6.0 (2026-12-15)
 

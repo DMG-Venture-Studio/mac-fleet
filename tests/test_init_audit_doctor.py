@@ -190,3 +190,258 @@ def test_probe_records_history_fields():
     last = logs.read_jsonl(config.PROBE_HISTORY)[-1]
     assert last["hosts"][0]["name"] == "a" and last["hosts"][0]["link"] == "lan"
     assert probe is not None
+
+
+# A layout shaped like a monorepo with several projects: workflow-level working-directory, a sharded
+# matrix suite, an include/exclude matrix, a dynamic matrix, and Makefiles in subfolders.
+PIPELINE_YML = """
+name: pipeline
+on: [push]
+defaults:
+  run:
+    working-directory: pipeline
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 ../tools/ci/plan.py plan --base ${{ github.event.before }}
+  summary:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make report | tee -a "$GITHUB_STEP_SUMMARY"
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        list: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    env:
+      TEST_DB_URL: postgresql://localhost/test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          working-directory: pipeline
+      - run: uv sync --frozen
+      - run: npm ci --no-fund
+        working-directory: ${{ github.workspace }}
+      - run: docker compose up -d --wait postgres
+      - name: One of four lists
+        run: |
+          files=$(uv run --locked python tools/shard.py product ${{ matrix.list }}/4)
+          uv run --locked pytest -q $files
+  tool-tests:
+    strategy:
+      matrix:
+        list: [1, 2]
+        py: ["3.12", "3.13"]
+        exclude:
+          - list: 2
+            py: "3.12"
+        include:
+          - py: "3.13"
+            extra: --slow
+          - list: 9
+            py: "3.14"
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pipeline/tools
+    steps:
+      - run: uv run --python ${{ matrix.py }} pytest tests -k part${{ matrix.list }} ${{ matrix.extra }}
+  dynamic:
+    strategy:
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: make shard N=${{ matrix.n }}
+"""
+
+
+@pytest.fixture
+def mono_repo(tmp_path):
+    r = tmp_path / "land"
+    (r / ".github" / "workflows").mkdir(parents=True)
+    (r / ".github" / "workflows" / "pipeline.yml").write_text(PIPELINE_YML)
+    (r / "Makefile").write_text("setup:\n\tnpm ci\n")
+    (r / "pipeline" / "tools").mkdir(parents=True)
+    (r / "pipeline" / "Makefile").write_text(
+        "setup:  # tools\n\tuv sync\ncheck:  # --locked\n\tuv run --locked python tools/check.py\n"
+        "dev:\n\tuv run dagster dev\nsheet-harvest:\n\tpython x.py\ncheck-fast:\n\tpytest -x\n")
+    backend = r / "products" / "shops" / "store" / "backend"
+    backend.mkdir(parents=True)
+    (backend / "Makefile").write_text("check:\n\tuv run pytest\nlint:\n\truff check .\n")
+    (r / "products" / "middleware").mkdir(parents=True)
+    (r / "products" / "middleware" / "justfile").write_text("test:\n    pytest\nfmt-docs:\n    echo\n")
+    for hidden in ("node_modules/pkg", ".venv/lib", "vendor/x", "build/out", ".cache"):
+        (r / hidden).mkdir(parents=True)
+        (r / hidden / "Makefile").write_text("check:\n\ttrue\n")
+    (r / ".gitignore").write_text("build/\n")
+    subprocess.run(["git", "init", "-q", str(r)], check=True)
+    subprocess.run(["git", "-C", str(r), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(r), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], check=True)
+    return r
+
+
+def test_matrix_combos_follow_github_rules():
+    assert audit.matrix_combos(None) == [{}]
+    assert audit.matrix_combos({"matrix": "${{ fromJSON(x) }}"}) is None
+    assert audit.matrix_combos({"matrix": {"list": [1, 2]}}) == [{"list": 1}, {"list": 2}]
+    assert audit.matrix_combos({"matrix": {"os": "ubuntu"}}) == [{"os": "ubuntu"}]  # a scalar is one value
+    combos = audit.matrix_combos({"matrix": {
+        "list": [1, 2], "py": ["3.12", "3.13"], "exclude": [{"list": 2, "py": "3.12"}],
+        "include": [{"py": "3.13", "extra": "--slow"}, {"list": 9, "py": "3.14"}, {"list": 1, "py": "3.12", "pin": True}]}})
+    assert combos == [{"list": 1, "py": "3.12", "pin": True}, {"list": 1, "py": "3.13", "extra": "--slow"},
+                      {"list": 2, "py": "3.13", "extra": "--slow"}, {"list": 9, "py": "3.14"}]
+    assert audit.matrix_combos({"matrix": {"include": [{"a": 1}, {"a": 2}]}}) == [{"a": 1}, {"a": 2}]
+    assert audit._subst("x ${{ matrix.os.name }} ${{matrix.v}} ${{ matrix.nope }}", {"os": {"name": "mac"}, "v": True}) \
+        == "x mac true ${{ matrix.nope }}"
+
+
+def test_audit_expands_matrices_and_scans_subfolders(mono_repo):
+    r = audit.audit(str(mono_repo), use_gh=False)
+    by_cmd = {c["command"]: c for c in r["candidates"]}
+    by_title = {c["title"]: c for c in r["candidates"]}
+
+    # One candidate per shard, run from the workflow's working directory, with the npm step back at the root.
+    shards = [c for c in r["candidates"] if c["ci_job"] and c["ci_job"].startswith("tests (")]
+    assert sorted(c["ci_job"] for c in shards) == ["tests (1)", "tests (2)", "tests (3)", "tests (4)"]
+    one = by_title["CI: pipeline / tests (3)"]
+    assert "tools/shard.py product 3/4" in one["command"] and "${{" not in one["command"]
+    # A multi-line step makes it a script; consecutive steps in one directory share a subshell.
+    assert one["command"].splitlines()[:7] == [
+        "set -e", "(", "cd pipeline", "uv sync --frozen", ")", "npm ci --no-fund", "("]
+    assert "bash -e -o pipefail <<'FLEET_STEP'\nfiles=$(uv run --locked python tools/shard.py product 3/4)" in one["command"]
+    assert one["docker"] is True and one["id"] == "ci-pipeline-tests-3"
+    assert any("TEST_DB_URL" in n for n in one["notes"]) and not any("postgresql://" in n for n in one["notes"])
+    assert "matrix list=3" in one["source"]
+
+    # include/exclude, and a job-level working directory that overrides the workflow's.
+    tool_cmds = sorted(c["command"] for c in r["candidates"] if (c["ci_job"] or "").startswith("tool-tests"))
+    assert tool_cmds == [
+        "cd pipeline/tools && uv run --python 3.12 pytest tests -k part1 ",
+        "cd pipeline/tools && uv run --python 3.13 pytest tests -k part1 --slow",
+        "cd pipeline/tools && uv run --python 3.13 pytest tests -k part2 --slow",
+        "cd pipeline/tools && uv run --python 3.14 pytest tests -k part9 ",
+    ]
+
+    # Leftover ${{ }} (github context, dynamic matrix) can't run as written: left out and counted.
+    assert r["summary"]["skipped_unexpanded"] == 2
+    assert {s["title"] for s in r["skipped"]} == {"CI: pipeline / plan", "CI: pipeline / dynamic"}
+    assert not any("${{" in c["command"] for c in r["candidates"])
+    summary = by_title["CI: pipeline / summary"]
+    assert summary["verdict"] == "maybe" and any("$GITHUB_STEP_SUMMARY" in b for b in summary["blockers"])
+
+    # Subfolder Makefiles and justfiles, as `make -C <dir>`; helper targets only at the root.
+    assert by_cmd["make -C pipeline check"]["kind"] == "test" and by_cmd["make -C pipeline check"]["verdict"] == "good"
+    assert by_cmd["make -C pipeline check"]["source"] == "pipeline/Makefile:3"
+    assert by_cmd["make -C pipeline check"]["id"] == "make-pipeline-check"
+    assert "make -C pipeline check-fast" in by_cmd
+    assert "make -C products/shops/store/backend check" in by_cmd  # four folders down
+    assert "make -C products/shops/store/backend lint" in by_cmd
+    assert by_cmd["cd products/middleware && just test"]["source"] == "products/middleware/justfile:1"
+    for absent in ("make -C pipeline setup", "make -C pipeline dev", "make -C pipeline sheet-harvest",
+                   "cd products/middleware && just fmt-docs"):
+        assert absent not in by_cmd, absent
+    assert "make setup" in by_cmd  # the root keeps every target
+    assert not any(x in c["command"] for c in r["candidates"] for x in ("node_modules", ".venv", "vendor", "build", ".cache"))
+    make_check = next(c for c in r["candidates"] if c["command"] == "make -C pipeline check")
+    assert make_check["score"] > by_title["CI: pipeline / tests (1)"]["score"] - 1  # a whole-suite gate ranks near the top
+
+
+def test_audit_durations_prefer_fleet_lanes_then_ci_jobs(mono_repo, monkeypatch):
+    shutil.rmtree(config.LANES, ignore_errors=True)
+    from fleet_lib import lanes
+    base = {"title": "t", "host": "w1", "created": "", "created_ts": 0, "lease_until": 0, "repo_path": str(mono_repo),
+            "base_sha": "0", "branch": "lane/x", "rc": "0"}
+    lanes.save({**base, "id": "l1", "repo_name": "land", "state": "done", "command": "make -C pipeline check",
+                "started": "2026-12-15T10:00:00Z", "ended": "2026-12-15T10:22:00Z"})
+    lanes.save({**base, "id": "l2", "repo_name": "other", "state": "done", "command": "make -C pipeline check",
+                "started": "2026-12-15T10:00:00Z", "ended": "2026-12-15T10:01:00Z"})
+    lanes.save({**base, "id": "l3", "repo_name": "land", "state": "failed", "command": "make -C pipeline check",
+                "started": "2026-12-15T10:00:00Z", "ended": "2026-12-15T10:00:10Z"})
+
+    calls = []
+
+    def fake_gh(args, root):  # stands in for `gh`; no network
+        calls.append(args)
+        if args[:2] == ["run", "list"]:
+            return [{"databaseId": 11, "workflowName": "pipeline", "conclusion": "success",
+                     "createdAt": "2026-12-14T10:00:00Z", "updatedAt": "2026-12-14T10:00:30Z"},
+                    {"databaseId": 12, "workflowName": "pipeline", "conclusion": "failure",
+                     "createdAt": "2026-12-14T09:00:00Z", "updatedAt": "2026-12-14T09:40:00Z"}]
+        if args[:3] == ["run", "view", "11"]:
+            return {"jobs": [
+                {"name": "plan", "conclusion": "success", "startedAt": "2026-12-14T10:00:00Z", "completedAt": "2026-12-14T10:00:20Z"},
+                {"name": "tests (1)", "conclusion": "success", "startedAt": "2026-12-14T10:01:00Z", "completedAt": "2026-12-14T10:23:00Z"},
+                {"name": "tests (2)", "conclusion": "success", "startedAt": "2026-12-14T10:01:00Z", "completedAt": "2026-12-14T10:19:00Z"},
+                {"name": "tool-tests (1, 3.12, true)", "conclusion": "skipped", "startedAt": None, "completedAt": None}]}
+        raise AssertionError(f"unexpected gh call {args}")
+
+    monkeypatch.setattr(audit, "_gh_json", fake_gh)
+    r = audit.audit(str(mono_repo))
+    by_title = {c["title"]: c for c in r["candidates"]}
+    check = next(c for c in r["candidates"] if c["command"] == "make -C pipeline check")
+    assert check["est_min"] == 22 and check["est_guess"] is False and check["est_source"].startswith("fleet lanes")
+
+    t1 = by_title["CI: pipeline / tests (1)"]
+    assert t1["est_min"] == 22 and t1["est_guess"] is True and "this job (1 run" in t1["est_source"]
+    assert t1["est_source"].startswith("guess:")
+    t3 = by_title["CI: pipeline / tests (3)"]  # no timing for this leg: the median of the legs that ran
+    assert t3["est_min"] == 20 and "across its matrix" in t3["est_source"]
+    tool = next(c for c in r["candidates"] if (c["ci_job"] or "").startswith("tool-tests"))
+    assert tool["est_min"] == 0.5 and "whole workflow" in tool["est_source"] and tool["est_guess"] is True
+    assert [a[:3] for a in calls if a[1] == "view"] == [["run", "view", "11"]]  # only successful runs are opened
+
+    job = audit.job_toml(t1)
+    assert "# estimate: 22 min from guess: GitHub Actions" in job
+    import tomllib
+    assert tomllib.loads(job)["needs"]["est_min"] == 22
+    shutil.rmtree(config.LANES, ignore_errors=True)
+
+
+def test_audit_cli_marks_guesses_and_skips(mono_repo):
+    out = subprocess.run([sys.executable, "-m", "fleet_lib", "audit", str(mono_repo), "--no-gh"],
+                         cwd=ROOT, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(ROOT)})
+    assert out.returncode == 0, out.stderr
+    assert "Left out 2 CI job(s)" in out.stdout and "${{ ... }}" in out.stdout
+    assert "make -C pipeline check" in out.stdout
+
+
+def test_ci_commands_run_as_github_would(tmp_path):
+    """The joined command really runs: directories, an if block, and word splitting as in bash."""
+    sh = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/bash"
+    (tmp_path / "sub").mkdir()
+    cmd = audit._run_cmd([("", "echo root > out"),
+                          ("sub", 'files="a b"\nif [ -n "$files" ]; then\n  for f in $files; do echo "$f" >> ../out; done\nfi'),
+                          ("", "echo back >> out")])
+    (tmp_path / "cmd.sh").write_text(cmd + "\n")
+    res = subprocess.run([sh, "-c", f'cd "{tmp_path}" && . ./cmd.sh'], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert (tmp_path / "out").read_text().split() == ["root", "a", "b", "back"]
+    fail = audit._run_cmd([("sub", "false\necho never > x")])
+    (tmp_path / "fail.sh").write_text(fail + "\n")
+    assert subprocess.run([sh, "-c", f'cd "{tmp_path}" && . ./fail.sh'], capture_output=True).returncode != 0
+    assert not (tmp_path / "sub" / "x").exists()
+    assert audit._run_cmd([("a", "x"), ("a", "y")]) == "cd a && x && y"
+    assert audit._run_cmd([("a", "x"), ("", "y"), ("b", "z")]) == "(cd a && x) && y && (cd b && z)"
+
+
+def test_audit_job_files_load_under_the_job_parser(mono_repo, tmp_path):
+    """Job files the audit writes, multi-line CI scripts included, load as real jobs and can be placed."""
+    from fleet_lib import lanes
+    r = audit.audit(str(mono_repo), use_gh=False)
+    written = audit.write_jobs(r, tmp_path / "jobs")
+    by_cmd = {c["command"]: c for c in r["candidates"]}
+    assert {p.name for p in written} >= {"make-pipeline-check.toml", "ci-pipeline-tests-3.toml"}
+    for p in written:
+        job = lanes.load_job(p)
+        assert job["command"] in by_cmd, p.name
+        assert "agent" not in job
+    shard = lanes.load_job(tmp_path / "jobs" / "ci-pipeline-tests-3.toml")
+    assert shard["command"] == by_cmd[shard["command"]]["command"] and "\n" in shard["command"]
+    out = subprocess.run([sys.executable, "-m", "fleet_lib", "place", str(tmp_path / "jobs" / "make-pipeline-check.toml"), "--json"],
+                         cwd=ROOT, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(ROOT)})
+    assert out.stdout.strip(), out.stderr
+    json.loads(out.stdout)  # placement may find no Mac in tests; it must still parse the job and answer in JSON

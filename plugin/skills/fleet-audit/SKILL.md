@@ -9,7 +9,7 @@ This skill produces a **plan**, not running work. Execution belongs to `fleet-of
 
 The split:
 
-- `fleet audit` finds candidates mechanically: scripts, Makefile and justfile targets, pytest, ruff and mypy, GitHub Actions jobs, Dockerfiles, and open issues if asked. It guesses each candidate's needs and blockers and adds durations where there's history.
+- `fleet audit` finds candidates mechanically: scripts, Makefile and justfile targets (in subfolders too, as `make -C <dir> <target>`), pytest, ruff and mypy, GitHub Actions jobs (one per matrix combination), Dockerfiles, and open issues if asked. It guesses each candidate's needs and blockers and adds durations where there's history.
 - **You decide what's worth offloading,** given what the user is trying to get done.
 
 ## Steps
@@ -38,6 +38,7 @@ The split:
 ## Notes
 
 - If `dirty` is true, lanes only get the last commit. Say so before planning.
-- Estimates come from earlier lanes first, then from GitHub Actions medians for whole workflows. Mark guesses as guesses.
+- Estimates come from this repo's earlier fleet lanes first, then GitHub Actions per-job timings, then whole-workflow medians. `est_source` says which. When `est_guess` is true the number came from a CI runner: say it's a guess, and prefer a project's own `make check` (or similar) over CI jobs when both cover the same suite.
+- `summary.skipped_unexpanded` counts CI jobs left out because their commands need values only GitHub has (`skipped` lists them). Mention them if they look like real work; they need a job file written by hand.
 - `.fleet/jobs` is the conventional place for job files. Suggest adding `.fleet/` to `.gitignore` if the user doesn't want job files committed.
 - Don't dispatch anything from this skill.
