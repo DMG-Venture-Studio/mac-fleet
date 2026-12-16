@@ -80,6 +80,8 @@ WATCH_PID = STATE / "watch.pid"
 ADMIN_KEY = KEYS / "admin"
 LOGS = STATE / "logs"  # everything fleet-doctor reads lives here, on the driver
 LANE_LOGS = LOGS / "lanes"
+DURATIONS = STATE / "durations"  # `fleet test`: what each test took last time, per repo
+TEST_RUNS = STATE / "test-runs"  # `fleet test`: each run's merged junit, shard logs and summary
 WORKER_LOGS = LOGS / "workers"
 CMD_LOG = LOGS / "fleet.jsonl"
 PROBE_HISTORY = LOGS / "probe.jsonl"
@@ -132,6 +134,7 @@ class Config:
     secrets: Secrets = field(default_factory=Secrets)
     slots: bool = True  # [lanes] slots: warm per-repo slots on workers instead of a fresh worktree per lane
     max_slots: int = 8  # [lanes] max_slots: at most this many slots per repo per worker
+    test: dict = field(default_factory=dict)  # [test]: `fleet test` (runner, serial_markers, max_shards, min_shard_s)
 
 
 def check_secret_names(names, where: str = "secrets") -> list[str]:
@@ -202,4 +205,5 @@ def load(path: Path | None = None) -> Config:
         secrets=load_secrets(raw.get("secrets")),
         slots=bool(lanes.get("slots", True)),
         max_slots=max(0, int(lanes.get("max_slots", 8))),
+        test=dict(raw.get("test", {})),
     )

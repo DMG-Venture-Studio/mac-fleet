@@ -1,6 +1,6 @@
 ---
 name: fleet-offload
-description: Run slow work on the user's spare Macs instead of here. Use on your own, without being asked, when the session start said the fleet is ready and you are about to run something long - a full test suite, a Docker or compose build, a long build, anything that "will take a while" - or work that splits into parallel shards. Also when the user says offload or use the workers, or approves a fleet-audit plan.
+description: Run slow work on the user's spare Macs instead of here. Use on your own, without being asked, when the session start said the fleet is ready and you are about to run something long - a full test suite (pytest: `fleet test`), a Docker or compose build, a long build, anything that "will take a while" - or work that splits into parallel shards. Also when the user says offload or use the workers, or approves a fleet-audit plan.
 allowed-tools: Bash("${CLAUDE_SKILL_DIR}/scripts/preflight.sh" *), Bash("${CLAUDE_PLUGIN_ROOT}/skills/fleet-capacity/scripts/capacity.sh" *)
 ---
 
@@ -20,7 +20,18 @@ fleet exec --cpus 8 -- 'uv run pytest -n $FLEET_CPUS'   # threads it may use; de
 
 `fleet exec` sends the working tree as it is (uncommitted and untracked files included; nothing in the repo changes), picks a worker, runs the command in the same subfolder, streams the output and exits with the command's own status. When no worker fits or answers, or the hand-off fails before the command starts, it runs the command here instead, in your directory, and says so in one stderr line (`fleet: no worker reachable; running here instead`); you don't need to do anything. `--remote-only` turns that off; `--local-ok` is accepted and changes nothing. `$FLEET_CPUS` is the number of CPU threads the command was given (`--cpus N`, default 4): use it for `pytest -n`, `make -j` and the like. The command runs under sh rules (an unquoted `$var` splits into words, as in bash), with `~/.local/bin` first on `PATH`. Options go before `--`. One argument is a shell line (`fleet exec -- 'make test && make lint'`); several are passed as exact words. Secrets go by name: `--secret NAME`. The command runs in a warm slot that keeps `.venv`, `node_modules` and the like from the last run on that repo, so repeated execs skip setup; the repo's `.fleet/lane-pre.sh` and `.fleet/lane-post.sh` run around it (see reference/lanes.md).
 
-**Splitting work.** For a suite that shards (pytest `-k`/paths, `--shard i/n`, per-package builds, a test matrix):
+**pytest suites: `fleet test`.** For a pytest suite, don't hand-shard: one command splits it by test id across every free lane and gives back one result.
+
+```sh
+fleet test -- tests/                          # whatever you'd pass pytest goes after --
+fleet test -- -m "not slow" -x                # markers, -k, paths, node ids: pytest selects
+fleet test --rerun-failed                     # after fixing: only what failed last time
+fleet test --runner "uv run --group dev pytest" -- tests/   # when pytest needs a particular launcher
+```
+
+It collects once, balances by learned per-test durations, runs each shard as a lane (`-n $FLEET_CPUS` with xdist), merges one junit and prints a short summary: counts, wall time, predicted vs actual makespan, the failures (node id and the first lines of the error) and where the full logs are. Read the summary, not the logs, unless a failure needs more. Exit 0 means all passed, 1 test failures (treat them like local failures: fix and `--rerun-failed`), 2-5 pytest couldn't run or collect (the stderr shows pytest's last lines). With no worker free it runs the whole suite here and says so in one line. `--json` gives the same as one object; `reference/test.md` has the details.
+
+**Splitting other work.** For other work that shards (`--shard i/n`, per-package builds, a test matrix, a non-pytest runner):
 
 1. `"${CLAUDE_SKILL_DIR}/scripts/preflight.sh"` (about 3 seconds; add `--docker` for Docker work). It checks each worker over one SSH call: reachable, disk, Docker, the repo's worker setup. Exit 0 means at least one worker can take a job; its first line says how many.
 2. Start one `fleet exec -- <shard>` per shard, in parallel (background Bash calls), no more than the free lanes the session start reported (or `fleet status --brief`).
@@ -42,6 +53,7 @@ Without a FLEET-ERROR line, a non-zero exit is your command's own result (a fail
 
 ## Reference
 
+- `fleet test`: options, runner, serial tests, exit codes, where results go: [reference/test.md](reference/test.md)
 - Job files, agent lanes, `fleet run --wait`, `fleet collect`, lane controls: [reference/lanes.md](reference/lanes.md)
 - What's there right now (workers, lanes, threads, RAM, Docker, tools): `"${CLAUDE_PLUGIN_ROOT}/skills/fleet-capacity/scripts/capacity.sh"` (cached, no SSH) or the `fleet-capacity` skill.
 - If fleet warns about big untracked files, tell the user.

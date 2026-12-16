@@ -625,6 +625,12 @@ def cmd_exec(args: argparse.Namespace) -> int:
     return _blocking(args, make_job, prepare=prepare, after=after)
 
 
+def cmd_test(args: argparse.Namespace) -> int:
+    """`fleet test -- <pytest args>`: one pytest suite sharded by test id across every free lane."""
+    from . import testrun
+    return testrun.main(args)
+
+
 def cmd_lanes(args: argparse.Namespace) -> int:
     cfg = config.load()
     lanes.reconcile(cfg)
@@ -1177,6 +1183,29 @@ def main(argv: list[str] | None = None) -> int:
     ex.add_argument("--id", help=argparse.SUPPRESS)
     ex.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)
     ex.add_argument("command", nargs=argparse.REMAINDER, help="-- then the command, e.g. -- make test")
+    te = add("test", cmd_test, "run a pytest suite sharded by test id across every free lane; one result back", True)
+    te.add_argument("--shards", default="auto", metavar="N|auto",
+                    help="shards to split into (default auto: enough that the slowest shard is about the slowest "
+                    "test, bounded by what the workers have free)")
+    te.add_argument("--cpus", type=int, metavar="N",
+                    help=f"CPU threads per shard, pytest -n $FLEET_CPUS with xdist (default {DEFAULT_EXEC_CPUS} "
+                    "with pytest-xdist, else 1)")
+    te.add_argument("--timeout", metavar="DURATION", help="give up after e.g. 90s, 30m, 2h: stop the shards, exit 124")
+    te.add_argument("--rerun-failed", action="store_true", help="run only what failed in this repo's last run")
+    te.add_argument("--summary-lines", type=int, default=20, metavar="K",
+                    help="at most this many lines of failures in the summary (default 20)")
+    te.add_argument("--junitxml", metavar="PATH",
+                    help="write the merged junit here (default <state>/test-runs/<run>/junit.xml)")
+    te.add_argument("--collect-local", action="store_true", help="collect the test ids here instead of in a lane")
+    te.add_argument("--runner", metavar="CMD",
+                    help="how pytest starts, e.g. \"uv run --group dev pytest\" (default: [repos.<repo>] test_runner, "
+                    "[test] runner, or a guess from the lock file)")
+    te.add_argument("--by", choices=["id", "file"], default="id",
+                    help="balance by test id (default) or keep files whole (to compare)")
+    te.add_argument("--keep", action="store_true", help="keep each shard's checkout on its worker")
+    te.add_argument("--fresh", action="store_true", help="probe now instead of using a recent probe")
+    te.add_argument("--interval", type=float, default=2.0, help=argparse.SUPPRESS)
+    te.add_argument("pytest_args", nargs=argparse.REMAINDER, help="-- then pytest arguments, e.g. -- -x -m 'not slow' tests/")
     ln = add("lanes", cmd_lanes, "refresh and list lanes", True)
     ln.add_argument("--all", action="store_true", help="include collected lanes")
     w = add("watch", cmd_watch, "poll lanes and emit events until none are active")

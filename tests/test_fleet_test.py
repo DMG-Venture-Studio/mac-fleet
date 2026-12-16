@@ -1,0 +1,330 @@
+"""`fleet test`: runner and argument handling, LPT packing, the durations store, junit merging, the
+summary, and whole runs on the real lane runner (local transport) across two fake workers."""
+
+import json
+import shlex
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+from fleet_lib import cli, config, lanes, probe, testrun, wait
+from fleet_lib.place import Decision
+from test_offload import ROOT, needs_tmux, view, worker  # noqa: F401  (fixture)
+
+RUNNER = f"{shlex.quote(sys.executable)} -m pytest"
+
+
+# ---------- arguments ----------
+
+@pytest.mark.parametrize("argv,runner,rest", [
+    (["--", "-x", "tests"], None, ["-x", "tests"]),
+    (["uv", "run", "pytest", "-x"], ["uv", "run", "pytest"], ["-x"]),
+    (["uv", "run", "--group", "dev", "pytest", "-q"], ["uv", "run", "--group", "dev", "pytest"], ["-q"]),
+    (["python", "-m", "pytest", "tests"], ["python", "-m", "pytest"], ["tests"]),
+    (["pytest"], ["pytest"], []),
+    (["tests/test_a.py::test_x", "-k", "pytest"], None, ["tests/test_a.py::test_x", "-k", "pytest"]),
+    ([], None, []),
+])
+def test_split_runner(argv, runner, rest):
+    assert testrun.split_runner(argv) == (runner, rest)
+
+
+def test_default_runner(tmp_path):
+    cfg = config.load()
+    assert testrun.default_runner(cfg, str(tmp_path), "r") == ["python3", "-m", "pytest"]
+    (tmp_path / "uv.lock").write_text("")
+    assert testrun.default_runner(cfg, str(tmp_path), "r") == ["uv", "run", "pytest"]
+    cfg.test = {"runner": "uv run --group dev pytest"}
+    assert testrun.default_runner(cfg, str(tmp_path), "r")[-2:] == ["dev", "pytest"]
+    cfg.repos = {"r": {"test_runner": "make-pytest"}}
+    assert testrun.default_runner(cfg, str(tmp_path), "r") == ["make-pytest"]
+
+
+def test_junit_and_positionals_are_taken_out():
+    assert testrun.take_junit(["-x", "--junitxml=a.xml", "t"]) == (["-x", "t"], "a.xml")
+    assert testrun.take_junit(["--junit-xml", "b.xml", "-q"]) == (["-q"], "b.xml")
+    assert testrun.strip_positionals(["-k", "tests", "-m", "not slow", "tests"], ["tests"]) == ["-k", "tests", "-m", "not slow"]
+    assert testrun.has_numprocesses(["-n", "3"]) and testrun.has_numprocesses(["--numprocesses=2"])
+    assert not testrun.has_numprocesses(["-m", "n"])
+    assert testrun.xdist_disabled(["-p", "no:xdist"])
+
+
+def test_ids_between_repo_and_subdir():
+    assert testrun.to_repo("pkg", "tests/test_a.py::T::t[x y]") == "pkg/tests/test_a.py::T::t[x y]"
+    assert testrun.to_repo("pkg", "../other/test_b.py::t") == "other/test_b.py::t"
+    assert testrun.from_repo("pkg", "pkg/tests/test_a.py::t[a::b]") == "tests/test_a.py::t[a::b]"
+    assert testrun.from_repo("", "tests/test_a.py::t") == "tests/test_a.py::t"
+
+
+# ---------- packing ----------
+
+def test_lpt_by_id_beats_whole_files():
+    # One file holds the long tests: keeping files whole puts them all on one shard.
+    est = {f"heavy.py::t{i}": 4.0 for i in range(4)} | {f"light{j}.py::t{i}": 0.5 for j in range(4) for i in range(8)}
+    by_file = testrun.pack(list(est), est, 4, by="file")
+    by_id = testrun.pack(list(est), est, 4)
+    span = lambda shards: max(testrun.shard_time(s, est, 1) for s in shards)  # noqa: E731
+    assert span(by_file) == 16.0 and span(by_id) == 8.0
+    assert sorted(i for s in by_id for i in s) == sorted(est)
+
+
+def test_pack_with_cpus_and_small_suites():
+    est = {f"t{i}": float(i) for i in range(1, 9)}
+    shards = testrun.pack(list(est), est, 2, cpus=2)
+    assert len(shards) == 2 and max(testrun.shard_time(s, est, 2) for s in shards) == 9.0
+    assert testrun.pack(["a"], {"a": 1.0}, 5) == [["a"]]
+
+
+def test_auto_shards():
+    est = {f"t{i}": 1.0 for i in range(100)} | {"slow": 10.0}
+    assert testrun.auto_shards(est, 1, 16, 0) == 11  # 110 s of tests, no shard shorter than the 10 s one
+    assert testrun.auto_shards(est, 4, 16, 0) == 3
+    assert testrun.auto_shards(est, 1, 16, 30) == 4  # start-up makes shards under 30 s not worth it
+    assert testrun.auto_shards(est, 1, 5, 0) == 5
+    assert testrun.auto_shards({"a": 1.0}, 1, 16, 0) == 1
+
+
+def test_durations_store_and_estimates():
+    testrun.save_durations("repo-d", {"a": 2.0, "b": 4.0})
+    testrun.save_durations("repo-d", {"a": 4.0})
+    store = testrun.load_durations("repo-d")
+    assert store == {"a": 3.0, "b": 4.0}
+    est, guessed = testrun.estimate(["a", "c"], store)
+    assert est == {"a": 3.0, "c": 3.5} and guessed == 1
+    assert testrun.estimate(["x"], {}) == ({"x": testrun.UNKNOWN_S}, 1)
+
+
+# ---------- merge and summary ----------
+
+def _junit(path, cases, failures=0):
+    suite = ET.Element("testsuite", name="pytest", tests=str(len(cases)), failures=str(failures), errors="0", skipped="0")
+    for c in cases:
+        ET.SubElement(suite, "testcase", classname="tests.test_a", name=c, time="0.1")
+    top = ET.Element("testsuites")
+    top.append(suite)
+    ET.ElementTree(top).write(path)
+
+
+def test_merge_junit(tmp_path):
+    _junit(tmp_path / "a.xml", ["t1", "t2"], failures=1)
+    _junit(tmp_path / "b.xml", ["t3"])
+    counts = testrun.merge_junit([tmp_path / "a.xml", tmp_path / "b.xml", tmp_path / "missing.xml"],
+                                 tmp_path / "out.xml", 3.0)
+    assert counts == {"tests": 3, "failures": 1, "errors": 0, "skipped": 0}
+    suite = ET.parse(tmp_path / "out.xml").getroot().find("testsuite")
+    assert [c.get("name") for c in suite.findall("testcase")] == ["t1", "t2", "t3"] and suite.get("tests") == "3"
+
+
+def _res(**kw):
+    r = {"counts": {"passed": 3}, "wall_s": 2.0, "predicted_makespan_s": 1.0, "actual_makespan_s": 1.2,
+         "shards": [{"shard": 1, "host": "w1", "lane": "l1", "state": "done", "rc": 0, "log": None}],
+         "failures": [], "not_run": [], "junit": "/j.xml", "dir": "/d"}
+    r.update(kw)
+    return r
+
+
+def test_summary_is_short_and_capped():
+    fails = [{"id": f"tests/test_a.py::t{i}", "outcome": "failed", "message": "assert 1 == 2\nmore\nand more\nhidden",
+              "where": "tests/test_a.py:3"} for i in range(30)]
+    text = testrun.render(_res(counts={"failed": 30, "passed": 5}, failures=fails), lines=10)
+    lines = text.splitlines()
+    assert lines[0].startswith("fleet test: 30 failed, 5 passed in 2.0s · 1 shard on w1 · makespan predicted 1.0s, actual 1.2s")
+    assert lines[1] == "FAILED tests/test_a.py::t0 (tests/test_a.py:3)" and lines[2] == "  assert 1 == 2"
+    assert "hidden" not in text and "... 28 more in /d/summary.json" in text
+    assert len(lines) <= 1 + 10 + 3
+    assert lines[-1] == "rerun only the failures: fleet test --rerun-failed"
+
+
+def test_exit_codes():
+    assert testrun.exit_code(_res())[0] == 0
+    assert testrun.exit_code(_res(counts={"failed": 1}))[0] == 1
+    assert testrun.exit_code(_res(counts={"passed": 1, "not run": 2}))[0] == 1
+    lost = _res(shards=[{"shard": 1, "host": "w1", "lane": "l1", "state": "lost", "rc": None}])
+    assert testrun.exit_code(lost) == (wait.LOST, "lost", "lane l1 lost on w1")
+    usage = _res(counts={}, shards=[{"shard": 1, "host": "w1", "lane": "l1", "state": "failed", "rc": 4}])
+    assert testrun.exit_code(usage)[0] == 4
+
+
+# ---------- whole runs on the lane runner ----------
+
+SUITE = {
+    "pkg/tests/test_math.py": """
+import pytest
+
+@pytest.mark.parametrize("n", range(6))
+def test_even(n):
+    assert n % 7 != 6
+
+def test_broken():
+    assert 1 + 1 == 3, "arithmetic"
+
+class TestK:
+    def test_skip(self):
+        pytest.skip("not today")
+""",
+    "pkg/tests/test_io.py": """
+import os, pytest
+
+def test_lane_env():
+    assert os.environ.get("FLEET_LANE") or os.environ.get("FLEET_LOCAL")
+
+@pytest.mark.serial
+def test_alone():
+    pass
+
+@pytest.mark.slow
+def test_slow():
+    pass
+""",
+    "pytest.ini": "[pytest]\nmarkers =\n    serial: one at a time\n    slow: slow\n",
+}
+
+
+@pytest.fixture
+def suite(worker, monkeypatch, tmp_path):
+    for rel, text in SUITE.items():
+        p = worker / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    subprocess.run(["git", "-C", str(worker), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(worker), "commit", "-qm", "suite"], check=True)
+    hosts = tmp_path / "hosts"
+    (hosts / "w2" / ".fleet" / "bin").mkdir(parents=True)
+    shutil.copy(ROOT / "worker" / "lane", hosts / "w2" / ".fleet" / "bin" / "lane")
+    views = [view(n, lanes_running=0, lanes_capacity=2, cpus=8) for n in ("w1", "w2")]
+    monkeypatch.setattr(probe, "cached", lambda cfg, *a: views)
+    monkeypatch.chdir(worker / "pkg")
+    shutil.rmtree(config.DURATIONS, ignore_errors=True)
+    shutil.rmtree(config.TEST_RUNS, ignore_errors=True)
+    return worker
+
+
+def _test(capsys, *argv):
+    rc = cli.main(["test", "--interval", "0.2", "--runner", RUNNER, *argv])
+    out, err = capsys.readouterr()
+    return rc, out, err
+
+
+@needs_tmux
+def test_fleet_test_end_to_end(suite, capsys):
+    (suite / "pkg" / "tests" / "test_new.py").write_text("def test_uncommitted():\n    pass\n")  # the working tree goes
+    rc, out, err = _test(capsys, "--json", "--shards", "2", "--", "-m", "not slow", "tests")
+    r = json.loads(out)
+    assert rc == 1 and r["exit"] == 1, err
+    assert r["counts"] == {"passed": 9, "failed": 1, "skipped": 1}
+    assert [f["id"] for f in r["failures"]] == ["pkg/tests/test_math.py::test_broken"]
+    assert "arithmetic" in r["failures"][0]["message"]
+    shards = r["shards"]
+    assert len(shards) == 3 and {s["host"] for s in shards} == {"w1", "w2"}
+    serial = [s for s in shards if s["serial"]]
+    assert len(serial) == 1 and serial[0]["tests"] == 1
+    assert sum(s["tests"] for s in shards) == 11
+    assert all(Path(s["log"]).exists() for s in shards)
+    # One junit with every case, under the run's folder.
+    suite_el = ET.parse(r["junit"]).getroot().find("testsuite")
+    assert len(suite_el.findall("testcase")) == 11 and suite_el.get("failures") == "1"
+    assert Path(r["junit"]).parent == config.TEST_RUNS / r["run"]
+    # Durations were learned, keyed by repo-relative id; the lanes were cleaned up on the workers.
+    store = testrun.load_durations(lanes.repo_info(str(suite))[1])
+    assert "pkg/tests/test_math.py::test_even[3]" in store and "pkg/tests/test_io.py::test_slow" not in store
+    assert all(lanes.get(s["lane"])["state"] == "collected" for s in shards)
+    assert "collecting on" in err and "FLEET-ERROR" not in err
+    # Nothing in the repo changed.
+    assert subprocess.run(["git", "-C", str(suite), "status", "--porcelain"], capture_output=True,
+                          text=True).stdout == "?? pkg/tests/test_new.py\n"
+
+    # The plain summary; then only the failure again, with the same options.
+    rc, out, err = _test(capsys, "--rerun-failed")
+    assert rc == 1 and "rerunning 1 test(s)" in err
+    assert out.startswith("fleet test: 1 failed in ") and "FAILED pkg/tests/test_math.py::test_broken" in out
+    assert "junit: " in out and "--rerun-failed" in out
+    (suite / "pkg" / "tests" / "test_math.py").write_text(SUITE["pkg/tests/test_math.py"].replace("1 + 1 == 3", "1 + 1 == 2"))
+    rc, out, err = _test(capsys, "--rerun-failed")
+    assert rc == 0 and out.startswith("fleet test: 1 passed")
+    rc, out, err = _test(capsys, "--rerun-failed")
+    assert rc == 0 and "had no failures to rerun" in out
+
+
+@needs_tmux
+def test_fleet_test_collects_here_and_reports_collection_errors(suite, capsys):
+    rc, out, err = _test(capsys, "--collect-local", "--shards", "1", "--", "-k", "even")
+    assert rc == 0 and out.startswith("fleet test: 6 passed") and "collecting on" not in err
+    (suite / "pkg" / "tests" / "test_bad.py").write_text("def test_x(:\n")
+    rc, out, err = _test(capsys, "--collect-local")
+    assert rc == 2 and "collection failed" in err and "SyntaxError" in err and out == ""
+    (suite / "pkg" / "tests" / "test_bad.py").unlink()
+    rc, out, err = _test(capsys, "--", "-k", "nothing_matches_this")
+    assert rc == 5 and "no tests collected" in err
+
+
+def test_fleet_test_runs_here_when_no_worker_fits(suite, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_decide", lambda *a, **k: Decision(None, "no host fits", [], {"w1": "on battery"}))
+    rc, out, err = _test(capsys, "--", "-m", "not serial", "tests/test_math.py")
+    assert rc == 1
+    assert err.strip().splitlines()[-1] == "fleet: no worker fits (w1: on battery); running the whole suite here instead"
+    assert out.startswith("fleet test: 1 failed, 6 passed, 1 skipped") and "1 shard on local" in out
+    assert lanes.all_leases() == []
+
+
+def test_fleet_test_script_reads_ids_from_a_file():
+    text = testrun.script("pkg", ["uv", "run", "pytest"], ["-m", "not slow"], "shard", numprocesses='"$FLEET_CPUS"')
+    assert 'FLEET_TEST_IDS="$FLEET_BRIEF"' in text and "cd pkg || exit 1" in text
+    assert "uv run pytest -p fleet_test_plugin -m 'not slow' --disable-warnings --junitxml=" in text
+    assert text.rstrip().endswith('(exit "$_rc")') and '-n "$FLEET_CPUS"' in text
+    # The plugin travels inside the script, so any worker can run it.
+    assert "def pytest_load_initial_conftests" in text
+    sh = subprocess.run(["sh", "-n"], input=text, text=True, capture_output=True)
+    assert sh.returncode == 0, sh.stderr
+
+
+@needs_tmux
+def test_fleet_test_timeout_stops_the_shards(suite, capsys):
+    (suite / "pkg" / "tests" / "test_wait.py").write_text("import time\n\ndef test_long():\n    time.sleep(60)\n")
+    rc, out, err = _test(capsys, "--timeout", "3s", "--shards", "1", "--", "tests/test_wait.py")
+    assert rc == wait.TIMEOUT
+    assert "fleet: FLEET-ERROR 124 timeout: --timeout 3s passed" in err
+    leases = [x for x in lanes.all_leases() if x["id"].endswith("-1")]
+    assert leases and all(x.get("outcome") == "stopped" for x in leases)
+
+
+@needs_tmux
+def test_fleet_test_runs_a_shard_here_when_its_hand_off_fails(suite, capsys):
+    (suite.parent / "hosts" / "w2" / ".fleet" / "bin" / "lane").unlink()  # w2 can't take the hand-off
+    rc, out, err = _test(capsys, "--json", "--collect-local", "--shards", "2", "--", "-m", "not serial", "tests")
+    r = json.loads(out)
+    assert rc == 1 and r["counts"] == {"passed": 8, "failed": 1, "skipped": 1}
+    assert sorted(s["host"] for s in r["shards"]) == ["local", "w1"]
+    assert "runs here: hand-off to w2 failed" in err and "FLEET-ERROR" not in err
+
+
+def test_plugin_adds_ids_once_and_leaves_them_for_xdist_workers(tmp_path, monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("fleet_test_plugin_t", testrun.PLUGIN)
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+    ids = tmp_path / "ids"
+    ids.write_text("tests/test_a.py::t[x y]\ntests/test_b.py::t\n\n")
+    monkeypatch.setenv("FLEET_TEST_IDS", str(ids))
+
+    class Early:
+        class known_args_namespace:
+            file_or_dir = []
+
+    args = ["-q", "tests/test_b.py::t"]  # an xdist that passes the parsed args already has some
+    plugin.pytest_load_initial_conftests(Early, None, args)
+    assert args == ["-q", "tests/test_b.py::t", "tests/test_a.py::t[x y]"]
+    # Still set: pytest-xdist workers parse the original command line again and need the ids too.
+    assert Early.known_args_namespace.file_or_dir == ["tests/test_a.py::t[x y]"]
+    import os
+    assert os.environ["FLEET_TEST_IDS"] == str(ids)
+
+
+def test_fleet_test_usage_errors_are_fleet_errors(suite, capsys):
+    rc, out, err = _test(capsys, "--timeout", "soon", "--", "tests")
+    assert rc == wait.DISPATCH_ERROR and "FLEET-ERROR 125 dispatch_error: bad duration" in err
+    rc, out, err = _test(capsys, "--collect-local", "--shards", "many", "--", "tests")
+    assert rc == wait.DISPATCH_ERROR and "--shards must be a number or auto" in err and lanes.all_leases() == []

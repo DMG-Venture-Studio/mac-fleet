@@ -1,0 +1,1018 @@
+"""`fleet test -- <pytest args>`: one pytest suite across every free lane, one result back.
+
+1. Collect once: `pytest --collect-only -q <args>` in a lane (or here with --collect-local), with
+   fleet_test_plugin.py loaded so the node ids, serial markers and pytest-xdist come back as JSON.
+2. Balance by test id, not by file: each id's duration comes from the per-repo store
+   (<state>/durations/<repo>.json), fed by every run; unknown ids get the median known duration
+   (or 1 s). Longest-processing-time-first packing onto shards x CPUs. Serial-marked tests get a
+   shard of their own, run with -n 0.
+3. Run: the working tree is snapshotted once and handed to each worker once; every shard is a lane
+   (warm slot, the repo's .fleet/lane-pre.sh / lane-post.sh) running pytest on its ids, read from a
+   file, with -n $FLEET_CPUS when xdist is there and --junitxml into the lane's directory.
+4. Merge: each shard's junit and per-test report come back; one junit, a short summary, exit 0
+   (all passed) or 1 (test failures). Fleet failures keep their FLEET-ERROR codes (fleet_lib/wait.py).
+
+Never a hard dependency: with no worker to take it, the whole suite runs here with your args.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import io
+import json
+import math
+import os
+import posixpath
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tarfile
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from . import config, events, exec_, lanes, probe, remote, wait
+
+PLUGIN = Path(__file__).with_name("fleet_test_plugin.py")
+DEFAULT_SERIAL = ["serial"]
+DEFAULT_MAX_SHARDS = 16
+DEFAULT_MIN_SHARD_S = 10.0
+UNKNOWN_S = 1.0  # a test nobody has timed yet, when nothing in the repo has been timed either
+EMA = 0.5  # weight of the newest timing in the store
+TESTS_FAILED = 1
+SUMMARY_LINES = 20
+_BAD = ("failed", "error")
+
+
+class TestRunError(Exception):
+    """The run can't go on; `code` is the exit code, `state` a FLEET_FAILURES state or None."""
+
+    def __init__(self, msg: str, code: int, state: str | None = None):
+        super().__init__(msg)
+        self.code, self.state = code, state
+
+
+# ---------- runner and arguments ----------
+
+def split_runner(argv: list[str]) -> tuple[list[str] | None, list[str]]:
+    """`-- uv run pytest -x` is a runner plus args; `-- -x tests/` is args only.
+
+    A runner is everything up to the first word that is pytest (or ends in /pytest), when the first
+    word is a command: not an option, not a path here, not a node id."""
+    argv = list(argv)
+    if argv and argv[0] == "--":
+        argv = argv[1:]
+    if not argv or argv[0].startswith("-") or "::" in argv[0] or os.path.exists(argv[0]) and "/" in argv[0]:
+        return None, argv
+    for i, a in enumerate(argv[:8]):
+        if a.rsplit("/", 1)[-1] in ("pytest", "py.test"):
+            return argv[:i + 1], argv[i + 1:]
+    return None, argv
+
+
+def default_runner(cfg: config.Config, repo: str, name: str) -> list[str]:
+    """[repos.<name>] test_runner, [test] runner, else a guess from the lock file at the repo root."""
+    for raw in ((cfg.repos.get(name) or {}).get("test_runner"), (cfg.test or {}).get("runner")):
+        if raw:
+            if not isinstance(raw, str):
+                raise ValueError("test runner must be a string, e.g. \"uv run pytest\"")
+            return shlex.split(raw)
+    root = Path(repo)
+    if (root / "uv.lock").exists():
+        return ["uv", "run", "pytest"]
+    if (root / "poetry.lock").exists():
+        return ["poetry", "run", "pytest"]
+    return ["python3", "-m", "pytest"]
+
+
+_JUNIT_RE = re.compile(r"^--junit-?xml(=(.*))?$")
+_N_RE = re.compile(r"^(-n|--numprocesses)(=?.*)$")
+
+
+def take_junit(args: list[str]) -> tuple[list[str], str | None]:
+    """Drop --junitxml from the pytest args (fleet adds its own per shard); return where it pointed."""
+    out, path, skip = [], None, False
+    for i, a in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        m = _JUNIT_RE.match(a)
+        if m:
+            if m.group(1):
+                path = m.group(2)
+            elif i + 1 < len(args):
+                path, skip = args[i + 1], True
+            continue
+        out.append(a)
+    return out, path
+
+
+def has_numprocesses(args: list[str]) -> bool:
+    return any(_N_RE.match(a) for a in args)
+
+
+def xdist_disabled(args: list[str]) -> bool:
+    return any(a in ("no:xdist", "-pno:xdist") for a in args) or "-p no:xdist" in " ".join(args)
+
+
+def strip_positionals(args: list[str], positionals: list[str]) -> list[str]:
+    """The options without the paths and node ids pytest read as positionals (a shard passes its own)."""
+    out = list(args)
+    for p in positionals:
+        for i in range(len(out) - 1, -1, -1):
+            if out[i] == p:
+                del out[i]
+                break
+    return out
+
+
+# ---------- ids ----------
+
+def to_repo(rel: str, typed: str) -> str:
+    """A node id typed from <repo>/<rel> -> the same id relative to the repo root (the store's key)."""
+    path, sep, rest = typed.partition("::")
+    return posixpath.normpath(posixpath.join(rel or ".", path)) + sep + rest
+
+
+def from_repo(rel: str, rid: str) -> str:
+    path, sep, rest = rid.partition("::")
+    return posixpath.relpath(path, rel or ".") + sep + rest
+
+
+# ---------- durations ----------
+
+def _durations_path(repo: str) -> Path:
+    return config.DURATIONS / f"{repo}.json"
+
+
+def load_durations(repo: str) -> dict[str, float]:
+    try:
+        data = json.loads(_durations_path(repo).read_text())
+        return {k: float(v) for k, v in (data.get("tests") or {}).items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def save_durations(repo: str, timed: dict[str, float]) -> None:
+    """Fold this run's timings into the store, under a lock (two runs of one repo may finish together)."""
+    if not timed:
+        return
+    config.DURATIONS.mkdir(parents=True, exist_ok=True)
+    with open(config.DURATIONS / ".lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        store = load_durations(repo)
+        for k, v in timed.items():
+            old = store.get(k)
+            store[k] = round(v if old is None else EMA * v + (1 - EMA) * old, 4)
+        p = _durations_path(repo)
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"v": 1, "updated": events.now_iso(), "tests": store}, indent=0, sort_keys=True))
+        tmp.replace(p)
+
+
+def estimate(ids: list[str], store: dict[str, float]) -> tuple[dict[str, float], int]:
+    """Seconds per id: the store's, else the median of what the store knows (else UNKNOWN_S).
+    Returns (estimates, how many were guessed)."""
+    default = statistics.median(store.values()) if store else UNKNOWN_S
+    out, guessed = {}, 0
+    for i in ids:
+        if i in store:
+            out[i] = store[i]
+        else:
+            out[i], guessed = default, guessed + 1
+    return out, guessed
+
+
+# ---------- packing ----------
+
+def lpt(weights: dict[str, float], bins: int) -> list[list[str]]:
+    """Longest processing time first: heaviest item to the lightest bin. Deterministic."""
+    bins = max(1, bins)
+    loads = [0.0] * bins
+    out: list[list[str]] = [[] for _ in range(bins)]
+    for k in sorted(weights, key=lambda x: (-weights[x], x)):
+        b = min(range(bins), key=lambda i: (loads[i], i))
+        out[b].append(k)
+        loads[b] += weights[k]
+    return out
+
+
+def shard_time(ids: list[str], est: dict[str, float], cpus: int) -> float:
+    """Predicted wall time of one shard: its tests LPT-packed onto `cpus` workers (xdist)."""
+    return max((sum(est[i] for i in b) for b in lpt({i: est[i] for i in ids}, cpus)), default=0.0)
+
+
+def pack(ids: list[str], est: dict[str, float], shards: int, cpus: int = 1, by: str = "id") -> list[list[str]]:
+    """Split ids into `shards` lists. by="id": LPT over shards x cpus slots, each shard taking `cpus`
+    of them (xdist balances inside a shard). by="file": whole files, LPT by file total (to compare)."""
+    shards = max(1, min(shards, len(ids))) if ids else 1
+    if by == "file":
+        files: dict[str, list[str]] = {}
+        for i in ids:
+            files.setdefault(i.partition("::")[0], []).append(i)
+        groups = lpt({f: sum(est[i] for i in v) for f, v in files.items()}, shards)
+        out = [[i for f in g for i in files[f]] for g in groups]
+    else:
+        slots = lpt({i: est[i] for i in ids}, shards * max(1, cpus))
+        out = [[i for s in slots[k::shards] for i in s] for k in range(shards)]
+    return [s for s in out if s] or [[]]
+
+
+def auto_shards(est: dict[str, float], cpus: int, max_shards: int, min_shard_s: float) -> int:
+    """Enough shards that the predicted makespan is about the longest single test (never planning a
+    shard shorter than min_shard_s, where start-up would cost more than the split saves)."""
+    if not est:
+        return 1
+    total, longest = sum(est.values()), max(est.values())
+    target = max(longest, min_shard_s)
+    return max(1, min(max_shards, len(est), math.ceil(total / (max(1, cpus) * target))))
+
+
+# ---------- scripts ----------
+
+def script(rel: str, runner: list[str], args: list[str], mode: str, serial_markers: list[str] | None = None,
+           numprocesses: str | None = None) -> str:
+    """cmd.sh for a lane (or a run here). mode: collect | shard | whole.
+
+    Files for the driver go to $FLEET_LANE_DIR (the runner sets it; older runners: the lane's
+    directory under ~/.fleet/lanes). The plugin is written to a temp dir on PYTHONPATH. A shard's
+    ids come from $FLEET_BRIEF, the lane's brief: a file, so no argv limit."""
+    q = shlex.quote
+    body = PLUGIN.read_text().rstrip("\n")
+    if "\nFLEET_TEST_PLUGIN\n" in f"\n{body}\n":
+        raise ValueError("plugin source contains its heredoc delimiter")
+    lines = [f"# fleet test ({mode})"]
+    if rel:
+        lines.append(f"cd {q(rel)} || exit 1")
+    lines += [
+        '_fo="${FLEET_LANE_DIR:-$HOME/.fleet/lanes/$FLEET_LANE}"',
+        'mkdir -p "$_fo"',
+        '_fp="$(mktemp -d "${TMPDIR:-/tmp}/fleet-test.XXXXXX")" || exit 1',
+        "cat > \"$_fp/fleet_test_plugin.py\" <<'FLEET_TEST_PLUGIN'",
+        body,
+        "FLEET_TEST_PLUGIN",
+        'PYTHONPATH="$_fp${PYTHONPATH:+:$PYTHONPATH}"; export PYTHONPATH',
+    ]
+    cmd = [*runner, "-p", "fleet_test_plugin"]
+    if mode == "collect":
+        lines.append(f'FLEET_TEST_COLLECT="$_fo/collect.json" FLEET_TEST_SERIAL={q(",".join(serial_markers or []))}; '
+                     "export FLEET_TEST_COLLECT FLEET_TEST_SERIAL")
+        tail = shlex.join([*cmd, "--collect-only", "-q", *args])
+    else:
+        if mode == "shard":
+            lines.append('FLEET_TEST_IDS="$FLEET_BRIEF"; export FLEET_TEST_IDS')
+        lines.append('FLEET_TEST_REPORT="$_fo/report.json"; export FLEET_TEST_REPORT')
+        extra = ["--disable-warnings"] if mode == "shard" else []
+        tail = shlex.join([*cmd, *args, *extra]) + ' --junitxml="$_fo/junit.xml"'
+        if numprocesses:
+            tail += f" -n {numprocesses}"
+    lines += [tail, "_rc=$?", 'rm -rf "$_fp"', '(exit "$_rc")']
+    return "\n".join(lines) + "\n"
+
+
+# ---------- junit ----------
+
+def merge_junit(paths: list[Path], out: Path, wall_s: float) -> dict:
+    """One <testsuite> with every shard's test cases; counts summed."""
+    cases, counts = [], {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+    for p in paths:
+        try:
+            root = ET.parse(p).getroot()
+        except (OSError, ET.ParseError):
+            continue
+        suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+        for s in suites:
+            for k in counts:
+                try:
+                    counts[k] += int(s.get(k, 0))
+                except ValueError:
+                    pass
+            cases += s.findall("testcase")
+    suite = ET.Element("testsuite", name="fleet test", time=f"{wall_s:.3f}",
+                       timestamp=datetime.now().isoformat(timespec="seconds"), hostname="fleet",
+                       **{k: str(v) for k, v in counts.items()})
+    suite.extend(cases)
+    top = ET.Element("testsuites")
+    top.append(suite)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ET.ElementTree(top).write(out, encoding="utf-8", xml_declaration=True)
+    return counts
+
+
+# ---------- running here ----------
+
+def run_here(repo: str, text: str, out_dir: Path, env: dict | None = None) -> subprocess.Popen:
+    """Run a script() here the way a lane would: login shell, from the repo root, files to out_dir."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "cmd.sh").write_text(text)
+    log = (out_dir / "log").open("wb")
+    full = {**os.environ, "FLEET_LOCAL": "1", "FLEET_WORKTREE": repo, "FLEET_LANE_DIR": str(out_dir), **(env or {})}
+    line = f"{wait.SHELL_PRELUDE}cd {shlex.quote(repo)} && . {shlex.quote(str(out_dir / 'cmd.sh'))}"
+    try:
+        return subprocess.Popen([wait.login_shell(), "-lc", line], env=full, stdout=log, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL)
+    finally:
+        log.close()
+
+
+def _tail(path: Path | None, n: int) -> list[str]:
+    try:
+        return path.read_text(errors="replace").rstrip("\n").splitlines()[-n:] if path else []
+    except OSError:
+        return []
+
+
+# ---------- one run ----------
+
+@dataclass
+class Shard:
+    index: int
+    ids: list[str]  # repo-relative node ids
+    serial: bool = False
+    cpus: int = 1
+    predicted_s: float = 0.0
+    lane: str | None = None
+    host: str | None = None  # a worker, or "local"
+    reason: str = ""
+    state: str = "planned"  # planned, reserved, running, done, failed, lost, stopped, dispatch_error, local...
+    rc: int | None = None
+    report: dict = field(default_factory=dict)
+    junit: Path | None = None
+    log: Path | None = None
+    error: str = ""
+    host_was: str = ""
+    proc: subprocess.Popen | None = None
+
+
+class Run:
+    def __init__(self, args: argparse.Namespace, note=None):
+        self.args = args
+        self.note = note or (lambda m: print(f"fleet: {m}", file=sys.stderr, flush=True))
+        self.t0 = time.time()
+        self.cfg = config.load()
+        cwd = os.getcwd()
+        self.repo, self.name = lanes.repo_info(cwd)
+        self.rel = exec_.subdir(self.repo, cwd)
+        self.cwd = os.path.realpath(cwd)
+        tcfg = self.cfg.test or {}
+        self.serial_markers = [str(m) for m in tcfg.get("serial_markers", DEFAULT_SERIAL)]
+        self.max_shards = int(tcfg.get("max_shards", DEFAULT_MAX_SHARDS))
+        self.min_shard_s = float(tcfg.get("min_shard_s", DEFAULT_MIN_SHARD_S))
+        runner, pyargs = split_runner(args.pytest_args)
+        if args.runner:
+            runner = shlex.split(args.runner)
+        self.runner = runner or default_runner(self.cfg, self.repo, self.name)
+        self.pyargs, junit_arg = take_junit(pyargs)
+        dest = args.junitxml or junit_arg
+        self.junit_out = Path(os.path.abspath(os.path.expanduser(dest))) if dest else None
+        self.id = f"{datetime.now():%m%d-%H%M%S}-{secrets.token_hex(2)}"
+        self.dir = config.TEST_RUNS / self.id
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.deadline = self.t0 + wait.parse_duration(args.timeout) if args.timeout else None
+        self.sha: str | None = None
+        self.base_refs: dict[str, str] = {}  # worker -> ref its copy of the snapshot is under
+        self.bad_hosts: dict[str, str] = {}
+        self.shards: list[Shard] = []
+        self.predicted = 0.0
+        self.guessed = 0
+        self.fallback: str | None = None
+
+    # ----- helpers -----
+
+    def _job(self, title: str, command: str, text: str, cpus: int, brief: Path | None = None) -> dict:
+        job = {"title": title[:60], "command": command, "script": text, "repo": self.repo, "needs": {"cpus": cpus}}
+        if brief:
+            job["brief"] = str(brief)
+        return job
+
+    def _decide(self, job: dict, lid: str):
+        from . import cli  # cli imports this module lazily; placement lives there
+        return cli._decide(self.cfg, job, getattr(self.args, "fresh", False), reserve=lid, fast=True)
+
+    def _snapshot(self) -> None:
+        if self.sha:
+            return
+        warning = exec_.big_untracked_warning(self.repo)
+        if warning:
+            self.note(warning)
+        self.sha, changed = exec_.snapshot(self.repo, f"fleet test snapshot {self.id}")
+        if changed:
+            self.note(f"sending your working tree as {self.sha[:12]} (uncommitted and untracked files included; "
+                      "nothing in your repo changes)")
+
+    def _start(self, job: dict, host: str, reason: str, lid: str) -> dict:
+        job["ref"] = self.sha  # the snapshot, never HEAD: every lane of the run tests the same tree
+        lease = lanes.dispatch(self.cfg, job, host, reason, lid, base_ref=self.base_refs.get(host))
+        self.base_refs.setdefault(host, f"refs/fleet/base/{lid}")
+        lease["test"] = {"run": self.id}
+        lanes.save(lease)
+        return lease
+
+    def _fetch(self, host: str, lid: str, names: list[str]) -> dict[str, bytes]:
+        """Files the lane left in its directory on the worker, in one SSH call."""
+        q = " ".join(shlex.quote(n) for n in names)
+        text = (f'cd "$HOME/.fleet/lanes/"{shlex.quote(lid)} 2>/dev/null || exit 0\nset --\n'
+                f'for f in {q}; do if [ -f "$f" ]; then set -- "$@" "$f"; fi; done\n'
+                '[ $# -eq 0 ] || tar -cf - "$@"\n')
+        try:
+            res = remote.run_script(host, text, timeout=120)
+        except (subprocess.TimeoutExpired, OSError):
+            return {}
+        if res.returncode != 0 or not res.stdout:
+            return {}
+        out = {}
+        try:
+            with tarfile.open(fileobj=io.BytesIO(res.stdout)) as tar:
+                for m in tar.getmembers():
+                    if m.isfile() and m.name in names:
+                        out[m.name] = tar.extractfile(m).read()
+        except tarfile.TarError:
+            return {}
+        return out
+
+    def _clean(self, lid: str) -> None:
+        if getattr(self.args, "keep", False):
+            return
+        try:
+            exec_.clean(self.cfg, lid)
+        except (lanes.LaneError, subprocess.SubprocessError, OSError) as e:
+            self.note(f"couldn't clean up lane {lid} on the worker: {e}. Later: fleet collect {lid} --clean")
+
+    def _left(self) -> float | None:
+        return None if self.deadline is None else max(0.0, self.deadline - time.time())
+
+    # ----- 1. collect -----
+
+    def collect(self) -> dict | None:
+        """{"items": [[typed id, pytest node id, serial]], "xdist", "args"}; None = no worker, run here."""
+        text = script(self.rel, self.runner, self.pyargs, "collect", self.serial_markers)
+        out = self.dir / "collect"
+        if self.args.collect_local:
+            proc = run_here(self.repo, text, out, {"FLEET_CPUS": "1"})
+            try:
+                rc = proc.wait(timeout=self._left())
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise TestRunError("collection timed out", wait.TIMEOUT, "timeout") from None
+            return self._collected(rc, out / "collect.json", out / "log", "here")
+        lid = f"{lanes.new_id()}-c"
+        job = self._job(f"fleet test: collect {self.name}", f"fleet test {self.id}: {shlex.join(self.runner)} "
+                        f"--collect-only -q {shlex.join(self.pyargs)}".rstrip(), text, 1)
+        try:
+            d = self._decide(job, lid)
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as e:
+            self.fallback = f"couldn't check the workers ({e})"
+            return None
+        if d.host in (None, "local"):
+            lanes.release(lid)
+            from .cli import _why_nothing
+            self.fallback = _why_nothing(d) if d.host is None else d.reason
+            return None
+        try:
+            self._snapshot()
+            self._start(job, d.host, d.reason, lid)
+        except lanes.HandoffError as e:
+            lanes.release(lid)
+            if e.started is None:
+                raise TestRunError(f"collection lane: {e}", wait.DISPATCH_ERROR, "dispatch_error") from e
+            probe.mark_unreachable(d.host, str(e))
+            self.fallback = f"hand-off to {d.host} failed ({str(e).strip().splitlines()[0][:160] if str(e).strip() else 'no answer'})"
+            return None
+        except (lanes.LaneError, ValueError, OSError, subprocess.SubprocessError) as e:
+            lanes.release(lid)
+            raise TestRunError(f"collection lane: {e}", wait.DISPATCH_ERROR, "dispatch_error") from e
+        self.note(f"collecting on {d.host} (lane {lid})")
+        r = wait.follow(self.cfg, lid, sink=None, note=self.note, timeout=self._left(),
+                        interval=self.args.interval)
+        if r["state"] in ("timeout", "lost", "stopped", "interrupted"):
+            if r["state"] == "timeout":
+                try:
+                    lanes.stop(self.cfg, lid)
+                except (lanes.LaneError, subprocess.SubprocessError):
+                    pass
+            raise TestRunError(f"collection lane {lid} {r['state']} on {d.host}", r["exit"],
+                               None if r["state"] == "interrupted" else r["state"])
+        files = self._fetch(d.host, lid, ["collect.json"])
+        out.mkdir(parents=True, exist_ok=True)
+        if "collect.json" in files:
+            (out / "collect.json").write_bytes(files["collect.json"])
+        log = Path(r["log"]) if r.get("log") else None
+        if log:
+            shutil.copyfile(log, out / "log")
+        self._clean(lid)
+        return self._collected(wait.job_rc(r["lane"]), out / "collect.json", out / "log", d.host)
+
+    def _collected(self, rc: int, path: Path, log: Path, where: str) -> dict:
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            data = None
+        if rc == 5 or (data is not None and not data.get("items") and rc in (0, 5)):
+            raise TestRunError("no tests collected", 5)
+        if rc != 0 or data is None:
+            tail = _tail(log, 25)
+            msg = f"collection failed on {where} (pytest exit {rc}); last lines of {log}:\n" + "\n".join(tail)
+            raise TestRunError(msg, rc or 1)
+        return data
+
+    # ----- 2. plan -----
+
+    def plan(self, items: list[list], xdist: bool, options: list[str]) -> None:
+        self.items = items
+        self.options = options
+        self.xdist = xdist and not xdist_disabled(options)
+        cpus = self.args.cpus or (exec_.DEFAULT_EXEC_CPUS if self.xdist else 1)
+        if isinstance(cpus, bool) or cpus < 1:
+            raise ValueError(f"--cpus must be a whole number of at least 1, not {cpus!r}")
+        self.cpus = cpus
+        rids = [r for r, _, _ in items]
+        self.est, self.guessed = estimate(rids, load_durations(self.name))
+        serial = [r for r, _, s in items if s]
+        par = [r for r, _, s in items if not s]
+        par_est = {i: self.est[i] for i in par}
+        if self.args.shards in (None, "auto"):
+            k = auto_shards(par_est, cpus if self.xdist else 1, self.max_shards, self.min_shard_s)
+        else:
+            try:
+                k = int(self.args.shards)
+            except ValueError:
+                raise ValueError(f"--shards must be a number or auto, not {self.args.shards!r}") from None
+            if k < 1:
+                raise ValueError("--shards must be at least 1")
+            k = min(k, max(1, len(par)))
+        self.wanted = k
+        self.serial_ids = serial
+        self.par_ids = par
+
+    def _pack(self, k: int) -> None:
+        c = self.cpus if self.xdist else 1
+        self.shards = []
+        if self.par_ids:
+            for ids in pack(self.par_ids, self.est, k, c, self.args.by):
+                self.shards.append(Shard(len(self.shards), ids, cpus=self.cpus,
+                                         predicted_s=shard_time(ids, self.est, c)))
+        if self.serial_ids:
+            self.shards.append(Shard(len(self.shards), self.serial_ids, serial=True, cpus=1,
+                                     predicted_s=sum(self.est[i] for i in self.serial_ids)))
+        self.predicted = max((s.predicted_s for s in self.shards), default=0.0)
+
+    def _shard_job(self, s: Shard, total: int) -> dict:
+        ids_file = self.dir / f"shard-{s.index + 1}.ids"
+        ids_file.write_text("".join(from_repo(self.rel, i) + "\n" for i in s.ids))
+        n = None
+        if self.xdist:
+            if s.serial:
+                n = "0"
+            elif s.cpus > 1 and not has_numprocesses(self.options):
+                n = '"$FLEET_CPUS"'
+        text = script(self.rel, self.runner, self.options, "shard", numprocesses=n)
+        kind = "serial shard" if s.serial else f"shard {s.index + 1}/{total}"
+        return self._job(f"fleet test: {self.name} {kind}", f"fleet test {self.id} {kind}: {len(s.ids)} tests",
+                         text, s.cpus, ids_file)
+
+    # ----- 3. place and start -----
+
+    def place(self) -> int:
+        """Reserve a worker for each shard, as many as fit; repack to what fits. Returns parallel shards placed."""
+        self._pack(self.wanted)
+        par = [s for s in self.shards if not s.serial]
+        placed: list[tuple[str, str, str]] = []  # (lane, host, reason)
+        for s in par:
+            lid = f"{lanes.new_id()}-{s.index + 1}"
+            try:
+                d = self._decide(self._shard_job(s, len(par)), lid)
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as e:
+                self.fallback = self.fallback or f"couldn't check the workers ({e})"
+                break
+            if d.host in (None, "local"):
+                lanes.release(lid)
+                if not placed:
+                    from .cli import _why_nothing
+                    self.fallback = _why_nothing(d) if d.host is None else d.reason
+                break
+            placed.append((lid, d.host, d.reason))
+        if par and not placed:
+            return 0
+        if par and len(placed) < len(par):
+            self.note(f"{len(placed)} of {len(par)} shards fit on the workers now; packing into {len(placed)}")
+            # The reservations stand; only which ids go where changes.
+            self._pack(len(placed))
+        par = [s for s in self.shards if not s.serial]
+        for s, (lid, host, reason) in zip(par, placed):
+            s.lane, s.host, s.reason, s.state = lid, host, reason, "reserved"
+        serial = next((s for s in self.shards if s.serial), None)
+        if serial:
+            lid = f"{lanes.new_id()}-serial"
+            job = self._shard_job(serial, len(par))
+            try:
+                d = self._decide(job, lid)
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+                d = None
+            if d is not None and d.host not in (None, "local"):
+                serial.lane, serial.host, serial.reason = lid, d.host, d.reason
+            else:
+                if d is not None:
+                    lanes.release(lid)
+                if placed:  # it is one lane on one CPU: squeeze it in next to a parallel shard
+                    host = placed[0][1]
+                    with lanes.lock():
+                        lanes.reserve(job, host, "serial shard, next to a parallel shard", lid)
+                    serial.lane, serial.host, serial.reason = lid, host, "serial shard, next to a parallel shard"
+                else:
+                    serial.host, serial.reason = "local", "no worker free"
+            serial.state = "reserved" if serial.host != "local" else "planned"
+        return len(placed) or (1 if serial and serial.host != "local" else 0)
+
+    def start(self) -> None:
+        self._snapshot()
+        by_host: dict[str, list[Shard]] = {}
+        for s in self.shards:
+            if s.host and s.host != "local":
+                by_host.setdefault(s.host, []).append(s)
+        total = len([s for s in self.shards if not s.serial])
+
+        def go(s: Shard) -> None:
+            if s.host in self.bad_hosts:
+                lanes.release(s.lane)
+                s.host_was = s.host
+                s.host, s.reason = "local", f"hand-off to {s.host_was} failed ({self.bad_hosts[s.host_was]})"
+                return
+            try:
+                self._start(self._shard_job(s, total), s.host, s.reason, s.lane)
+                s.state = "running"
+            except lanes.HandoffError as e:
+                lanes.release(s.lane)
+                if e.started is None:
+                    s.state, s.error = "dispatch_error", str(e)
+                    return
+                first = str(e).strip().splitlines()[0][:160] if str(e).strip() else "no answer"
+                self.bad_hosts[s.host] = first
+                probe.mark_unreachable(s.host, str(e))
+                s.host_was = s.host
+                s.host, s.reason = "local", f"hand-off to {s.host_was} failed ({first})"
+            except (lanes.LaneError, ValueError, OSError, subprocess.SubprocessError) as e:
+                lanes.release(s.lane)
+                s.state, s.error = "dispatch_error", str(e)
+
+        # First lane per worker carries the hand-off (in parallel across workers); the rest just start.
+        firsts = [v[0] for h, v in by_host.items() if h not in self.base_refs]
+        remote.parallel(go, firsts)
+        remote.parallel(go, [s for v in by_host.values() for s in v if s not in firsts])
+        lanes.ensure_watcher()
+        local = [s for s in self.shards if s.host == "local" and s.state not in ("dispatch_error",)]
+        for s in local:
+            self.note(f"shard {s.index + 1} runs here: {s.reason}")
+            self._start_here(s, total)
+        hosts = sorted({s.host for s in self.shards if s.state == "running" and s.host != "local"})
+        if hosts:
+            n = len([s for s in self.shards if s.state == "running" and s.host != "local"])
+            self.note(f"{n} shard(s) on {', '.join(hosts)}; predicted {self.predicted:.1f}s; run {self.id}")
+
+    def _start_here(self, s: Shard, total: int) -> None:
+        job = self._shard_job(s, total)
+        out = self.dir / f"shard-{s.index + 1}"
+        cpus = min(s.cpus, os.cpu_count() or s.cpus)
+        s.proc = run_here(self.repo, job["script"], out, {"FLEET_BRIEF": job["brief"], "FLEET_CPUS": str(cpus)})
+        s.state, s.host, s.lane = "running", "local", None
+
+    # ----- follow -----
+
+    def follow(self) -> None:
+        delay = min(wait.FIRST_POLL, self.args.interval)
+        while True:
+            active = [s for s in self.shards if s.state == "running"]
+            if not active:
+                return
+            by_host: dict[str, list[Shard]] = {}
+            for s in active:
+                if s.host == "local":
+                    if s.proc.poll() is not None:
+                        self._finish_here(s)
+                else:
+                    by_host.setdefault(s.host, []).append(s)
+
+            def ask(host: str):
+                try:
+                    return host, remote.run(host, [config.LANE_BIN, "status"], timeout=15)
+                except (subprocess.TimeoutExpired, OSError):
+                    return host, None
+
+            for host, res in remote.parallel(ask, by_host):
+                text = res.stdout.decode(errors="replace") if res is not None and res.returncode == 0 else None
+                leases = []
+                for s in by_host[host]:
+                    try:
+                        leases.append(lanes.get(s.lane))
+                    except lanes.LaneError:
+                        s.state, s.error = "lost", "lease vanished"
+                lanes.apply_status(self.cfg, host, leases, text)
+            ended = []
+            for s in [s for s in active if s.host != "local" and s.state == "running"]:
+                lease = lanes.get(s.lane)
+                state = lease["state"] if lease["state"] != "collected" else lease.get("outcome", "done")
+                if state not in lanes.ACTIVE:
+                    ended.append((s, lease, state))
+            remote.parallel(lambda t: self._finish_remote(*t), ended)
+            if self.deadline and time.time() >= self.deadline and any(s.state == "running" for s in self.shards):
+                raise TestRunError(f"--timeout {self.args.timeout} passed", wait.TIMEOUT, "timeout")
+            time.sleep(delay)
+            delay = min(self.args.interval, delay * 1.6)
+
+    def _finish_remote(self, s: Shard, lease: dict, state: str) -> None:
+        s.rc = lease.get("rc")
+        try:
+            s.rc = int(s.rc)
+        except (TypeError, ValueError):
+            s.rc = None
+        out = self.dir / f"shard-{s.index + 1}"
+        out.mkdir(parents=True, exist_ok=True)
+        if state in ("done", "failed"):
+            files = self._fetch(s.host, s.lane, ["junit.xml", "report.json"])
+            for name, data in files.items():
+                (out / name).write_bytes(data)
+        if not lease.get("log"):
+            lanes._pull_log(lease)
+            lease = lanes.get(s.lane)
+        if lease.get("log") and Path(lease["log"]).exists():
+            shutil.copyfile(lease["log"], out / "log")
+        self._read_outputs(s, out)
+        s.state = state
+        if state in ("done", "failed"):
+            self._clean(s.lane)
+
+    def _finish_here(self, s: Shard) -> None:
+        s.rc = s.proc.returncode
+        self._read_outputs(s, self.dir / f"shard-{s.index + 1}")
+        s.state = "done" if s.rc == 0 else "failed"
+
+    def _read_outputs(self, s: Shard, out: Path) -> None:
+        if (out / "junit.xml").exists():
+            s.junit = out / "junit.xml"
+        if (out / "log").exists():
+            s.log = out / "log"
+        try:
+            s.report = json.loads((out / "report.json").read_text())
+        except (OSError, ValueError):
+            s.report = {}
+
+    def stop_all(self) -> None:
+        def stop(s: Shard) -> None:
+            if s.host == "local":
+                if s.proc and s.proc.poll() is None:
+                    s.proc.terminate()
+                    try:
+                        s.proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        s.proc.kill()
+                s.state = "stopped"
+                return
+            try:
+                lanes.stop(self.cfg, s.lane)
+                self._clean(s.lane)
+            except (lanes.LaneError, subprocess.SubprocessError, OSError) as e:
+                self.note(f"could not stop lane {s.lane}: {e}. Run `fleet stop {s.lane}`.")
+            s.state = "stopped"
+
+        remote.parallel(stop, [s for s in self.shards if s.state == "running"])
+
+    # ----- 4. the whole suite here -----
+
+    def whole_here(self) -> None:
+        text = script(self.rel, self.runner, self.pyargs, "whole")
+        out = self.dir / "local"
+        s = Shard(0, [], host="local", reason=self.fallback or "")
+        s.proc = run_here(self.repo, text, out, {"FLEET_CPUS": str(os.cpu_count() or 1)})
+        s.state = "running"
+        self.shards = [s]
+        try:
+            s.proc.wait(timeout=self._left())
+        except subprocess.TimeoutExpired:
+            self.stop_all()
+            raise TestRunError(f"--timeout {self.args.timeout} passed", wait.TIMEOUT, "timeout") from None
+        s.rc = s.proc.returncode
+        self._read_outputs(s, out)
+        s.state = "done" if s.rc == 0 else "failed"
+        s.ids = [to_repo(self.rel, t) for t in (s.report.get("tests") or {})]
+        self.options = self.pyargs
+
+    # ----- 5. results -----
+
+    def results(self) -> dict:
+        tests: dict[str, dict] = {}
+        for s in self.shards:
+            for typed, r in (s.report.get("tests") or {}).items():
+                tests[to_repo(self.rel, typed)] = {**r, "shard": s.index + 1}
+        counts: dict[str, int] = {}
+        for r in tests.values():
+            counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+        assigned = [i for s in self.shards for i in s.ids]
+        not_run = [i for i in assigned if i not in tests]
+        if not_run:
+            counts["not run"] = len(not_run)
+        failures = [{"id": i, "outcome": r["outcome"], "message": r.get("message", ""), "where": r.get("where", ""),
+                     "shard": r["shard"]} for i, r in tests.items() if r["outcome"] in _BAD]
+        wall = time.time() - self.t0
+        junit = self.junit_out or (self.dir / "junit.xml")
+        merge_junit([s.junit for s in self.shards if s.junit], junit, wall)
+        save_durations(self.name, {i: r["duration"] for i, r in tests.items() if r.get("outcome") != "skipped"})
+        actual = [s.report.get("session_s") for s in self.shards if s.report.get("session_s") is not None]
+        shards = [{"shard": s.index + 1, "host": s.host, "lane": s.lane, "tests": len(s.ids), "serial": s.serial,
+                   "cpus": s.cpus, "predicted_s": round(s.predicted_s, 2), "actual_s": s.report.get("session_s"),
+                   "state": s.state, "rc": s.rc, "log": str(s.log) if s.log else None,
+                   **({"error": s.error} if s.error else {})} for s in self.shards]
+        out = {
+            "run": self.id, "repo": self.name, "counts": counts, "wall_s": round(wall, 2),
+            "predicted_makespan_s": round(self.predicted, 2) if self.predicted else None,
+            "actual_makespan_s": round(max(actual), 2) if actual else None,
+            "guessed_durations": self.guessed, "shards": shards, "failures": failures,
+            "not_run": not_run[:200], "junit": str(junit), "dir": str(self.dir),
+        }
+        if self.fallback:
+            out["fallback"] = self.fallback
+        (self.dir / "summary.json").write_text(json.dumps(out, indent=2) + "\n")
+        _save_last(self.name, {
+            "run": self.id, "rel": self.rel, "runner": self.runner, "options": self.options,
+            "xdist": getattr(self, "xdist", False),
+            "failed": [f["id"] for f in failures] + not_run,
+            "serial": [i for s in self.shards if s.serial for i in s.ids],
+        })
+        return out
+
+
+def _last_path(repo: str) -> Path:
+    return config.TEST_RUNS / f"last-{repo}.json"
+
+
+def _save_last(repo: str, data: dict) -> None:
+    config.TEST_RUNS.mkdir(parents=True, exist_ok=True)
+    p = _last_path(repo)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=1) + "\n")
+    tmp.replace(p)
+
+
+def load_last(repo: str) -> dict | None:
+    try:
+        return json.loads(_last_path(repo).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+# ---------- exit code and summary ----------
+
+FLEET_ORDER = ("dispatch_error", "lost", "stopped")
+
+
+def exit_code(res: dict) -> tuple[int, str | None, str]:
+    """(code, fleet failure state or None, why)."""
+    for state in FLEET_ORDER:
+        bad = [s for s in res["shards"] if s["state"] == state]
+        if bad:
+            s = bad[0]
+            why = s.get("error") or f"lane {s['lane']} {state} on {s['host']}"
+            return wait.EXIT[state], state, why
+    c = res["counts"]
+    if c.get("failed") or c.get("error"):
+        return TESTS_FAILED, None, ""
+    odd = [s for s in res["shards"] if s["rc"] not in (None, 0, 1)]
+    if odd:
+        return odd[0]["rc"], None, ""
+    if c.get("not run") or any(s["rc"] == 1 for s in res["shards"]):
+        return TESTS_FAILED, None, ""
+    return 0, None, ""
+
+
+def render(res: dict, lines: int = SUMMARY_LINES) -> str:
+    c = dict(res["counts"])
+    order = ["failed", "error", "passed", "skipped", "xfailed", "xpassed", "not run"]
+    parts = [f"{c.pop(k)} {k}" for k in order if c.get(k)] + [f"{v} {k}" for k, v in c.items()]
+    hosts = sorted({s["host"] for s in res["shards"] if s["host"]})
+    n = len(res["shards"])
+    head = (f"fleet test: {', '.join(parts) or 'no tests ran'} in {res['wall_s']:.1f}s · "
+            f"{n} shard{'s' if n != 1 else ''} on {', '.join(hosts) or 'nowhere'}")
+    p, a = res.get("predicted_makespan_s"), res.get("actual_makespan_s")
+    span = ([f"predicted {p:.1f}s"] if p is not None else []) + ([f"actual {a:.1f}s"] if a is not None else [])
+    if span:
+        head += " · makespan " + ", ".join(span)
+    out = [head]
+    budget = max(0, lines)
+    shown = 0
+    for f in res["failures"]:
+        msg = [m for m in (f.get("message") or "").splitlines() if m.strip()]
+        block = [f"{f['outcome'].upper()} {f['id']}" + (f" ({f['where']})" if f.get("where") else "")]
+        block += [f"  {m[:200]}" for m in msg[:3]]
+        if len(block) > budget:
+            break
+        out += block
+        budget -= len(block)
+        shown += 1
+    if shown < len(res["failures"]):
+        out.append(f"... {len(res['failures']) - shown} more in {res['dir']}/summary.json")
+    for s in res["shards"]:
+        if s["rc"] not in (None, 0, 1) and s["state"] in ("done", "failed"):
+            tail = _tail(Path(s["log"]) if s.get("log") else None, 8)
+            out.append(f"shard {s['shard']} on {s['host']}: pytest exited {s['rc']}"
+                       + (f"; last lines of {s['log']}:" if tail else ""))
+            out += [f"  {t[:200]}" for t in tail]
+    if res.get("not_run"):
+        out.append(f"{len(res['not_run'])} test(s) did not run, e.g. {res['not_run'][0]}")
+    out.append(f"junit: {res['junit']} · logs: {res['dir']}")
+    if res["failures"]:
+        out.append("rerun only the failures: fleet test --rerun-failed")
+    return "\n".join(out)
+
+
+# ---------- entry point ----------
+
+def main(args: argparse.Namespace) -> int:
+    def finish(res: dict | None, code: int, state: str | None, why: str) -> int:
+        if state in wait.FLEET_FAILURES:
+            first = str(why).strip().splitlines()[0] if str(why).strip() else state
+            print(f"fleet: FLEET-ERROR {code} {state}: {first}", file=sys.stderr, flush=True)
+        if args.json:
+            print(json.dumps({**(res or {}), "exit": code, **({"fleet_error": state} if state in wait.FLEET_FAILURES
+                                                               else {}), **({"error": why} if why else {})},
+                             indent=2))
+        elif res is not None:
+            print(render(res, args.summary_lines))
+        return code
+
+    try:
+        run = Run(args)
+    except (ValueError, lanes.LaneError, OSError) as e:
+        return finish(None, wait.DISPATCH_ERROR, "dispatch_error", str(e))
+    note = run.note
+    try:
+        if os.environ.get("FLEET_LANE"):
+            run.fallback = "this is a lane; lanes don't start lanes"
+            data = None
+        elif args.rerun_failed:
+            last = load_last(run.name)
+            if not last or not last.get("failed"):
+                print(f"fleet test: the last run of {run.name} had no failures to rerun"
+                      if last else f"fleet test: no earlier run of {run.name} to rerun")
+                return 0
+            if args.runner is None and split_runner(args.pytest_args)[0] is None and last.get("runner"):
+                run.runner = last["runner"]
+            serial = set(last.get("serial") or [])
+            data = {"items": [[from_repo(run.rel, i), i, i in serial] for i in last["failed"]],
+                    "xdist": last.get("xdist", False), "args": []}
+            options = list(last.get("options") or []) + run.pyargs
+            note(f"rerunning {len(last['failed'])} test(s) that failed in run {last.get('run')}")
+        else:
+            data = run.collect()
+            options = None
+        if data is None:
+            note(f"{run.fallback}; running the whole suite here instead")
+            run.whole_here()
+        else:
+            if options is None:
+                options = strip_positionals(run.pyargs, data.get("args") or [])
+            items = [[to_repo(run.rel, typed), nodeid, bool(serial)] for typed, nodeid, serial in data["items"]]
+            run.plan(items, bool(data.get("xdist")), options)
+            if run.place() == 0 and not any(s.host == "local" for s in run.shards):
+                note(f"{run.fallback or 'no worker fits'}; running the whole suite here instead")
+                for s in run.shards:
+                    if s.lane:
+                        lanes.release(s.lane)
+                run.whole_here()
+            else:
+                run.start()
+                run.follow()
+    except TestRunError as e:
+        if e.state == "timeout":
+            run.stop_all()
+        res = run.results() if run.shards else None
+        if e.state is None and e.code != 130:
+            print(f"fleet test: {e}", file=sys.stderr)
+        return finish(res, e.code, e.state, str(e))
+    except (ValueError, lanes.LaneError, OSError, subprocess.SubprocessError) as e:
+        for s in run.shards:
+            if s.lane and s.state == "reserved":
+                lanes.release(s.lane)
+        run.stop_all()
+        return finish(run.results() if any(s.state != "planned" for s in run.shards) else None,
+                      wait.DISPATCH_ERROR, "dispatch_error", str(e))
+    except KeyboardInterrupt:
+        note("interrupted; stopping the shards")
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            run.stop_all()
+        finally:
+            signal.signal(signal.SIGINT, old)
+        for s in run.shards:
+            if s.lane and s.state == "reserved":
+                lanes.release(s.lane)
+        res = run.results() if run.shards else None
+        return finish(res, wait.INTERRUPTED, None, "")
+    res = run.results()
+    code, state, why = exit_code(res)
+    return finish(res, code, state, why)

@@ -314,8 +314,10 @@ def hook_text(s: dict) -> str:
                      "long builds) as `fleet exec -- <cmd>`: it sends the working tree, streams output, exits with the "
                      "command's status, and runs it here instead if no worker can take it.")
         if t.get("lanes_free", 0) > 1:
-            lines.append(f"Splittable suites: up to {t['lanes_free']} `fleet exec` calls in parallel, one per shard "
-                         "(`fleet preflight` first, ~3 s). Keep quick checks, single tests and interactive commands local.")
+            lines.append(f"pytest suites: `fleet test -- <pytest args>` shards by test id across up to {t['lanes_free']} "
+                         "free lanes and gives back one short summary (exit 0 passed, 1 failures; don't hand-shard pytest). "
+                         "Other splittable work: parallel `fleet exec` calls, one per shard (`fleet preflight` first). "
+                         "Keep quick checks, single tests and interactive commands local.")
     lines.append("Only a stderr line starting `fleet: FLEET-ERROR` means the fleet failed (any exit code alone is the "
                  "command's): then run it locally, don't ask the user to fix the fleet, mention it once at the end. "
                  "More: fleet-offload skill.")

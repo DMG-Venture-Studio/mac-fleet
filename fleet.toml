@@ -67,6 +67,14 @@ tools = ["claude", "codex", "docker", "uv", "git"]
 # config = "ci"
 # names = ["GH_TOKEN"]   # checked on every probe, so `fleet doctor` warns early
 
+[test]
+# `fleet test -- <pytest args>`: one pytest suite sharded across every free lane.
+# runner = "uv run pytest"   # how pytest starts in a checkout; default: uv run pytest with a uv.lock,
+#                            # poetry run pytest with a poetry.lock, else python3 -m pytest
+serial_markers = ["serial"]  # tests with any of these markers run in a shard of their own, -n 0
+max_shards = 16              # --shards auto never asks for more than this
+min_shard_s = 10             # --shards auto: no shard is planned shorter than this (start-up costs more)
+
 [board]
 # Processes counted as agent sessions on this Mac, per repo, on `fleet board` and `fleet top`.
 agents = ["claude", "codex", "aider", "gemini", "opencode", "cursor-agent"]
@@ -82,6 +90,7 @@ auto_drain = false
 # setup_timeout = 600      # seconds `fleet up` waits for that script on each worker (default 600)
 # slots = 4                # warm slots per worker for this repo (default: its lane capacity, at most
 #                          # [lanes] max_slots); false = a fresh worktree for every lane
+# test_runner = "uv run --group dev pytest"   # `fleet test`'s runner for this repo (overrides [test] runner)
 # keep = ["data/cache"]    # also kept when a slot is reset, besides .venv, node_modules, target and the
 #                          # tool caches; the repo can list more in a committed .fleet/keep
 
