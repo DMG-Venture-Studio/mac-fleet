@@ -4,6 +4,8 @@
 # Bash 3.2 compatible (the version macOS ships).
 #
 #   lane prepare <repo>                      create ~/.fleet/repos/<repo>.git if missing
+#   lane heads <repo>                        commit ids the repo already has (for a smaller bundle)
+#   lane receive <repo>                      git bundle on stdin -> fetched into the repo (no hooks run)
 #   lane start <id> <repo> <base-ref> <branch>   payload tar.gz on stdin (cmd.sh, optional BRIEF.md)
 #   lane status [id]                         TSV: id state rc started ended branch
 #   lane stop <id>
@@ -50,6 +52,29 @@ cmd_prepare() {
   mkdir -p "$REPOS"
   [ -d "$REPOS/$repo.git" ] || git init -q --bare "$REPOS/$repo.git"
   echo "$REPOS/$repo.git"
+}
+
+cmd_heads() {
+  local repo="$1"; valid_id "$repo"
+  local bare="$REPOS/$repo.git"
+  [ -d "$bare" ] || exit 0
+  git -C "$bare" for-each-ref --format='%(objectname)' | sort -u
+}
+
+cmd_receive() { # the hand-off: a bundle, not a push, so the sending repo's push hooks never run
+  local repo="$1"; valid_id "$repo"
+  local bare="$REPOS/$repo.git" tmp
+  [ -d "$bare" ] || die "repo $repo not prepared"
+  tmp="$(mktemp "$REPOS/.$repo.XXXXXX")"
+  cat > "$tmp"
+  if ! git -C "$bare" bundle verify -q "$tmp" >/dev/null 2>&1; then
+    rm -f "$tmp"; die "bundle for $repo failed verification"
+  fi
+  if ! git -C "$bare" fetch -q --force "$tmp" 'refs/fleet/base/*:refs/fleet/base/*'; then
+    rm -f "$tmp"; die "fetching the bundle into $repo failed"
+  fi
+  rm -f "$tmp"
+  echo "ok"
 }
 
 cmd_start() {
@@ -170,6 +195,8 @@ cmd_repos() {
 sub="${1:-}"; shift || true
 case "$sub" in
   prepare) cmd_prepare "$@" ;;
+  heads) cmd_heads "$@" ;;
+  receive) cmd_receive "$@" ;;
   start) cmd_start "$@" ;;
   _run) cmd_run "$@" ;;
   status) cmd_status "$@" ;;
@@ -179,5 +206,5 @@ case "$sub" in
   clean) cmd_clean "$@" ;;
   count) cmd_count ;;
   repos) cmd_repos ;;
-  *) sed -n '2,16p' "$0"; exit 2 ;;
+  *) sed -n '2,15p' "$0"; exit 2 ;;
 esac

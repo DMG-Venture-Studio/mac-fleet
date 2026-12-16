@@ -17,6 +17,7 @@ import secrets
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import tomllib
 from datetime import datetime
@@ -104,6 +105,50 @@ def repo_info(path: str | None) -> tuple[str, str]:
     return root, name
 
 
+def _bundle(repo: str, sha: str, ref: str, exclude: list[str]) -> bytes:
+    """A git bundle of `sha` under `ref`, leaving out what the worker already has.
+
+    Built in a throwaway bare repo that borrows the source repo's objects, so nothing is written
+    into the user's repo and none of its hooks run. A bundle needs a ref name, hence the scratch repo.
+    """
+    common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    have = []
+    for s in exclude:  # only commits the driver also has can be left out
+        if subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{s}^{{commit}}"], capture_output=True).returncode == 0:
+            have.append(s)
+    with tempfile.TemporaryDirectory(prefix="fleet-handoff-") as tmp:
+        scratch = Path(tmp) / "h.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(scratch)], check=True, capture_output=True)
+        (scratch / "objects" / "info" / "alternates").write_text(str(common / "objects") + "\n")
+        _git(str(scratch), "update-ref", ref, sha)
+        out = Path(tmp) / "h.bundle"
+        res = subprocess.run(["git", "-C", str(scratch), "bundle", "create", "-q", str(out), ref, *[f"^{h}" for h in have]],
+                             capture_output=True, text=True)
+        if res.returncode != 0 and have and "empty bundle" in res.stderr:
+            # The worker already has this exact commit under another lane: send it with no exclusions.
+            res = subprocess.run(["git", "-C", str(scratch), "bundle", "create", "-q", str(out), ref],
+                                 capture_output=True, text=True)
+        if res.returncode != 0:
+            raise LaneError(f"git bundle: {res.stderr.strip()}")
+        return out.read_bytes()
+
+
+def hand_off(repo: str, name: str, host: str, sha: str, ref: str) -> None:
+    """Copy one commit into the worker's bare repo as `ref`.
+
+    A bundle over SSH, not a push: a hand-off isn't publishing, so the repo's pre-push hooks
+    (which may refuse anything but HEAD, or run minutes of checks) don't apply.
+    """
+    heads = remote.run(host, [config.LANE_BIN, "heads", name])
+    exclude = (heads.stdout or b"").decode().split() if heads.returncode == 0 else []
+    res = remote.run(host, [config.LANE_BIN, "receive", name], stdin=_bundle(repo, sha, ref, exclude), timeout=900)
+    if res.returncode != 0:
+        err = (res.stderr or b"").decode(errors="replace").strip()
+        if res.returncode == 2 and b"lane prepare" in (res.stdout or b""):  # an old runner printing its usage
+            raise LaneError(f"{host}: its lane runner is older than this fleet; run `fleet up --only {host}`")
+        raise LaneError(f"hand-off to {host}: {err or f'exit {res.returncode}'}")
+
+
 def _payload(command: str, brief: str | None) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
@@ -141,12 +186,7 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
     branch = job.get("branch") or f"lane/{lane_id}"
 
     _check(remote.run(host, [config.LANE_BIN, "prepare", name]), f"{host}: prepare {name}")
-    push = subprocess.run(
-        ["git", "-C", repo, "push", "--quiet", "--force", remote.repo_url(host, name), f"{sha}:refs/fleet/base/{lane_id}"],
-        capture_output=True, text=True,
-    )
-    if push.returncode != 0:
-        raise LaneError(f"push to {host}: {push.stderr.strip()}")
+    hand_off(repo, name, host, sha, f"refs/fleet/base/{lane_id}")
     _check(
         remote.run(host, [config.LANE_BIN, "start", lane_id, name, f"refs/fleet/base/{lane_id}", branch],
                    stdin=_payload(job["command"], job.get("brief"))),
