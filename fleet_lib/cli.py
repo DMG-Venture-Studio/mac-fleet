@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import audit as audit_mod
 from . import board as board_mod
-from . import config, discover, doctor, drain, engines, events, insights, lanes, logs, mesh, probe, queue
+from . import config, discover, doctor, drain, engines, events, insights, lanes, logs, mesh, probe, queue, wait
 from . import init as init_mod
 from .config import ADMIN_KEY, HOSTS, KEYS, RETIRED, ROOT, STATE, TARGETS
 from .place import Needs, place
@@ -298,6 +298,10 @@ def cmd_place(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    if args.wait:
+        return _run_wait(args)
+    if args.timeout:
+        raise ValueError("--timeout only applies with --wait")
     cfg = config.load()
     job = lanes.load_job(args.job)
     if args.host:
@@ -326,6 +330,72 @@ def cmd_run(args: argparse.Namespace) -> int:
             print("  note: you have uncommitted changes; the lane got the last commit only")
         print(f"  fleet lanes · fleet attach {lease['id']} · fleet logs {lease['id']} · fleet collect {lease['id']}")
     return 0
+
+
+def _run_wait(args: argparse.Namespace) -> int:
+    """`fleet run --wait`: block until the job ends and exit with its status (codes in fleet_lib/wait.py)."""
+    def note(msg: str) -> None:
+        print(f"fleet: {msg}", file=sys.stderr, flush=True)
+
+    def done(result: dict) -> int:
+        if args.json:
+            _json(result)
+        return result["exit"]
+
+    try:
+        timeout = wait.parse_duration(args.timeout) if args.timeout else None
+        cfg = config.load()
+        job = lanes.load_job(args.job)
+        if args.host:
+            host, reason = args.host, "host chosen by caller"
+            if host not in mesh.load_known():
+                raise lanes.LaneError(f"{host} is not in the fleet")
+        else:
+            d = _decide(cfg, job, args.fresh)
+            if d.host is None:
+                note(f"nothing fits: {d.reason}")
+                for h, why in d.rejected.items():
+                    note(f"  not {h}: {why}")
+                return done({"dispatched": False, "state": "nothing_fits", "exit": wait.NOTHING_FITS, **d.to_dict()})
+            if d.host == "local":
+                note(f"running here: {d.reason}. This runs your working tree, uncommitted changes included; "
+                     "use --host to send it to a worker anyway.")
+                rc = wait.run_local(job, out=sys.stderr if args.json else sys.stdout)
+                return done({"dispatched": False, "state": "local", "exit": rc, "rc": rc, **d.to_dict()})
+            host, reason = d.host, d.reason
+        lease = lanes.dispatch(cfg, job, host, reason, args.id)
+    except KeyboardInterrupt:
+        note("interrupted before the lane started")
+        return done({"dispatched": False, "state": "interrupted", "exit": wait.INTERRUPTED})
+    except (lanes.LaneError, ValueError, OSError, subprocess.SubprocessError) as e:
+        note(f"dispatch failed: {e}")
+        return done({"dispatched": False, "state": "dispatch_error", "exit": wait.DISPATCH_ERROR, "error": str(e)})
+
+    lanes.ensure_watcher()  # keeps lane events flowing if this process dies
+    lid = lease["id"]
+    note(f"lane {lid} → {host} ({reason}); waiting" + (f" up to {args.timeout}" if timeout else ""))
+    if lease["dirty_at_dispatch"]:
+        note("you have uncommitted changes; the lane got the last commit only")
+    sink = None if args.json else (lambda text: (sys.stdout.write(text), sys.stdout.flush()))
+    r = wait.follow(cfg, lid, sink=sink, note=note, timeout=timeout, interval=args.interval)
+    lane = r["lane"]
+    if r["state"] == "timeout":
+        note(f"timed out; lane {lid} is still {lane['state']} on {lane['host']}. "
+             f"fleet logs {lid} · fleet attach {lid} · fleet stop {lid}")
+    elif r["state"] in ("done", "failed"):
+        note(f"lane {lid} {r['state']} on {lane['host']} rc={lane.get('rc')}; result on branch {lane['branch']} "
+             f"(fleet collect {lid})")
+    elif r["state"] == "lost":
+        note(f"lane {lid} lost on {lane['host']}; see the fleet-doctor skill or `fleet doctor`")
+    elif r["state"] == "stopped":
+        note(f"lane {lid} was stopped on {lane['host']}")
+    if r["log"]:
+        note(f"log: {r['log']}")
+    result = {"dispatched": True, "state": r["state"], "exit": r["exit"], "rc": lane.get("rc"), "lane": lane,
+              "log": r["log"]}
+    if args.json and r["log"]:
+        result["log_tail"] = Path(r["log"]).read_text(errors="replace").splitlines()[-50:]
+    return done(result)
 
 
 def cmd_lanes(args: argparse.Namespace) -> int:
@@ -741,6 +811,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             p.add_argument("--host", help="skip placement and use this machine")
             p.add_argument("--id", help="lane id (default: generated)")
+            p.add_argument("--wait", action="store_true",
+                           help="follow the lane, stream its log, exit with the job's status (see README for codes)")
+            p.add_argument("--timeout", metavar="DURATION", help="with --wait: stop waiting after e.g. 90s, 30m, 2h (exit 124)")
+            p.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)
     ln = add("lanes", cmd_lanes, "refresh and list lanes", True)
     ln.add_argument("--all", action="store_true", help="include collected lanes")
     w = add("watch", cmd_watch, "poll lanes and emit events until none are active")

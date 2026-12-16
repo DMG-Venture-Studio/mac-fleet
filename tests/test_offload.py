@@ -333,3 +333,26 @@ def test_hand_off_runs_no_push_hooks_and_any_ref(worker):
     assert _wait(cfg, "h3", {"done", "failed"})["rc"] == "0"
     refs_after = subprocess.run(["git", "-C", str(worker), "for-each-ref"], capture_output=True, text=True).stdout
     assert refs_after == refs_before
+
+
+
+@pytest.mark.parametrize("hostname,lane_bin,expect", [
+    ("fleet-i9a", False, "this Mac is fleet worker i9a. Workers don't drive the fleet; run fleet from the driver Mac."),
+    ("studio", True, "this Mac is fleet worker studio."),
+    ("studio", False, "can't find your fleet checkout"),
+])
+def test_plugin_shim_on_a_worker(tmp_path, hostname, lane_bin, expect):
+    home, bin_dir = tmp_path / "home", tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("scutil", "hostname"):
+        (bin_dir / tool).write_text(f"#!/bin/sh\necho {hostname}\n")
+        (bin_dir / tool).chmod(0o755)
+    if lane_bin:
+        (home / ".fleet" / "bin").mkdir(parents=True)
+        (home / ".fleet" / "bin" / "lane").write_text("#!/bin/sh\n")
+        (home / ".fleet" / "bin" / "lane").chmod(0o755)
+    env = {"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin"}
+    res = subprocess.run([str(ROOT / "plugin" / "bin" / "fleet"), "ls"], env=env, capture_output=True, text=True)
+    assert res.returncode == 127 and expect in res.stderr
+    if "worker" in expect:
+        assert "can't find your fleet checkout" not in res.stderr

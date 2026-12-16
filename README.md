@@ -97,12 +97,40 @@ Then:
 ```sh
 fleet place job.toml     # where it would go, and why every other Mac was rejected
 fleet run job.toml       # start it
+fleet run --wait job.toml  # start it, stream the log, exit with the job's status
 fleet lanes              # starting / running / done / failed / stopped / lost
 fleet attach <id>        # live terminal
 fleet collect <id>       # fetch the branch, show commits and diffstat
 ```
 
 Commit first: a lane gets your last commit, not uncommitted changes.
+
+### Waiting for a job: `fleet run --wait`
+
+`fleet run --wait job.toml` starts the lane, streams its output to stdout while it runs, and exits with the job's own exit code, so a repo can offload its checks with one Makefile target:
+
+```make
+check-remote:
+	fleet run --wait .fleet/check.toml
+```
+
+Fleet's own messages (where the lane went, how it ended, the path of the saved log) go to stderr, prefixed `fleet:`. `--host <mac>` skips placement, `--json` prints one result object instead of streaming (with the last 50 log lines), and `--timeout 30m` stops waiting while leaving the lane running. Ctrl-C stops the lane on the worker. The result branch `lane/<id>` is still there for `fleet collect`.
+
+If placement says the job should stay on the driver (short `est_min`, or `interactive = true`), `--wait` runs the command here instead, in the repo root, in a login shell, with `FLEET_LOCAL=1` set, and exits with its status. That keeps `make check-remote` blocking with a real result, but note that a local run sees your working tree, uncommitted changes included. Use `--host` to always send it to a worker.
+
+Exit codes other than the job's own are kept high so they don't overlap common job codes:
+
+| Code | Meaning |
+|---|---|
+| job's code | the lane finished (`done` or `failed`), or a stay-local job ran here |
+| 120 | nothing fits: no worker has room, nothing was started |
+| 121 | the lane was stopped by someone else (`fleet stop`, the board) |
+| 122 | the lane was lost: the worker stopped answering past the lease, or rebooted |
+| 124 | `--timeout` passed; the lane is still running |
+| 125 | dispatch error: bad job file, unknown host, hand-off or start failed |
+| 130 | interrupted with Ctrl-C; the lane was stopped |
+
+A job that itself exits 120 to 130 can't be told apart from these by code alone. `--json` reports `state` (`done`, `failed`, `local`, `nothing_fits`, `stopped`, `lost`, `timeout`, `dispatch_error`, `interrupted`) for that.
 
 ## How do I coordinate work across several repos and agent sessions?
 
@@ -252,6 +280,7 @@ Yes. The contract is the CLI, which outputs JSON, plus an event stream.
 | `fleet probe --json` | live state per machine | |
 | `fleet place job.toml --json` | `{host, reason, ranked, rejected}`; host is a name, `"local"` or `null` | 0 placed, 2 nothing fits |
 | `fleet run job.toml --json` | `{dispatched, lane}` | 0 started, 3 stay local, 2 nothing fits, 1 error |
+| `fleet run --wait job.toml --json` | `{dispatched, state, exit, rc, lane, log, log_tail}` | the job's own code; 120 nothing fits, 121 stopped, 122 lost, 124 timeout, 125 dispatch error, 130 Ctrl-C (stay-local jobs run here) |
 | `fleet lanes --json`, `fleet collect <id> --json` | lane records, branch, commits, diffstat | |
 | `fleet board --json` | this Mac, workers, lanes, queue, per-repo rollup, insights | |
 | `fleet propose job.toml --json`, `fleet queue --json` | proposals across repos | |
@@ -297,6 +326,9 @@ Yes. [Homebrew moved Intel Macs to Tier 3 in September 2026](https://docs.brew.s
 - **Tailscale:** comes from the MacPorts `tailscale` port and runs at boot.
 - **Passwords:** installing ports needs root. `bootstrap.sh` installs the base ports while you're at the keyboard. If `fleet up` finds ports missing later, it prints a `ssh -t <mac> sudo port install ...` line for you to run, rather than adding a sudo rule.
 
+**Can I run `fleet` on a worker?**
+No. Workers run lanes; only the driver Mac drives the fleet. If the plugin is installed on a worker, its `fleet` command says "this Mac is fleet worker <name>" and points you back to the driver.
+
 **Can laptops be workers?**
 Yes. Provisioning installs AlDente so you can cap the charge for always-plugged-in laptops. A laptop running on battery is never chosen.
 
@@ -309,7 +341,7 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 - **Package managers:** MacPorts on Intel (macOS 13 to 26) and Homebrew on Apple Silicon, chosen per Mac. Set `package_manager` in `fleet.toml` to use one everywhere or to override a single machine.
 - **Docker engine:** wherever mac-fleet says Docker, it means the Docker engine, and that engine is [OrbStack](https://orbstack.dev). `fleet up` installs OrbStack on workers, a job's `docker = true` means "only Macs where OrbStack is running", and remote contexts talk to each worker's OrbStack.
 - **OrbStack license:** OrbStack is [free for personal use and $8 per user per month for business, commercial or freelance use](https://docs.orbstack.dev/faq), with one license per person across their Macs. If that doesn't fit, remove `orbstack` from the roles in `fleet.toml` and install another engine yourself. Placement only needs a working `docker` socket.
-- **Tests:** the suite (`uv run --group dev pytest`) drives the real lane runner end to end against simulated workers: done, failed, stopped, lost and collected. It also covers fair drain across two repos, auto-drain, the board, insights from synthetic logs, placement, audit, doctor, the Docker Desktop to OrbStack migration against fake `docker` and `orb` commands, MacPorts provisioning and checksum-verified app installs against fake `port`, `curl` and `hdiutil` commands, the cmux adapter against a fake cmux, and the plugin layout. The plugin and marketplace pass `claude plugin validate`.
+- **Tests:** the suite (`uv run --group dev pytest`) drives the real lane runner end to end against simulated workers: done, failed, stopped, lost and collected, and `fleet run --wait` with each of its exit codes. It also covers fair drain across two repos, auto-drain, the board, insights from synthetic logs, placement, audit, doctor, the Docker Desktop to OrbStack migration against fake `docker` and `orb` commands, MacPorts provisioning and checksum-verified app installs against fake `port`, `curl` and `hdiutil` commands, the cmux adapter against a fake cmux, and the plugin layout. The plugin and marketplace pass `claude plugin validate`.
 - **Not yet covered:** broad testing on real hardware, including a real MacPorts install on an Intel Mac. The cmux adapter is built from cmux's documentation, so check it with its `doctor` command. Reports from real fleets are welcome.
 
 ## Security
