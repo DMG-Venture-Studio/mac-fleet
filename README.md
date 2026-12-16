@@ -96,7 +96,7 @@ Only on the driver. **Workers don't host interactive sessions.** They run fleet 
 
 `fleet roles` prints this as a short paragraph for a repo's `CLAUDE.md`, naming your driver and workers from `fleet.toml` and the known machines (`--plain` for plain text, `--json` for both). Set `driver = "m1"` under `[fleet]` to choose the driver's name; it defaults to the hostname.
 
-`fleet roles --user` prints the user-level version for `~/.claude/CLAUDE.md`: the workers are extra compute that any session can reach for with `fleet exec` (full suites, Docker builds, anything over `local_below_min` minutes, shards in parallel), and what stays local. It names the workers and their lanes from the last `fleet up`.
+`fleet roles --user` prints the user-level version for `~/.claude/CLAUDE.md`: the workers are extra compute that any session can reach for with `fleet exec` (full suites, Docker builds, anything over `local_below_min` minutes, shards in parallel) and `fleet test` (a pytest suite sharded by test id), and what stays local. It names the workers and their lanes from the last `fleet up`.
 
 ## How sessions find the fleet
 
@@ -107,7 +107,7 @@ A SessionStart hook (`plugin/hooks/session-start.sh`) runs `fleet status` from c
 ```text
 fleet ready: 2 workers, 10 lanes free (docker, x86_64); 32 CPU threads; 38 GB RAM free; tools claude, docker, uv; probed 4m ago.
 Without asking, run work likely to take over 3 min (full test suites, docker/compose builds, long builds) as `fleet exec -- <cmd>`: it sends the working tree, streams output, exits with the command's status, and runs it here instead if no worker can take it.
-Splittable suites: up to 10 `fleet exec` calls in parallel, one per shard (`fleet preflight` first, ~3 s). Keep quick checks, single tests and interactive commands local.
+pytest suites: `fleet test -- <pytest args>` shards by test id across up to 10 free lanes and gives back one short summary (exit 0 passed, 1 failures; don't hand-shard pytest). Other splittable work: parallel `fleet exec` calls, one per shard (`fleet preflight` first). Keep quick checks, single tests and interactive commands local.
 Only a stderr line starting `fleet: FLEET-ERROR` means the fleet failed (any exit code alone is the command's): then run it locally, don't ask the user to fix the fleet, mention it once at the end. More: fleet-offload skill.
 ```
 
@@ -119,7 +119,7 @@ The hook can't slow a session down or break it. It reads only files on this Mac 
 
 **`fleet preflight [--docker] [--json] [--timeout S] [WORKER...]`** answers "can each worker take a job right now?" in about 3 seconds, before a big fan-out: one SSH call per worker, all in parallel, each with a short timeout, reusing an open SSH ControlMaster connection if there is one. It checks the lane runner, free disk (at least 10 GB), whether Docker answers (`--docker` makes it required), the lanes running, and, when the repo commits `.fleet/worker-setup.sh`, that the setup ran on that worker and succeeded. Exit 0 if at least one worker can take a job, 1 if none can, 2 if fleet isn't set up. It writes no state.
 
-The skills carry the rest. `fleet-offload` and `fleet-audit` are written to trigger on intent (a slow suite, a Docker build, "this will take a while", work that shards) and to act on their own when the hook said the fleet is ready: audit, plan, `fleet exec` in parallel, and on any fleet failure run the work here and mention it once at the end, never asking you to fix the fleet mid-task. Proposals to the shared queue and agent lanes still wait for you. `fleet-capacity` shows what's there (`scripts/capacity.sh`), and `fleet-offload/scripts/preflight.sh` wraps `fleet preflight`. Details sit in files the skills point to, so a session loads them only when it needs them.
+The skills carry the rest. `fleet-offload` and `fleet-audit` are written to trigger on intent (a slow suite, a Docker build, "this will take a while", work that shards) and to act on their own when the hook said the fleet is ready: audit, plan, `fleet test` for a pytest suite, `fleet exec` in parallel for other work, and on any fleet failure run the work here and mention it once at the end, never asking you to fix the fleet mid-task. Proposals to the shared queue and agent lanes still wait for you. `fleet-capacity` shows what's there (`scripts/capacity.sh`), and `fleet-offload/scripts/preflight.sh` wraps `fleet preflight`. Details sit in files the skills point to, so a session loads them only when it needs them.
 
 ## Run a command on the fleet
 
@@ -148,6 +148,38 @@ No job file and no commit needed. `fleet exec` sends your working tree as it is 
 - `--timeout 30m`, `--json`, Ctrl-C and the exit codes work as in [`fleet run --wait`](#waiting-for-a-job-fleet-run---wait).
 
 Reach for it for full test suites, Docker builds and anything that takes minutes. Quick commands are faster here.
+
+## Run a pytest suite across the fleet
+
+```sh
+fleet test -- -x tests/                      # every free lane on every worker; one summary, one junit
+fleet test --shards 8 -- -m "not slow"       # markers, -k, paths and node ids work as with pytest
+fleet test --rerun-failed                    # only what failed last time in this repo
+fleet test --json -- tests/                  # the same, as one JSON object
+```
+
+`fleet test` runs one pytest suite as parallel lanes and gives back one result, so nobody writes shard job files or starts a dozen `fleet exec` calls by hand. Run it from inside the repo (a subfolder is respected, like `exec`); everything after `--` goes to pytest. It:
+
+1. **Collects once.** `pytest --collect-only -q <your args>` runs in a lane (a warm slot, through the normal exec path), or here with `--collect-local`. A small plugin fleet ships with every run (`fleet_lib/fleet_test_plugin.py`, standard library only, copied next to the run and loaded with `-p`) writes back the selected node ids, which carry a serial marker, and whether pytest-xdist is installed. Markers, `-k`, `--deselect` and paths all apply, because pytest itself does the selecting. A collection error prints the last lines of pytest's output and exits with pytest's code (2, or 5 when nothing was collected).
+2. **Balances by test id, not by file.** Each test's duration comes from `<state>/durations/<repo>.json`, keyed by node id relative to the repo root and updated after every run (each test's setup, call and teardown, averaged with what was there). A test never timed gets the median of the known ones (1 s when nothing is known). Packing is longest-processing-time first onto shards x CPUs, so one slow test sits alone and the rest fill around it. `--shards auto` (the default) plans enough shards that the predicted makespan is about the slowest single test, but no shard under `[test] min_shard_s` (10 s, since each shard starts pytest and its fixtures again) and no more than `[test] max_shards` (16). Then it reserves a lane for each shard through the normal placement, so the shards spread across workers and stop at what's free in lanes and CPU threads; with fewer free than planned, it packs into what it got. Tests with a marker in `[test] serial_markers` (default `serial`) go to a shard of their own, run with `-n 0`.
+3. **Runs every shard as a lane.** Your working tree is snapshotted once (as `fleet exec` does; nothing in your repo changes) and handed to each worker once; every shard on that worker starts from the same copy. A shard reads its node ids from a file (no argument-length limit), runs `-n $FLEET_CPUS` when pytest-xdist is there (`--cpus N` per shard, default 4 with xdist, 1 without), writes junit into its lane directory, and leaves out pytest's warnings summary (`--disable-warnings`; it ran to 583k lines on one real suite). The repo's `.fleet/lane-pre.sh` and `.fleet/lane-post.sh` run around each shard. If the hand-off to one worker fails, its shards run here.
+4. **Merges.** Each shard's junit and per-test report come back; the lanes are cleaned up on the workers (`--keep` keeps them). The merged junit goes to `--junitxml PATH` (or a `--junitxml` among the pytest args), else `<state>/test-runs/<run>/junit.xml`, next to each shard's log and a `summary.json`. The summary is short, for sessions:
+
+```text
+fleet test: 1 failed, 198 passed, 1 skipped in 16.1s · 4 shards on w1, w2 · makespan predicted 12.8s, actual 12.9s
+FAILED tests/test_math.py::test_broken (tests/test_math.py:8)
+  AssertionError: arithmetic
+  assert (1 + 1) == 3
+junit: ~/.local/share/fleet/state/test-runs/1216-092939-4133/junit.xml · logs: ~/.local/share/fleet/state/test-runs/1216-092939-4133
+rerun only the failures: fleet test --rerun-failed
+```
+
+Failures show the node id and the first lines of the error, at most `--summary-lines` lines in all (default 20); the rest are in `summary.json` and the shard logs. **Exit codes:** 0 all passed, 1 test failures, pytest's own code when a shard's pytest couldn't run (2 to 4), and the fleet codes with a `fleet: FLEET-ERROR` line when the fleet failed: 122 a shard's lane was lost, 121 stopped elsewhere, 124 `--timeout` passed (the shards are stopped and cleaned up), 125 a bad option, or a start that may have reached a worker. Ctrl-C stops every shard (130).
+
+- **Never a hard dependency.** With no worker to take the collection or any shard (none set up, none answering, none free, or inside a lane), the whole suite runs here with your arguments, and one stderr line says why: `fleet: no worker reachable; running the whole suite here instead`. You still get the summary and the junit.
+- **`--rerun-failed`** runs only the tests that failed (or didn't run) in this repo's last `fleet test`, with the same options and runner, without collecting again.
+- **The runner** is how pytest starts in a checkout: `--runner "uv run --group dev pytest"`, `[repos.<repo>] test_runner`, `[test] runner`, else `uv run pytest` with a `uv.lock`, `poetry run pytest` with a `poetry.lock`, or `python3 -m pytest`. Writing it after `--` works too: `fleet test -- uv run pytest -x`.
+- **`--by file`** keeps files whole, to compare. On the local test transport, a synthetic suite of 200 tests in 10 files with skewed sleeps (50.4 s in all, one 5 s test), after one learning run: 4 shards took 15.7 s by file against 12.9 s by id (predicted 15.6 s and 12.8 s); 8 shards 15.7 s by file (one file holds 15.6 s of tests) against 6.5 s by id (predicted 6.4 s). With pytest-xdist and `--cpus 2`, 4 shards by id took 7.0 s (predicted 6.4 s). Collection and hand-off added about 3.5 s of wall time.
 
 ## How do repeated jobs skip setup?
 
@@ -558,6 +590,7 @@ Yes. The contract is the CLI, which outputs JSON, plus an event stream.
 | `fleet run job.toml --json` | `{dispatched, lane}` | 0 started, 3 stay local, 2 nothing fits, 1 error |
 | `fleet run --wait job.toml --json` | `{dispatched, state, exit, rc, lane, log, log_tail}` | the job's own code; 120 nothing fits, 121 stopped, 122 lost, 124 timeout, 125 dispatch error, 130 Ctrl-C (stay-local jobs run here) |
 | `fleet exec --json [--pull] -- <command>` | as `run --wait`, plus `pull` (`applied`, `branch`, `nothing`, `skipped`) with `--pull`, and `cleaned` or `kept` | the command's own code; same fleet codes as `run --wait` |
+| `fleet test --json -- <pytest args>` | `counts`, `failures` (`id`, `message`, `where`), `shards` (host, lane, tests, predicted and actual seconds, state, rc, log), `predicted_makespan_s`, `actual_makespan_s`, `wall_s`, `junit`, `dir`, `exit` | 0 passed, 1 test failures, pytest's 2-5; fleet codes 121, 122, 124, 125 with `fleet_error`; 130 Ctrl-C |
 | `fleet lanes --json`, `fleet collect <id> --json` | lane records, branch, commits, diffstat | |
 | `fleet board --json` | this Mac, workers, lanes, queue, per-repo rollup, insights | |
 | `fleet propose job.toml --json`, `fleet queue --json` | proposals across repos | |
@@ -638,7 +671,8 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 bootstrap.sh            run once on each worker Mac
 fleet                   CLI entry point (uv); runs from a checkout or from the plugin's copy
 fleet.toml              defaults: packages, roles, lanes, offload thresholds, notifiers (copied to ~/.config/fleet)
-fleet_lib/              init, roles, audit, probe, status, preflight, place, lanes, slots, wait, exec_, gc, queue, drain,
+fleet_lib/              init, roles, audit, probe, status, preflight, place, lanes, slots, wait, exec_, testrun
+                        (+ fleet_test_plugin, the pytest plugin each `fleet test` run loads), gc, queue, drain,
                         board, top, insights, engines, doctor, update, worker_setup, pins, logs, events
 inventory.py, deploy.py pyinfra provisioning
 worker/lane             lane runner installed on workers (bash 3.2)

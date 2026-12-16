@@ -90,7 +90,9 @@ def user_paragraph(cfg: config.Config, markdown: bool = True) -> str:
         "like running it here. When no worker can take it, it runs it here instead and says so in one line.",
         f"Reach for it for full test suites and anything likely to take more than {threshold} minutes, "
         f"Docker and compose builds (it sets {c('needs.docker')} itself), and long suites that split: "
-        f"start several {c('fleet exec')} calls in parallel, one per shard, instead of one long local run. "
+        f"for a pytest suite, {c('fleet test -- <pytest args>')} shards it by test id across every free lane and "
+        "gives back one summary and one junit; for other work, start several "
+        f"{c('fleet exec')} calls in parallel, one per shard, instead of one long local run. "
         f"Add {c('--pull')} when the command changes files you want back.",
         f"Stay local for quick checks under {threshold} minutes, a single test you are iterating on, interactive "
         "commands, and anything that needs this Mac's screen, Keychain or files outside the repo.",

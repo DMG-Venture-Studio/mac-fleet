@@ -236,7 +236,8 @@ cmd_run() { # runs inside tmux
   local stopped=0
   trap 'stopped=1' INT TERM HUP
   FLEET_SLOT="$(get "$id" slot)"; FLEET_REPO="$(get "$id" repo)"
-  export FLEET_LANE="$id" FLEET_WORKTREE="$wt" FLEET_SLOT FLEET_REPO
+  # FLEET_LANE_DIR: where a command can leave files for the driver to fetch (`fleet test` puts junit there).
+  export FLEET_LANE="$id" FLEET_WORKTREE="$wt" FLEET_SLOT FLEET_REPO FLEET_LANE_DIR="$dir"
   cpus="$(conf "$id" cpus)"
   case "$cpus" in ''|*[!0-9]*) ;; *) export FLEET_CPUS="$cpus" ;; esac
   # Commits need an identity. Use the machine's if set, else a lane identity.

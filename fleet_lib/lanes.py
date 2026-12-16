@@ -356,11 +356,19 @@ def _check(res: subprocess.CompletedProcess, what: str) -> str:
 # ---------- operations ----------
 
 def lane_command(job: dict, secret_names: list[str] | None = None) -> str:
+    """cmd.sh's body: `script` when the job has one (`fleet test` shards: the lease keeps the short `command`
+    for people to read), else `command`; wrapped in `docker run` for a container job."""
+    body = job.get("script") or job["command"]
     image = (job.get("needs") or {}).get("image")
-    return container_command(job["command"], image, secret_names) if image else job["command"]
+    return container_command(body, image, secret_names) if image else body
 
 
-def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id: str | None = None) -> dict:
+def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id: str | None = None,
+             base_ref: str | None = None) -> dict:
+    """Hand the job's commit to `host` and start it there.
+
+    With `base_ref`, the commit is already on the worker under that ref (an earlier lane of the same
+    `fleet test` run handed it off), so this only starts the lane: one hand-off per worker, not per lane."""
     if os.environ.get("FLEET_LANE"):
         raise LaneError("this is already a lane; lanes don't start lanes (hand the work back to the driver instead)")
     check_bypass(job)  # again here: queued jobs reach dispatch without going through load_job
@@ -389,15 +397,17 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
         raise LaneError(str(e)) from e
     payload = _payload(cmd, job.get("brief"), secret_names, cfg, conf)
 
-    try:
-        _check(remote.run(host, [config.LANE_BIN, "prepare", name]), f"{host}: prepare {name}")
-        hand_off(repo, name, host, sha, f"refs/fleet/base/{lane_id}")
-    except (LaneError, subprocess.TimeoutExpired, OSError) as e:
-        raise HandoffError(str(e) if not isinstance(e, subprocess.TimeoutExpired) else f"{host}: no answer",
-                           started=False) from e
+    if not base_ref:
+        base_ref = f"refs/fleet/base/{lane_id}"
+        try:
+            _check(remote.run(host, [config.LANE_BIN, "prepare", name]), f"{host}: prepare {name}")
+            hand_off(repo, name, host, sha, base_ref)
+        except (LaneError, subprocess.TimeoutExpired, OSError) as e:
+            raise HandoffError(str(e) if not isinstance(e, subprocess.TimeoutExpired) else f"{host}: no answer",
+                               started=False) from e
     started_ts = time.time()
     try:
-        _check(remote.run(host, [config.LANE_BIN, "start", lane_id, name, f"refs/fleet/base/{lane_id}", branch],
+        _check(remote.run(host, [config.LANE_BIN, "start", lane_id, name, base_ref, branch],
                           stdin=payload), f"{host}: start lane")
         start_error = None
     except (LaneError, subprocess.TimeoutExpired, OSError) as e:
