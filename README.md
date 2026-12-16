@@ -7,6 +7,7 @@
 ```sh
 fleet init                      # check this Mac
 fleet up                        # provision every worker Mac
+fleet update                    # after any change: version check, roll out, clear the hands-on steps
 fleet audit --propose           # queue what in this repo could run elsewhere
 fleet approve --repo web-app && fleet drain   # start it fairly across repos
 fleet top                       # live board: this Mac, workers, lanes, queue, insights
@@ -22,7 +23,7 @@ It covers these steps. Each one is a CLI command and a Claude Code skill.
 
 | Step | Command | Skill | What happens |
 |---|---|---|---|
-| Set up | `fleet init`, `fleet up`, `fleet roles` | `fleet-init` | Checks the main Mac, then provisions every worker: packages, power settings, SSH between all machines, Docker contexts, and a lane runner. Prints a roles paragraph for each repo's CLAUDE.md |
+| Set up | `fleet init`, `fleet up`, `fleet update`, `fleet roles` | `fleet-init` | Checks the main Mac, then provisions every worker: packages, power settings, SSH between all machines, Docker contexts, and a lane runner. `fleet update` brings it all current after any change and walks you through the one-time hands-on steps. Prints a roles paragraph for each repo's CLAUDE.md |
 | Find work | `fleet audit` | `fleet-audit` | Inventories scripts, Makefile targets, test suites, CI jobs, Dockerfiles and open issues, then marks each as good, maybe or not offloadable, and why |
 | Orchestrate | `fleet board`, `fleet top`, `fleet propose`, `fleet approve`, `fleet drain`, `fleet insights` | `fleet-board` | Keeps one shared queue across every repo and session, starts approved work fairly as lanes free up, and finds where parallelism is lost |
 | Offload | `fleet place`, `fleet run`, `fleet collect` | `fleet-offload` | Picks the best idle Mac, runs the job there in tmux, returns the work as branch `lane/<id>` |
@@ -47,7 +48,7 @@ Older Intel Macs are still useful as workers. As of December 2026, a 16-inch 201
    ```sh
    curl -fsSL https://raw.githubusercontent.com/DMG-Venture-Studio/mac-fleet/main/bootstrap.sh | bash -s -- i9a
    ```
-3. **Back on the driver:** run `fleet up`. On first contact it asks for each new Mac's password once. Then run `fleet doctor`.
+3. **Back on the driver:** run `fleet update` in a terminal. It provisions every worker (`fleet up`; on first contact it asks for each new Mac's password once), then walks you through the one-time steps doctor would otherwise list, such as signing Claude in for agent lanes. See [Keeping the fleet current](#how-do-i-keep-the-fleet-current).
 4. **Tell your sessions:** run `fleet roles --user` and paste the paragraph into `~/.claude/CLAUDE.md`, so every session, in any repo, knows when to reach for `fleet exec` and when to stay local. Run `fleet roles` for a repo's own `CLAUDE.md`, so its sessions know the driver is the only seat. Both only print; they never write a file.
 
 **Where fleet keeps your things.** Your configuration is `~/.config/fleet/fleet.toml`, created from the defaults the first time `fleet` runs. Everything else (SSH keys for the fleet, known machines, lanes, logs, the queue) is in `~/.local/share/fleet/state`. `XDG_CONFIG_HOME` and `XDG_DATA_HOME` move them; `FLEET_HOME=<dir>` puts both in one folder (`<dir>/fleet.toml`, `<dir>/state`). Updating the plugin never touches them.
@@ -65,6 +66,28 @@ fleet migrate-home --dry-run   # what would move where
 fleet migrate-home
 ```
 It moves `state/` (keys keep their modes; nothing prints their contents), copies `fleet.toml` (it is tracked in git, so the checkout keeps its copy) unless you already have one, and points `~/.ssh/config.d/fleet` at the moved admin key. Running it again does nothing. It refuses while a `fleet watch` is running against the checkout, and won't merge two states.
+
+## How do I keep the fleet current?
+
+Run **`fleet update`** in a terminal on the driver after any change: a new mac-fleet release, an edited `fleet.toml`, a new worker, a repo's new `.fleet/worker-setup.sh`. It does three things, in order:
+
+1. **Version.** It compares the fleet running here with the latest release on main (the plugin's `plugin.json` on GitHub, read with `gh api` or from raw.githubusercontent.com; offline is fine, it says so and carries on). fleet can't update the Claude Code plugin itself: if the plugin is behind, it tells you to run `/plugin update fleet@mac-fleet` and doesn't roll out the older version unless you say so. From a contributor checkout it offers `git pull --ff-only` when the checkout is clean, then restarts itself on the new code.
+2. **Roll out.** It runs `fleet up` (the same code, not a copy) on every online worker, or the ones in `--only`.
+3. **Hands-on steps.** It runs `fleet doctor` and, for each worker, offers the one-time steps doctor found still to do, skipping any already done. Each asks y/N first, and the default is No:
+   - **Lock screen off:** `ssh -t <worker> 'sysadminctl -screenLock off -password -'`. You type the worker's password at its own prompt; fleet never sees it. Offered only when doctor reads the lock screen as on (`sysadminctl -screenLock status`, no password needed).
+   - **Claude sign-in for agent lanes:** `ssh -t <worker> claude setup-token`, then you paste the token it shows into a hidden prompt. fleet writes `export CLAUDE_CODE_OAUTH_TOKEN=...` to the worker's `~/.fleet/secrets.env` (mode 600, replacing an older token line) over SSH stdin. The token is never echoed, logged, or put on a command line. It stays in your terminal's scrollback, so clear that if others can see your screen.
+   - **FileVault off:** explains the tradeoff (a rebooted worker waits at the unlock screen with no SSH until someone types a password there; turning it off means its disk isn't encrypted at rest), then offers `ssh -t <worker> sudo fdesetup disable`.
+
+   Then it runs doctor again and prints what's left.
+
+```sh
+fleet update               # the whole thing
+fleet update --check       # report only: version, what would roll out, pending steps; changes nothing
+fleet update --only i9a    # one worker (comma-separate several)
+fleet update --yes         # accept the safe prompts (git pull); never the password, token or FileVault steps
+```
+
+Without a terminal (from an agent's shell, say), it still checks the version and rolls out, then lists the pending steps with the commands to run by hand, and exits 0.
 
 ## Where do sessions run?
 
@@ -213,7 +236,7 @@ A job lists the environment variable **names** it needs under `[needs] secrets`.
 
 Each worker gets secrets one of two ways, both readable over plain SSH:
 
-1. **`~/.fleet/secrets.env` on the worker.** Lines of `export NAME=value`, mode 600. You write it; fleet never writes it or reads its values, and `fleet up` leaves it alone. `~/.fleet/env` (sourced from `~/.zshenv`) loads it, so lanes and `ssh <mac> cmd` see the same variables. From the driver, without sitting at the worker:
+1. **`~/.fleet/secrets.env` on the worker.** Lines of `export NAME=value`, mode 600. You write it; fleet never reads its values, and `fleet up` leaves it alone. The one exception is `fleet update`, which adds `CLAUDE_CODE_OAUTH_TOKEN` when you paste one into its hidden prompt. `~/.fleet/env` (sourced from `~/.zshenv`) loads it, so lanes and `ssh <mac> cmd` see the same variables. From the driver, without sitting at the worker:
 
    ```sh
    ssh fleet-i9b 'umask 077; cat >> ~/.fleet/secrets.env'   # paste: export NAME=value, then Ctrl-D
@@ -237,7 +260,7 @@ What fleet does with the names:
 - `fleet doctor` warns per job and worker when a named secret can't be read over SSH. It checks `[secrets] names`, every queued job, and any job file you pass with `--job`. It also flags a `secrets.env` other users can read, and a Doppler CLI that is missing or can't list names.
 - A lane started with `--host` on a worker that lacks a secret fails at once with exit code 78, naming the missing variables and nothing else.
 - Container lanes (`[needs] image`) get the named secrets as `docker run -e NAME`: names only, docker reads the values from the lane's environment.
-- `[agent]` lanes: put `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in `~/.fleet/secrets.env` and list it in `secrets`, and the agent signs in without the Keychain.
+- `[agent]` lanes: put `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in `~/.fleet/secrets.env` and list it in `secrets`, and the agent signs in without the Keychain. `fleet update` does this for you, per worker.
 - Values never go into `state/`, logs, events or lane payloads. A command that prints a secret will put it in its own lane log, so don't print them.
 
 ## How do I coordinate work across several repos and agent sessions?
@@ -416,7 +439,8 @@ Everything doctor reads is stored on the driver under `state/logs/` (in the stat
 
 It catches, among other things:
 
-- Claude Code not signed in on a worker, checked over SSH in the same login shell a lane gets (`claude auth status`; no token is read or printed), with how to sign in from the driver: `ssh -t <worker> claude`, then /login
+- Claude Code not signed in on a worker, checked over SSH in the same login shell a lane gets (`claude auth status`; no token is read or printed). `fleet update` walks you through signing it in from the driver
+- a lock screen that's on for a worker's user (`sysadminctl -screenLock status`, read without a password); `fleet update` offers to turn it off
 - an agent CLI that isn't logged in on a worker, from auth errors in lane logs
 - outdated lane runners, by hash
 - Macs that keep dropping off, from the probe history
@@ -438,7 +462,7 @@ It catches, among other things:
 - `autorestart` from `pmset` (power back on after a power cut). It doesn't affect a reboot, so when it's off on a desktop doctor adds a note rather than a **no**. `fleet up` turns it on for desktops. `[laptop] lid_closed` (`disablesleep`) doesn't affect reboots either.
 - Whether Tailscale runs as the boot-time daemon (a launchd system job such as `org.macports.tailscale` or `homebrew.mxcl.tailscale`) or only as the Tailscale app, which starts after a login and leaves the Mac off the tailnet until then.
 
-There's no `fleet reboot` command yet: `authrestart` needs sudo on the worker, so run the line above yourself.
+There's no `fleet reboot` command yet: `authrestart` needs sudo on the worker, so run the line above yourself. `fleet update` offers to turn FileVault off on a worker where it's on, after explaining the tradeoff; the default is No.
 
 ## How does mac-fleet compare to other options?
 
@@ -546,7 +570,7 @@ bootstrap.sh            run once on each worker Mac
 fleet                   CLI entry point (uv); runs from a checkout or from the plugin's copy
 fleet.toml              defaults: packages, roles, lanes, offload thresholds, notifiers (copied to ~/.config/fleet)
 fleet_lib/              init, roles, audit, probe, place, lanes, wait, exec_, queue, drain, board, top, insights,
-                        engines, doctor, worker_setup, pins, logs, events
+                        engines, doctor, update, worker_setup, pins, logs, events
 inventory.py, deploy.py pyinfra provisioning
 worker/lane             lane runner installed on workers (bash 3.2)
 adapters/cmux/          cmux notifier
