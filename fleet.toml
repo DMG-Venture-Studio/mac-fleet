@@ -20,6 +20,10 @@ packages = ["git", "tmux", "uv", "gh", "jq", "iperf3"]
 # Added automatically when the machine has a battery. Apps are named by their Homebrew cask.
 # On MacPorts Macs, fleet installs the same signed DMG, checked against the cask's SHA-256.
 casks = ["aldente"]
+# Laptops that stand with the lid shut sleep on lid close whatever `sleep 0` says. true disables sleep
+# entirely (`pmset -a disablesleep 1`), false turns that back off, unset leaves it alone.
+# Override per machine: [machines] i9a = { lid_closed = false }
+lid_closed = true
 
 [roles.worker]
 # Default role. Runs agent lanes and Docker.
