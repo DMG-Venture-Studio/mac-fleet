@@ -370,3 +370,10 @@ def test_wrapped_token_keeps_reading_while_paste_is_pending(monkeypatch):
     pending = iter([True, False])
     monkeypatch.setattr(update, "stdin_pending", lambda wait=0.3: next(pending))
     assert update.read_token() == token
+
+
+def test_rechecks_after_a_step_that_is_done_with_a_detail(env, monkeypatch):
+    env.reports = [report(finding("i9a", "claude signed in", "claude_token")), report()]
+    monkeypatch.setattr(update, "step_claude_token", lambda host: "done (token works)")
+    assert update.run(args(), up=env.up_fn) == 0
+    assert env.doctor_runs == 2
