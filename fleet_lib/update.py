@@ -22,6 +22,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import termios
 import urllib.request
 from pathlib import Path
 from typing import Callable
@@ -47,6 +48,29 @@ TOKEN_RE = re.compile(r"[A-Za-z0-9._\-]{20,}")
 SAVE_TOKEN_SCRIPT = (
     'umask 077; mkdir -p "$HOME/.fleet" && f="$HOME/.fleet/secrets.env" && touch "$f" && chmod 600 "$f" && '
     '{ grep -v "^export CLAUDE_CODE_OAUTH_TOKEN=" "$f" || true; cat; } > "$f.tmp" && mv "$f.tmp" "$f"'
+)
+
+# Runs `claude setup-token` on the worker under script(1) with a wide terminal (so the token is printed
+# on one line), pulls the token out of that recording on the worker and saves it there. The recording
+# lives in a private temp dir that is removed on exit; the token never crosses the network or the
+# clipboard. Exit 0 saved, 92 no token found in the output.
+CAPTURE_TOKEN_SCRIPT = r"""umask 077
+d=$(mktemp -d "${TMPDIR:-/tmp}/fleet-token.XXXXXX") || exit 90
+trap 'rm -rf "$d"' EXIT INT TERM HUP
+script -q "$d/s" /bin/sh -c 'stty cols 500 2>/dev/null; exec claude setup-token'
+tok=$(perl -0777 -ne 's/\e\][^\a\e]*(?:\a|\e\\)//g; s/\e\[[0-9;?<>=]*[ -\/]*[@-~]//g; s/\e[()][0-9A-Za-z]//g; s/\r//g; my @m = /(sk-ant-oat01-[A-Za-z0-9_-]{20,})/g; print $m[-1] if @m' "$d/s")
+rm -rf "$d"
+[ -n "$tok" ] || exit 92
+mkdir -p "$HOME/.fleet" && f="$HOME/.fleet/secrets.env" && touch "$f" && chmod 600 "$f" || exit 93
+{ grep -v "^export CLAUDE_CODE_OAUTH_TOKEN=" "$f" || true; printf 'export CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$tok"; } > "$f.tmp" && mv "$f.tmp" "$f" || exit 93
+"""
+CAPTURE_NO_TOKEN = 92
+
+# One tiny real request with the saved token, the way a lane would make it; only a verdict comes back.
+VERIFY_TOKEN_SCRIPT = (
+    '. "$HOME/.fleet/secrets.env" >/dev/null 2>&1; '
+    'out=$(claude -p "Reply with just: ok" --model haiku --max-turns 1 --output-format json </dev/null 2>&1); '
+    'case "$out" in *\'"is_error":false\'*) echo token=ok;; *401*|*nvalid*) echo token=invalid;; *) echo token=unknown;; esac'
 )
 
 
@@ -163,8 +187,18 @@ def has_tty() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def flush_input() -> None:
+    """Drop typed-ahead input (the tail of a paste, an extra Enter) so it can't answer the next question."""
+    try:
+        if sys.stdin.isatty():
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except (OSError, ValueError, termios.error):
+        pass
+
+
 def ask(prompt: str) -> bool:
     """y/N on the terminal. Default No; end of input is No."""
+    flush_input()
     try:
         return input(f"{prompt} [y/N] ").strip().lower() in ("y", "yes")
     except EOFError:
@@ -284,17 +318,23 @@ def stdin_pending(wait: float = 0.3) -> bool:
         return False
 
 
-def step_claude_token(host: str) -> str:
-    print(f"  Claude Code isn't signed in for lanes on {host}. This runs `claude setup-token` there: open the link "
-          "it prints in your browser here, sign in, and paste the code back into its prompt. It then shows a "
-          "long-lived token (sk-ant-oat01-...).")
-    print(f"  You paste that token once (it may wrap across lines; that is fine); fleet writes it to ~/.fleet/secrets.env on {host} "
-          "(mode 600) over SSH and never prints, logs or stores it anywhere else.")
-    if not ask("  Sign Claude in for lanes on this worker now?"):
-        return "skipped"
-    rc = remote.interactive(host, ["claude", "setup-token"])
-    if rc != 0:
-        return f"failed (claude setup-token exit {rc})"
+def verify_token(host: str) -> str:
+    """ok, invalid or unknown: one tiny real Claude request on the worker with the saved token."""
+    try:
+        res = remote.run(host, ["/bin/zsh", "-lc", VERIFY_TOKEN_SCRIPT], timeout=120)
+    except (subprocess.SubprocessError, OSError):
+        return "unknown"
+    out = res.stdout.decode(errors="replace") if isinstance(res.stdout, bytes) else (res.stdout or "")
+    for word in ("ok", "invalid"):
+        if f"token={word}" in out:
+            return word
+    return "unknown"
+
+
+def paste_token(host: str) -> str:
+    """Fallback when the token couldn't be read from setup-token's output: the user pastes it."""
+    print("  Couldn't read the token from setup-token's output. Paste it instead: select from sk-ant-oat01- "
+          "to its end.")
     token = ""
     for _ in range(3):
         token = read_token()
@@ -312,7 +352,35 @@ def step_claude_token(host: str) -> str:
     if not ok:
         return f"failed (couldn't write ~/.fleet/secrets.env: {why})"
     print("  Saved. The token is still in your terminal's scrollback; clear it (Cmd-K) if others can see this screen.")
-    return "done"
+    return "saved"
+
+
+def step_claude_token(host: str) -> str:
+    print(f"  Claude Code isn't signed in for lanes on {host}. This runs `claude setup-token` there: open the link "
+          "it prints in your browser here, sign in, and paste the sign-in code back into its prompt.")
+    print(f"  You don't copy the token: fleet reads it from setup-token's output on {host} and saves it in "
+          "~/.fleet/secrets.env there (mode 600). It doesn't leave that Mac, and fleet never prints or logs it. "
+          "Then fleet makes one tiny Claude request with it to check that it works.")
+    if not ask("  Sign Claude in for lanes on this worker now?"):
+        return "skipped"
+    rc = remote.interactive(host, ["/bin/sh", "-c", CAPTURE_TOKEN_SCRIPT])
+    if rc == CAPTURE_NO_TOKEN:
+        result = paste_token(host)
+        if result != "saved":
+            return result
+    elif rc != 0:
+        return f"failed (exit {rc} while running claude setup-token or saving its token)"
+    else:
+        print(f"  Token saved on {host}.")
+    flush_input()
+    print("  Checking the token with one tiny Claude request...")
+    verdict = verify_token(host)
+    if verdict == "ok":
+        return "done (token works)"
+    if verdict == "invalid":
+        return ("failed (Anthropic rejected the saved token, 401). Run `fleet update` again; "
+                "revoke unused tokens at claude.ai/settings/claude-code")
+    return "done (saved, but the check request gave no clear answer; `fleet doctor` re-checks sign-in)"
 
 
 def step_filevault(host: str) -> str:
