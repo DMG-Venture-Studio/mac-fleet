@@ -38,7 +38,10 @@ On an Intel Mac, bootstrap installs MacPorts and the base ports rather than Home
 1. Run `fleet up --plan` and show which machines it will touch.
 2. Get an explicit yes. `fleet up` installs software and changes settings on every online fleet Mac.
 3. Run `fleet up`. On first contact it asks for the worker's password in the terminal. If you have no interactive terminal, ask the user to run `fleet up` themselves.
-4. Read the report. Items under a machine are either warnings or steps only a person can do, like approving AlDente's helper or opening OrbStack once. List them for the user as a checklist. Signing in the agent CLI is done from the driver (`ssh -t <worker> claude`, then /login); `fleet doctor` checks it.
+4. Read the report. Items under a machine are either warnings or steps only a person can do, like approving AlDente's helper or opening OrbStack once. List them for the user as a checklist.
+5. Ask the user to run `fleet update` themselves in a terminal window of their own (Claude's shell has no terminal to type into). It runs `fleet up` again (harmless), then walks through the one-time steps doctor finds per worker, each asked y/N: Claude sign-in for agent lanes (`claude setup-token`, token pasted into a hidden prompt), lock screen off, and FileVault off (with the tradeoff). They need the worker's password or a token, so don't run them from your shell and never ask for either in chat. `fleet update --check` shows what's pending and changes nothing.
+
+After any later change (a new mac-fleet release, an edited `fleet.toml`, a repo's new worker setup) the user runs `fleet update` again. If it says the plugin is behind, they run `/plugin update fleet@mac-fleet` first.
 
 Run `fleet up --only <name>` to provision one machine, or `fleet up --dry` to preview changes.
 

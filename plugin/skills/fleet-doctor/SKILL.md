@@ -33,7 +33,9 @@ description: Diagnose mac-fleet problems from checks and locally collected logs,
 
    Version pin and worker setup findings are fixed in the repo's committed `.fleet/worker-setup.sh` (or `fleet.toml` for packages that need root), followed by `fleet up --only <name>`, not by editing the worker's shell files over SSH. Suggest the change to the repo's own session; don't edit another repo.
 
-   Anything that needs hands on a worker (logging in an agent CLI, opening OrbStack, plugging in power, Tailscale login, Remote Login) goes to the user as a clear instruction.
+   Findings with a `step` (`claude_token`, `screen_lock_off`, `filevault_off`) are one-time hands-on steps that `fleet update` walks the user through: Claude sign-in for agent lanes, lock screen off, FileVault off. They need the user's password or a pasted token, so tell the user to run `fleet update` themselves in a terminal window of their own (Claude's shell has no terminal to type into); don't run them from your shell and never ask for the password or token in chat. `fleet update --check` lists what's pending without changing anything, and you can run that.
+
+   Anything else that needs hands on a worker (opening OrbStack, plugging in power, Tailscale login, Remote Login) goes to the user as a clear instruction.
 5. **Verify** by running `fleet doctor --json` again and showing what changed.
 
 ## Common causes
@@ -44,7 +46,7 @@ description: Diagnose mac-fleet problems from checks and locally collected logs,
 | Lane `lost` | The Mac slept, rebooted (FileVault waits at the unlock screen) or left the tailnet | the `lost lanes` finding, `probe.jsonl`, that Mac's snapshot |
 | Mac never chosen | On battery, Docker down, no free lanes, missing tool or secret, or a relayed link for heavy jobs | `fleet place <job> --json` → `rejected` |
 | Lane exits 78 at once | The job's `needs.secrets` names a variable the worker can't provide over SSH | the `secret not readable over SSH` finding; the user adds it to `~/.fleet/secrets.env` on that Mac or to Doppler. Never ask for, print or copy the value |
-| Worker gone after a reboot | FileVault waiting at the unlock screen, or Tailscale only as the app | the `unattended reboot` finding; someone must unlock it once, then follow its fix |
+| Worker gone after a reboot | FileVault waiting at the unlock screen, or Tailscale only as the app | the `unattended reboot` finding; someone must unlock it once, then follow its fix (`fleet update` offers FileVault off, with the tradeoff) |
 | Mac unreachable | Asleep, Tailscale off, or Remote Login off | `tailscale status` on the driver |
 | cmux not updating | No watcher running, or cmux calls failing | the `watcher` and `cmux calls failing` findings |
 | Lane fails with the wrong tool version, or "uv/node not found" | The worker's SSH or lane shell finds a different binary than the repo pins (for example MacPorts' uv ahead of `~/.local/bin`, or a PATH fix only in `~/.zshrc`) | the `version pins` findings name the binary that wins in each shell and any matching copy further down PATH |

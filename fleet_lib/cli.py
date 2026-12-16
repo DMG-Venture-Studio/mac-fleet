@@ -718,20 +718,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if args.json:
         _json(r)
     else:
-        c = r["counts"]
-        hosts = ", ".join(f"{h['name']} {'up' if h['reachable'] else 'DOWN'}" for h in r["hosts"]) or "no machines yet"
-        print(f"{c['error']} error(s), {c['warn']} warning(s), {c['info']} note(s) · {hosts}")
-        for f in r["findings"]:
-            where = f" [{f['host']}]" if f["host"] else ""
-            print(f"\n{f['severity'].upper():<5} {f['check']}{where}: {f['detail']}")
-            if f["fix"]:
-                print(f"      fix: {f['fix']}")
+        print("\n".join(doctor.render(r)))
         if collected:
             print(f"\nWorker snapshots: {', '.join(collected.values())}")
         if r.get("bundle"):
             print(f"\nBundle (no keys; lane logs may contain secrets, read before sharing): {r['bundle']}")
         print(f"\nLogs: {config.LOGS}")
     return 1 if r["counts"]["error"] else 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    from . import update
+    return update.run(args, up=cmd_up)
 
 
 def cmd_propose(args: argparse.Namespace) -> int:
@@ -1006,6 +1004,14 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--only", help="comma-separated short names to provision")
     up.add_argument("--plan", action="store_true", help="discover and write targets, but don't connect")
     up.add_argument("--dry", action="store_true", help="show what would change without changing it")
+    upd = add("update", cmd_update,
+              "after any change: check the version, roll out to every worker (fleet up), then walk through "
+              "the hands-on steps doctor lists")
+    upd.add_argument("--check", action="store_true", help="report only: version, what would roll out, pending steps")
+    upd.add_argument("--only", help="comma-separated short names (rollout and steps)")
+    upd.add_argument("--yes", action="store_true",
+                     help="accept the safe prompts (git pull in a checkout); never the password, token or FileVault steps")
+    upd.add_argument("--no-pull", action="store_true", help=argparse.SUPPRESS)
     add("ls", cmd_ls, "specs, roles and lane capacity from the last `up`", True)
     rm = add("rm", cmd_rm, "retire a machine; the next `up` revokes its key everywhere")
     rm.add_argument("name")

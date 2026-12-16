@@ -55,6 +55,7 @@ class Finding:
     detail: str
     fix: str = ""
     host: str | None = None
+    step: str | None = None  # a hands-on step `fleet update` can walk the user through (update.STEPS)
 
 
 def _sha(path: Path) -> str:
@@ -303,7 +304,8 @@ true'
 """
 
 AGENT_AUTH_FIX = (
-    "From the driver, without anyone at the worker: `ssh -t {h} claude` and type /login, then open the link it prints "
+    "Run `fleet update` in a terminal on the driver; it walks you through it. By hand, without anyone at the worker: "
+    "`ssh -t {h} claude` and type /login, then open the link it prints "
     "in your browser here. If it still says signed out over SSH (the login Keychain is locked in SSH sessions), "
     "run `ssh -t {h} claude setup-token` and give lanes the token as CLAUDE_CODE_OAUTH_TOKEN in ~/.fleet/secrets.env on {h}: "
     "`ssh {h} 'umask 077; cat >> ~/.fleet/secrets.env'`, paste `export CLAUDE_CODE_OAUTH_TOKEN=...`, then Ctrl-D "
@@ -332,13 +334,13 @@ def agent_auth_finding(host: str, a: dict) -> Finding | None:
     fix = AGENT_AUTH_FIX.format(h=host)
     if a["logged_in"] == "false":
         return Finding("warn", "host", "claude signed in", "Claude Code isn't signed in for lanes here (`claude auth status`, "
-                       "in the lane's login shell over SSH); [agent] lanes will fail", fix, host)
+                       "in the lane's login shell over SSH); [agent] lanes will fail", fix, host, step="claude_token")
     if a["env_token"] or a["cred_file"]:
         return Finding("info", "host", "claude signed in", "`claude auth status` gave no answer; a token variable or "
                        "~/.claude/.credentials.json is present, so lanes probably can sign in (presence only, not checked)",
                        "Update Claude Code on that Mac so `claude auth status` works: `ssh " + host + " claude update`", host)
     return Finding("warn", "host", "claude signed in", "Couldn't tell whether Claude Code is signed in: `claude auth status` "
-                   "gave no answer and there's no token variable or credentials file", fix, host)
+                   "gave no answer and there's no token variable or credentials file", fix, host, step="claude_token")
 
 
 def check_agent_auth(cfg: config.Config, views: list[dict]) -> list[Finding]:
@@ -518,11 +520,58 @@ def check_reboot(cfg: config.Config, views: list[dict]) -> list[Finding]:
             out.append(Finding("info", "host", "unattended reboot", "Comes back unattended after reboot: yes "
                                "(FileVault off, boot-time Tailscale daemon running)", "", n))
         else:
+            fixes = verdict["fixes"] + (["`fleet update` in a terminal explains the tradeoff and offers "
+                                         f"`ssh -t {n} sudo fdesetup disable`"] if r["filevault"] else [])
             out.append(Finding("warn", "host", "unattended reboot",
                                "Comes back unattended after reboot: no. " + "; ".join(verdict["reasons"]),
-                               "; ".join(verdict["fixes"]), n))
+                               "; ".join(fixes), n, step="filevault_off" if r["filevault"] else None))
         for note in verdict["notes"]:
             out.append(Finding("info", "host", "unattended reboot", note, "", n))
+    return out
+
+
+# Is the screen lock on? `sysadminctl -screenLock status` needs no password and prints to stderr, e.g.
+# "screenLock delay is immediate", "screenLock delay is 300 seconds" or "screenLock is off".
+SCREEN_LOCK_SCRIPT = r"""
+out=$(sysadminctl -screenLock status </dev/null 2>&1)
+case "$out" in
+  *"screenLock is off"*) echo screenlock=off ;;
+  *"screenLock delay"*) echo screenlock=on ;;
+  *) echo screenlock=unknown ;;
+esac
+"""
+
+
+def parse_screen_lock(text: str) -> str:
+    from .specs import parse_kv
+    v = parse_kv(text).get("screenlock", "unknown")
+    return v if v in ("on", "off") else "unknown"
+
+
+SCREEN_LOCK_FIX = ("Run `fleet update` in a terminal on the driver; it asks first. By hand: "
+                   "`ssh -t {h} 'sysadminctl -screenLock off -password -'` and type that Mac's password at its prompt")
+
+
+def check_screen_lock(cfg: config.Config, views: list[dict]) -> list[Finding]:
+    """Is the lock screen on for the worker's user? Read-only; only "on" is reported."""
+    if remote._local():
+        return []  # simulated workers are this Mac; its own lock screen says nothing about a worker
+    hosts = [v["name"] for v in views if v.get("reachable")]
+
+    def one(n: str):
+        try:
+            res = remote.run_script(n, SCREEN_LOCK_SCRIPT, timeout=20)
+        except (subprocess.TimeoutExpired, OSError):
+            return n, "unknown"
+        return n, parse_screen_lock(res.stdout.decode(errors="replace")) if res.returncode == 0 else "unknown"
+
+    out = []
+    for n, state in remote.parallel(one, hosts):
+        if state == "on":
+            out.append(Finding("info", "host", "screen lock",
+                               "The screen locks when idle. Nobody sits at a worker, so each hands-on visit (opening "
+                               "OrbStack, approving a helper) starts at a password prompt",
+                               SCREEN_LOCK_FIX.format(h=n), n, step="screen_lock_off"))
     return out
 
 
@@ -533,6 +582,7 @@ def run(cfg: config.Config, hours: float = 24 * 7, fresh: bool = True, engines_c
     views = probe.probe_all(cfg, secrets=extra) if fresh else (probe.cached(cfg, 10**9) or [])
     findings = check_driver(cfg) + check_notify(cfg, since) + check_hosts(cfg, views, since) + check_lanes(cfg, since)
     findings += check_agent_auth(cfg, views)
+    findings += check_screen_lock(cfg, views)
     findings += check_secrets(cfg, views, jobs)
     if reboot_check:
         findings += check_reboot(cfg, views)
@@ -547,6 +597,19 @@ def run(cfg: config.Config, hours: float = 24 * 7, fresh: bool = True, engines_c
     config.LOGS.mkdir(parents=True, exist_ok=True)
     (config.LOGS / "doctor-last.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
+
+
+def render(r: dict) -> list[str]:
+    """Human-readable lines for a run() report: a summary line, then each finding with its fix."""
+    c = r["counts"]
+    hosts = ", ".join(f"{h['name']} {'up' if h['reachable'] else 'DOWN'}" for h in r["hosts"]) or "no machines yet"
+    lines = [f"{c['error']} error(s), {c['warn']} warning(s), {c['info']} note(s) · {hosts}"]
+    for f in r["findings"]:
+        where = f" [{f['host']}]" if f["host"] else ""
+        lines.append(f"\n{f['severity'].upper():<5} {f['check']}{where}: {f['detail']}")
+        if f["fix"]:
+            lines.append(f"      fix: {f['fix']}")
+    return lines
 
 
 def collect_workers(names: list[str] | None = None) -> dict[str, str]:
