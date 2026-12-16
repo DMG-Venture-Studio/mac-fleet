@@ -129,6 +129,8 @@ else:
 
     # Power: stay awake on AC. bootstrap.sh allows passwordless /usr/bin/pmset only.
     server.shell(name=f"pmset {p.pmset}", commands=[f"sudo -n /usr/bin/pmset {p.pmset}"])
+    for more in p.pmset_more:
+        server.shell(name=f"pmset {more}", commands=[f"sudo -n /usr/bin/pmset {more}"])
 
     # SSH mesh: every machine can reach every other by short name.
     files.directory(name="~/.ssh", path=f"{home}/.ssh", mode="700")

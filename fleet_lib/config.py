@@ -59,6 +59,7 @@ class Config:
     port_names: dict[str, str] = field(default_factory=dict)  # Homebrew name -> MacPorts name where they differ
     apps: dict[str, dict] = field(default_factory=dict)  # pinned app downloads for MacPorts Macs
     driver_name: str = ""  # what `fleet roles` calls the driver; default: this Mac's hostname
+    lid_closed: bool | None = None  # [laptop] lid_closed: keep laptops awake with the lid shut
 
 
 def packages(section: dict) -> list[str]:
@@ -78,6 +79,7 @@ def load(path: Path | None = None) -> Config:
         ssh_user=fleet.get("ssh_user") or getpass.getuser(),
         base_packages=packages(raw.get("base", {})),
         laptop_casks=list(raw.get("laptop", {}).get("casks", [])),
+        lid_closed=raw.get("laptop", {}).get("lid_closed"),
         roles=roles,
         reserve_gb=int(lanes.get("reserve_gb", 8)),
         per_lane_gb=int(lanes.get("per_lane_gb", 4)),

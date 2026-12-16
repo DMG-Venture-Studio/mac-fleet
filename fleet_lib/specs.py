@@ -75,6 +75,7 @@ class Profile:
     pmset: str
     x86: bool
     pm: str = "brew"  # brew or macports
+    pmset_more: list[str] = field(default_factory=list)  # further `pmset` runs, e.g. disablesleep
     warnings: list[str] = field(default_factory=list)
     manual: list[str] = field(default_factory=list)
 
@@ -174,6 +175,17 @@ def build_profile(name: str, s: Specs, cfg: Config) -> Profile:
     )
     if p.pm == "macports":
         p.packages = port_names(p.packages, cfg)
+
+    # A laptop standing with its lid shut sleeps whatever `sleep 0` says, unless sleep is disabled outright.
+    # Per machine `lid_closed` wins over [laptop] lid_closed; unset leaves the Mac's setting alone.
+    lid = over.get("lid_closed", cfg.lid_closed)
+    if s.laptop and lid is not None:
+        p.pmset_more.append(f"-a disablesleep {1 if lid else 0}")
+        if lid:
+            p.warnings.append(
+                "Lid closed: sleep is disabled on this Mac, on battery too. Keep it on its charger and "
+                "give it air; a shut i9 laptop runs hot under load."
+            )
 
     if s.filevault:
         p.warnings.append(

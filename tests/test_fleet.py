@@ -210,3 +210,21 @@ def test_deploy_builds_full_plan_with_brew_present(tmp_path):
     for op in ("Homebrew packages", "Homebrew casks", "Lane runner ~/.fleet/bin/lane", "pmset", "Machine key", "Authorize fleet-admin",
                "Peer hosts in ~/.ssh/config.d/fleet", "Health check"):
         assert op in out, f"missing op {op!r}\n{out}"
+
+
+def test_lid_closed_disables_sleep_on_laptops_only(cfg):
+    cfg.lid_closed = True
+    p = sp.build_profile("i9a", sp.parse(I9_SPECS), cfg)
+    assert p.pmset_more == ["-a disablesleep 1"]
+    assert any("Lid closed" in w for w in p.warnings)
+    desk = sp.build_profile("mini", sp.parse(M1_MINI_SPECS), cfg)
+    assert desk.pmset_more == []  # desktops have no lid
+
+
+def test_lid_closed_per_machine_override_and_unset(cfg):
+    cfg.lid_closed = True
+    cfg.machines["i9a"] = {"lid_closed": False}
+    assert sp.build_profile("i9a", sp.parse(I9_SPECS), cfg).pmset_more == ["-a disablesleep 0"]
+    cfg.lid_closed = None
+    cfg.machines["i9a"] = {}
+    assert sp.build_profile("i9a", sp.parse(I9_SPECS), cfg).pmset_more == []
