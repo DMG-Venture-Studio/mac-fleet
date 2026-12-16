@@ -41,6 +41,11 @@ lanes = false
 # Lane capacity = (RAM - reserve_gb) / per_lane_gb, for roles with lanes = true.
 reserve_gb = 8
 per_lane_gb = 4
+# Warm slots: lanes run in ~/.fleet/slots/<repo>/<n> on each worker, reset to the job's commit with
+# build caches (.venv, node_modules, target, ...) kept, so repeated jobs skip setup. One slot per lane
+# the worker can run, at most max_slots per repo. slots = false gives every lane a fresh worktree.
+slots = true
+max_slots = 8
 
 [offload]
 # Jobs estimated under this many minutes stay on the driver; the hand-off costs more than it saves.
@@ -75,6 +80,10 @@ auto_drain = false
 # path = "~/Dev/web-app"   # where the repo is on this Mac; `fleet doctor` checks workers against its tool pins
 # setup = true             # `fleet up` runs the repo's committed .fleet/worker-setup.sh on every worker
 # setup_timeout = 600      # seconds `fleet up` waits for that script on each worker (default 600)
+# slots = 4                # warm slots per worker for this repo (default: its lane capacity, at most
+#                          # [lanes] max_slots); false = a fresh worktree for every lane
+# keep = ["data/cache"]    # also kept when a slot is reset, besides .venv, node_modules, target and the
+#                          # tool caches; the repo can list more in a committed .fleet/keep
 
 [macports]
 # Homebrew name = MacPorts name, where they differ. The base packages share names.
