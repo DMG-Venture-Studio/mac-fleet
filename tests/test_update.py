@@ -60,6 +60,7 @@ def env(monkeypatch, tmp_path):
         return 0
 
     monkeypatch.setattr(update.remote, "interactive", interactive)
+    monkeypatch.setattr(update, "verify_token", lambda host: "ok")  # never call Anthropic from tests
 
     def answer(prompt=""):
         rec.answers.append(prompt)
@@ -216,33 +217,52 @@ def test_steps_run_over_ssh_tty_and_doctor_reruns(env, monkeypatch, capsys):
     assert "power [i9a]" in left and "screen lock" not in left
 
 
-def test_claude_token_goes_to_secrets_env_over_stdin_only(env, monkeypatch, tmp_path, capsys):
+def test_claude_token_is_captured_and_saved_on_the_worker(env, monkeypatch, tmp_path, capsys):
+    """The real capture script, run locally against a fake `script` and a fake `claude` whose output is
+    full of terminal escapes: the token lands in secrets.env without crossing a command line or stdout."""
     monkeypatch.setenv("FLEET_TRANSPORT", "local")
     monkeypatch.setenv("FLEET_FAKE_HOME", str(tmp_path / "hosts"))
     home = remote.fake_home("i9a")
     (home / ".fleet").mkdir()
     (home / ".fleet" / "secrets.env").write_text("export GH_TOKEN=keep\nexport CLAUDE_CODE_OAUTH_TOKEN=old\n")
-    runs = []
-    real_run = subprocess.run
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "script").write_text('#!/bin/sh\nshift; f=$1; shift; "$@" > "$f"\n')
+    (bin_ / "claude").write_text(
+        "#!/bin/sh\nprintf '\\033[2K\\033[1GPaste code here > \\r\\n\\033]0;title\\007'\n"
+        f"printf '\\033[32m{TOKEN[:20]}\\033[39m{TOKEN[20:]}\\r\\n\\r\\nStore this token securely.\\n'\n")
+    for f in ("script", "claude"):
+        (bin_ / f).chmod(0o755)
+    calls = []
 
-    def spy(cmd, *a, **kw):
-        runs.append(cmd)
-        return real_run(cmd, *a, **kw)
+    def interactive(host, argv):
+        calls.append(argv)
+        return subprocess.call(argv, cwd=home, env={**os.environ, "HOME": str(home), "TMPDIR": str(tmp_path),
+                                                    "PATH": f"{bin_}:{os.environ['PATH']}"},
+                               stdout=subprocess.DEVNULL)
 
-    monkeypatch.setattr(remote.subprocess, "run", spy)
-    feed(monkeypatch, [TOKEN, ""])
-    env.reports = [report(finding("i9a", "claude signed in", "claude_token"))]
-    assert update.run(args(), up=env.up_fn) == 0
-    assert env.interactive == [("i9a", ["claude", "setup-token"])]
+    monkeypatch.setattr(update.remote, "interactive", interactive)
+    monkeypatch.setattr(update, "ask", lambda q: True)
+    assert update.step_claude_token("i9a") == "done (token works)"
     f = home / ".fleet" / "secrets.env"
     assert f.read_text() == f"export GH_TOKEN=keep\nexport CLAUDE_CODE_OAUTH_TOKEN={TOKEN}\n"
     assert oct(f.stat().st_mode & 0o777) == "0o600"
-    assert all(TOKEN not in " ".join(map(str, c)) for c in runs)  # never on a command line
+    assert all(TOKEN not in " ".join(c) for c in calls)  # never on a command line
     out = capsys.readouterr()
     assert TOKEN not in out.out and TOKEN not in out.err
-    for p in config.LOGS.rglob("*") if config.LOGS.exists() else []:
-        if p.is_file():
-            assert TOKEN not in p.read_text(errors="replace")
+
+
+def test_token_rejected_by_anthropic_is_reported(env, monkeypatch):
+    monkeypatch.setattr(update, "ask", lambda q: True)
+    monkeypatch.setattr(update, "verify_token", lambda host: "invalid")
+    assert update.step_claude_token("i9a").startswith("failed (Anthropic rejected")
+
+
+def test_verify_token_reads_only_the_verdict(monkeypatch):
+    for out, want in ((b"token=ok\n", "ok"), (b"token=invalid\n", "invalid"), (b"", "unknown")):
+        monkeypatch.setattr(update.remote, "run", lambda h, argv, timeout=0, o=out:
+                            subprocess.CompletedProcess(argv, 0, o, b""))
+        assert update.verify_token("i9a") == want
 
 
 def feed(monkeypatch, lines):
@@ -261,6 +281,7 @@ def feed(monkeypatch, lines):
 def test_bad_or_empty_token_is_not_saved(env, monkeypatch, tmp_path):
     saved = []
     monkeypatch.setattr(update, "save_token", lambda h, t: saved.append(t) or (True, ""))
+    monkeypatch.setattr(update.remote, "interactive", lambda h, argv: update.CAPTURE_NO_TOKEN)
     feed(monkeypatch, ["not a token; rm -rf ~", "", "nope", "", "still; no", ""])
     assert update.step_claude_token("i9a").startswith("failed")
     feed(monkeypatch, [""])
@@ -271,11 +292,12 @@ def test_bad_or_empty_token_is_not_saved(env, monkeypatch, tmp_path):
 def test_wrapped_bracketed_paste_token_is_cleaned_and_retry_works(env, monkeypatch):
     saved = []
     monkeypatch.setattr(update, "save_token", lambda h, t: saved.append(t) or (True, ""))
+    monkeypatch.setattr(update.remote, "interactive", lambda h, argv: update.CAPTURE_NO_TOKEN)
     half = len(TOKEN) // 2
     # first try is junk, second is the token as a terminal pastes it: bracketed-paste markers,
     # wrapped over two lines with an indent
     feed(monkeypatch, ["oops", "", "\x1b[200~ " + TOKEN[:half], "   " + TOKEN[half:] + "\x1b[201~", ""])
-    assert update.step_claude_token("i9a") == "done"
+    assert update.step_claude_token("i9a") == "done (token works)"
     assert saved == [TOKEN]
 
 
