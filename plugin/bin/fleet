@@ -4,6 +4,19 @@
 home="${FLEET_HOME:-}"
 if [ -z "$home" ] && [ -f "$HOME/.config/fleet/home" ]; then home="$(cat "$HOME/.config/fleet/home")"; fi
 if [ ! -x "$home/fleet" ]; then
+  # Workers have the lane runner and a fleet- hostname, but no checkout: they never drive.
+  prefix="${FLEET_PREFIX:-fleet-}"
+  name="$(scutil --get LocalHostName 2>/dev/null || true)"
+  [ -n "$name" ] || name="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
+  lower="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+  case "$lower" in "$prefix"*) worker=1 ;; *) worker=0 ;; esac
+  [ -x "$HOME/.fleet/bin/lane" ] && worker=1
+  if [ "$worker" = 1 ]; then
+    short="$name"
+    case "$lower" in "$prefix"*) short="${name:${#prefix}}" ;; esac
+    echo "fleet: this Mac is fleet worker ${short:-unknown}. Workers don't drive the fleet; run fleet from the driver Mac." >&2
+    exit 127
+  fi
   echo "fleet: can't find your fleet checkout. Run ./fleet ls once from it, or set FLEET_HOME." >&2
   exit 127
 fi
