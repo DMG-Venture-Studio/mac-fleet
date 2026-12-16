@@ -280,10 +280,19 @@ def test_wrapped_bracketed_paste_token_is_cleaned_and_retry_works(env, monkeypat
 
 
 def test_screen_lock_retries_after_a_wrong_password(env, monkeypatch):
-    rcs = iter([242, 0])
+    rcs = iter([1, 0])
     monkeypatch.setattr(update.remote, "interactive", lambda h, cmd: next(rcs))
     monkeypatch.setattr(update, "ask", lambda q: True)
     assert update.step_screen_lock("i9a") == "done"
+
+
+def test_screen_lock_refused_over_ssh_does_not_retry(env, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(update.remote, "interactive", lambda h, cmd: calls.append(h) or 242)
+    monkeypatch.setattr(update, "ask", lambda q: True)
+    result = update.step_screen_lock("i9a")
+    assert len(calls) == 1 and result.startswith("failed (exit 242)")
+    assert "isn't your password" in capsys.readouterr().out
 
 
 # ---------- doctor checks ----------

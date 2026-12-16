@@ -214,6 +214,9 @@ def save_token(host: str, token: str) -> tuple[bool, str]:
     return True, ""
 
 
+SCREEN_LOCK_REFUSED = 242
+
+
 def step_screen_lock(host: str) -> str:
     print(f"  The lock screen is on for {host}'s user. Nobody sits at a worker, so it only puts a password prompt "
           "in front of every hands-on visit.")
@@ -225,11 +228,18 @@ def step_screen_lock(host: str) -> str:
         rc = remote.interactive(host, ["sysadminctl", "-screenLock", "off", "-password", "-"])
         if rc == 0:
             return "done"
-        print(f"  That didn't work (exit {rc}); usually a mistyped password.")
+        if rc == SCREEN_LOCK_REFUSED:
+            # sysadminctl prints "MKBDeviceSetGracePeriod error -14": the keybag refuses the change
+            # from an SSH session even with the right password, so another try can't help.
+            print("  macOS refused this over SSH (MKBDeviceSetGracePeriod error -14). That isn't your password: "
+                  "this setting can only be changed from the Mac's own desktop session.")
+            break
+        print(f"  That didn't work (exit {rc}); possibly a mistyped password.")
         if attempt == 3 or not ask("  Try again?"):
             break
-    return (f"failed (exit {rc}). If the password was right, do it at the Mac or over Screen Sharing: "
-            "System Settings > Lock Screen > Require password after screen saver begins > Never")
+    return (f"failed (exit {rc}). Do it at the Mac or over Screen Sharing: System Settings > Lock Screen > "
+            "Require password after screen saver begins > Never. Lanes work either way; it only matters for "
+            "hands-on visits.")
 
 
 PASTE_JUNK_RE = re.compile(r"\x1b\[20[01]~|\x1b\[[0-9;]*[A-Za-z]|\s+")
