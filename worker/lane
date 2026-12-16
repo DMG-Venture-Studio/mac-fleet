@@ -136,6 +136,8 @@ cmd_exec() { # runs in the lane's login shell when the job has needs.secrets; pr
   local id="$1" sh="$2" dir="$LANES/$1" n missing="" f
   valid_id "$id"
   set +eu
+  # The user's own env files, whatever they hold.
+  # shellcheck disable=SC1090
   for f in "$FLEET_DIR/env" "$FLEET_DIR/secrets.env"; do [ -f "$f" ] && . "$f" >/dev/null 2>&1; done
   while IFS= read -r n || [ -n "$n" ]; do
     case "$n" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
@@ -143,6 +145,8 @@ cmd_exec() { # runs in the lane's login shell when the job has needs.secrets; pr
   done < "$dir/payload/secrets"
   cd "$FLEET_WORKTREE" || exit 1
   if [ -z "$missing" ]; then
+    # $1 expands in the child shell, not here.
+    # shellcheck disable=SC2016
     exec "$sh" -lc '. "$1"' lane "$dir/payload/cmd.sh"
   fi
   local pf="$dir/payload/secrets-provider" provider="" project="" config=""
@@ -156,6 +160,8 @@ cmd_exec() { # runs in the lane's login shell when the job has needs.secrets; pr
     set -- doppler run --no-fallback --only-secrets "$missing"
     [ -n "$project" ] && set -- "$@" --project "$project"
     [ -n "$config" ] && set -- "$@" --config "$config"
+    # $1 expands in the child shell, not here.
+    # shellcheck disable=SC2016
     exec "$@" -- "$sh" -lc '. "$1"' lane "$dir/payload/cmd.sh"
   fi
   echo "lane: this worker can't provide secret(s) $missing over SSH." >&2
