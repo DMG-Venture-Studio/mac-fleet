@@ -22,6 +22,11 @@ REPOS="$FLEET_DIR/repos"
 WORK="$FLEET_DIR/work"
 SELF="$FLEET_DIR/bin/lane"
 
+# Run first in the lane's login shell (fleet_lib/wait.py SHELL_PRELUDE is the same): ~/.local/bin
+# ahead of MacPorts and Homebrew, and under zsh, sh rules (unquoted $var word-splits as in sh/bash).
+# shellcheck disable=SC2016
+PRELUDE='if [ -d "$HOME/.local/bin" ]; then PATH="$HOME/.local/bin:$PATH"; export PATH; fi; if [ -n "${ZSH_VERSION:-}" ]; then emulate sh; fi; '
+
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 die() { echo "lane: $*" >&2; exit 1; }
 valid_id() { case "$1" in ''|*[!A-Za-z0-9._-]*) die "bad id: $1" ;; esac; }
@@ -113,7 +118,7 @@ cmd_run() { # runs inside tmux
     # The job names secrets: check them (and fetch missing ones from the provider) inside the login shell.
     "$sh" -lc "exec \"$SELF\" _exec \"$id\" \"$sh\"" 2>&1 | tee -a "$dir/log"
   else
-    "$sh" -lc "cd \"\$FLEET_WORKTREE\" && . \"$dir/payload/cmd.sh\"" 2>&1 | tee -a "$dir/log"
+    "$sh" -lc "${PRELUDE}cd \"\$FLEET_WORKTREE\" && . \"$dir/payload/cmd.sh\"" 2>&1 | tee -a "$dir/log"
   fi
   local rc="${PIPESTATUS[0]}"
   set -e
@@ -147,7 +152,7 @@ cmd_exec() { # runs in the lane's login shell when the job has needs.secrets; pr
   if [ -z "$missing" ]; then
     # $1 expands in the child shell, not here.
     # shellcheck disable=SC2016
-    exec "$sh" -lc '. "$1"' lane "$dir/payload/cmd.sh"
+    exec "$sh" -lc "$PRELUDE"'. "$1"' lane "$dir/payload/cmd.sh"
   fi
   local pf="$dir/payload/secrets-provider" provider="" project="" config=""
   if [ -f "$pf" ]; then
@@ -162,7 +167,7 @@ cmd_exec() { # runs in the lane's login shell when the job has needs.secrets; pr
     [ -n "$config" ] && set -- "$@" --config "$config"
     # $1 expands in the child shell, not here.
     # shellcheck disable=SC2016
-    exec "$@" -- "$sh" -lc '. "$1"' lane "$dir/payload/cmd.sh"
+    exec "$@" -- "$sh" -lc "$PRELUDE"'. "$1"' lane "$dir/payload/cmd.sh"
   fi
   echo "lane: this worker can't provide secret(s) $missing over SSH." >&2
   if [ "$provider" = doppler ]; then echo "lane: the doppler CLI isn't installed here." >&2; fi

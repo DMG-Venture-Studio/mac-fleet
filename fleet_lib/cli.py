@@ -19,6 +19,7 @@ from . import init as init_mod
 from . import roles as roles_mod
 from . import worker_setup as ws
 from .config import ADMIN_KEY, HOSTS, KEYS, RETIRED, ROOT, STATE, TARGETS
+from .exec_ import DEFAULT_EXEC_CPUS
 from .place import Needs, place
 
 
@@ -291,27 +292,32 @@ def cmd_probe(args: argparse.Namespace) -> int:
     return 0
 
 
-def _views(cfg: config.Config, fresh: bool, secrets: list[str] | None = None) -> tuple[list[dict], float]:
+def _views(cfg: config.Config, fresh: bool, secrets: list[str] | None = None, fast: bool = False) -> tuple[list[dict], float]:
     views = None if fresh else probe.cached(cfg)
     if views is not None and secrets:
         # A cached probe that didn't check one of these secret names can't answer for it.
         if any(v.get("reachable") and any(s not in (v.get("secrets") or {}) for s in secrets) for v in views):
             views = None
     if views is None:
-        views = probe.probe_all(cfg, secrets=secrets)
+        views = probe.probe_all(cfg, secrets=secrets, fast=fast)
     ts = json.loads(config.PROBE.read_text())["ts"] if config.PROBE.exists() else 0
     return views, ts
 
 
-def _decide(cfg: config.Config, job: dict, fresh: bool):
+def _decide(cfg: config.Config, job: dict, fresh: bool, reserve: str | None = None, fast: bool = False):
+    """Place the job. With `reserve` (a lane id), a chosen worker is held for it before this returns:
+    placement and the reservation happen under one lock, so parallel execs see each other."""
     needs = Needs.from_dict(job.get("needs"))
     if needs.repo is None:
         try:
             needs.repo = lanes.repo_info(job.get("repo"))[1]
         except lanes.LaneError:
             pass
-    views, ts = _views(cfg, fresh, needs.secrets)
-    d = place(needs, views, lanes.pending_by_host(ts), cfg.local_below_min)
+    views, ts = _views(cfg, fresh, needs.secrets, fast)
+    with lanes.lock():
+        d = place(needs, views, lanes.pending_by_host(ts), cfg.local_below_min, lanes.cpus_by_host())
+        if reserve and d.host not in (None, "local"):
+            lanes.reserve(job, d.host, d.reason, reserve)
     logs.placement({"source": "place", "repo": needs.repo, "title": job.get("title") or job["command"][:60],
                     "host": d.host, "reason": d.reason, "rejected": d.rejected})
     return d
@@ -381,54 +387,118 @@ def _run_wait(args: argparse.Namespace) -> int:
     return _blocking(args, lambda cfg: lanes.load_job(args.job))
 
 
-def _blocking(args: argparse.Namespace, make_job, local_ok: bool = False, prepare=None, after=None) -> int:
+def _why_nothing(d) -> str:
+    """One short reason no worker took the job, for the fallback line."""
+    if not d.rejected:
+        return "no workers set up" if not d.ranked else d.reason
+    if all(r.startswith("unreachable") for r in d.rejected.values()):
+        return "no worker reachable"
+    return "no worker fits (" + "; ".join(f"{h}: {r}" for h, r in list(d.rejected.items())[:3]) + ")"
+
+
+def _can_run_here(job: dict) -> str | None:
+    """Why this job must not fall back to running on this machine, or None if it may."""
+    if job.get("agent"):
+        return "an [agent] job edits its checkout; it doesn't run in yours"
+    if (job.get("needs") or {}).get("image"):
+        return "a container job (needs.image) runs on a worker only"
+    return None
+
+
+def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> int:
     """Place, dispatch and follow one job; exit with its status. Shared by `run --wait` and `exec`.
 
     make_job(cfg) -> job. prepare(job) runs once a worker is chosen, before the hand-off (exec
     snapshots the working tree there). after(result) may add to the result once the lane ended.
-    With local_ok, a job no worker fits runs here instead of exiting 120.
+
+    Never a hard dependency: when no worker fits or answers, or the hand-off fails before the
+    command started, the job runs here (in your directory, for exec) and says so on one stderr
+    line. --remote-only exits 120 / 125 instead. Once a command may have started on a worker it
+    never runs here as well.
     """
     note = _note
+    remote_only = getattr(args, "remote_only", False)
 
     def done(result: dict) -> int:
         if args.json:
             _json(result)
         return result["exit"]
 
-    def here(job: dict, d) -> int:
-        rc = wait.run_local(job, out=sys.stderr if args.json else sys.stdout)
-        return done({"dispatched": False, "state": "local", "exit": rc, "rc": rc, **d.to_dict()})
+    def here(job: dict, d, why: str | None = None) -> int:
+        local = job.get("local") or {}
+        rc = wait.run_local(job, out=sys.stderr if args.json else sys.stdout, cwd=local.get("cwd"),
+                            command=local.get("command"))
+        extra = {"fallback": why} if why else {}
+        return done({"dispatched": False, "state": "local", "exit": rc, "rc": rc, **extra,
+                     **(d.to_dict() if d else {})})
 
+    def fall_back(job: dict, d, why: str, state: str, code: int, **extra) -> int:
+        blocked = _can_run_here(job)
+        if remote_only or blocked:
+            note(why + (f"; not running it here: {blocked}" if blocked and not remote_only else ""))
+            if d is not None:
+                for h, r in d.rejected.items():
+                    note(f"  not {h}: {r}")
+            return done({"dispatched": False, "state": state, "exit": code, **extra, **(d.to_dict() if d else {})})
+        note(f"{why}; running here instead")
+        return here(job, d, why)
+
+    lid = None
     try:
         timeout = wait.parse_duration(args.timeout) if args.timeout else None
         cfg = config.load()
         job = make_job(cfg)
+        lid = args.id or job.get("id") or lanes.new_id()
+        d = None
         if args.host:
             host, reason = args.host, "host chosen by caller"
             if host not in mesh.load_known():
                 raise lanes.LaneError(f"{host} is not in the fleet")
+            with lanes.lock():
+                lanes.reserve(job, host, reason, lid)
         else:
-            d = _decide(cfg, job, args.fresh)
-            if d.host is None and local_ok:
-                note(f"nothing fits ({d.reason}); --local-ok, so running here on your working tree")
-                return here(job, d)
+            try:
+                d = _decide(cfg, job, args.fresh, reserve=lid, fast=True)
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as e:
+                return fall_back(job, None, f"couldn't check the workers ({e})", "nothing_fits", wait.NOTHING_FITS)
             if d.host is None:
-                note(f"nothing fits: {d.reason}")
-                for h, why in d.rejected.items():
-                    note(f"  not {h}: {why}")
-                return done({"dispatched": False, "state": "nothing_fits", "exit": wait.NOTHING_FITS, **d.to_dict()})
+                return fall_back(job, d, _why_nothing(d), "nothing_fits", wait.NOTHING_FITS)
             if d.host == "local":
                 note(f"running here: {d.reason}. This runs your working tree, uncommitted changes included; "
                      "use --host to send it to a worker anyway.")
                 return here(job, d)
             host, reason = d.host, d.reason
-        if prepare:
-            prepare(job)
-        lease = lanes.dispatch(cfg, job, host, reason, args.id)
     except KeyboardInterrupt:
+        if lid:
+            lanes.release(lid)
         note("interrupted before the lane started")
         return done({"dispatched": False, "state": "interrupted", "exit": wait.INTERRUPTED})
     except (lanes.LaneError, ValueError, OSError, subprocess.SubprocessError) as e:
+        if lid:
+            lanes.release(lid)
+        note(f"dispatch failed: {e}")
+        return done({"dispatched": False, "state": "dispatch_error", "exit": wait.DISPATCH_ERROR, "error": str(e)})
+
+    try:
+        if prepare:
+            prepare(job)
+        lease = lanes.dispatch(cfg, job, host, reason, lid)
+    except KeyboardInterrupt:
+        lanes.release(lid)
+        note("interrupted before the lane started")
+        return done({"dispatched": False, "state": "interrupted", "exit": wait.INTERRUPTED})
+    except lanes.HandoffError as e:
+        lanes.release(lid)
+        if e.started is None:
+            note(f"dispatch failed: {e}. Not running it here too: see `fleet lanes`, `fleet logs {lid}`")
+            return done({"dispatched": False, "state": "dispatch_error", "exit": wait.DISPATCH_ERROR, "error": str(e),
+                         "lane": lid})
+        probe.mark_unreachable(host, str(e))
+        first = str(e).strip().splitlines()[0] if str(e).strip() else "no answer"
+        return fall_back(job, d, f"hand-off to {host} failed ({first[:160]})", "dispatch_error",
+                         wait.DISPATCH_ERROR, error=str(e))
+    except (lanes.LaneError, ValueError, OSError, subprocess.SubprocessError) as e:
+        lanes.release(lid)
         note(f"dispatch failed: {e}")
         return done({"dispatched": False, "state": "dispatch_error", "exit": wait.DISPATCH_ERROR, "error": str(e)})
 
@@ -472,7 +542,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
     from . import exec_
 
     def make_job(cfg: config.Config) -> dict:
-        job = exec_.build_job(args.command, secrets=args.secret)
+        job = exec_.build_job(args.command, secrets=args.secret, cpus=args.cpus)
         if args.id:
             job["id"] = args.id
         return job
@@ -542,7 +612,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
         tidy(cfg, result)
         result["lane"] = lanes.get(result["lane"]["id"])
 
-    return _blocking(args, make_job, local_ok=args.local_ok, prepare=prepare, after=after)
+    return _blocking(args, make_job, prepare=prepare, after=after)
 
 
 def cmd_lanes(args: argparse.Namespace) -> int:
@@ -1054,13 +1124,19 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--wait", action="store_true",
                            help="follow the lane, stream its log, exit with the job's status (see README for codes)")
             p.add_argument("--timeout", metavar="DURATION", help="with --wait: stop waiting after e.g. 90s, 30m, 2h (exit 124)")
+            p.add_argument("--remote-only", action="store_true",
+                           help="with --wait: exit 120/125 instead of running here when no worker can take it")
             p.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)
     ex = add("exec", cmd_exec, "run a command on a worker against your working tree; exit with its status", True)
     ex.add_argument("--host", help="skip placement and use this machine")
     ex.add_argument("--pull", action="store_true",
                     help="on success, apply the lane's changes to your working tree (or keep them as lane/<id>)")
     ex.add_argument("--timeout", metavar="DURATION", help="stop waiting after e.g. 90s, 30m, 2h (exit 124)")
-    ex.add_argument("--local-ok", action="store_true", help="if no worker fits, run it here instead of exiting 120")
+    ex.add_argument("--remote-only", action="store_true",
+                    help="never run it here: exit 120 when no worker fits or answers, 125 when the hand-off fails")
+    ex.add_argument("--local-ok", action="store_true", help=argparse.SUPPRESS)  # the default now; kept so old calls work
+    ex.add_argument("--cpus", type=int, metavar="N",
+                    help=f"CPU threads the command uses (default {DEFAULT_EXEC_CPUS}); exported as $FLEET_CPUS")
     ex.add_argument("--secret", action="append", metavar="NAME",
                     help="env var the command needs from the worker's secrets (repeatable; sets needs.secrets)")
     ex.add_argument("--keep", action="store_true",

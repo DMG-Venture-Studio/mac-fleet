@@ -134,7 +134,7 @@ def test_cached_probe_is_refreshed_when_it_never_checked_a_needed_secret(monkeyp
     from fleet_lib import cli
     calls = []
     monkeypatch.setattr(probe, "cached", lambda cfg: [view("i9a", secrets={})])
-    monkeypatch.setattr(probe, "probe_all", lambda cfg, secrets=None: calls.append(secrets) or [view("i9a", secrets={"X": "env"})])
+    monkeypatch.setattr(probe, "probe_all", lambda cfg, secrets=None, **kw: calls.append(secrets) or [view("i9a", secrets={"X": "env"})])
     views, _ = cli._views(config.load(), False, ["X"])
     assert calls == [["X"]] and views[0]["secrets"] == {"X": "env"}
     calls.clear()

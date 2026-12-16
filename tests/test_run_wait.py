@@ -97,15 +97,34 @@ def test_lost_lane(worker, tmp_path, monkeypatch, capsys):
     assert "lost on w1" in capsys.readouterr().err
 
 
-def test_nothing_fits(worker, tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "_decide", lambda *a: Decision(None, "no host fits", [], {"w1": "on battery"}))
-    assert _run(_job(tmp_path, worker, "true")) == wait.NOTHING_FITS
+def test_nothing_fits_remote_only(worker, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_decide", lambda *a, **k: Decision(None, "no host fits", [], {"w1": "on battery"}))
+    assert _run("--remote-only", _job(tmp_path, worker, "true")) == wait.NOTHING_FITS
     assert "not w1: on battery" in capsys.readouterr().err
     assert lanes.all_leases() == []
 
 
+def test_nothing_fits_runs_here(worker, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_decide", lambda *a, **k: Decision(None, "no host fits", [], {"w1": "unreachable (timeout)"}))
+    assert _run(_job(tmp_path, worker, 'echo "local=$FLEET_LOCAL cpus=$FLEET_CPUS"; exit 6')) == 6
+    out, err = capsys.readouterr()
+    assert out == "local=1 cpus=1\n"
+    assert err.strip().splitlines() == ["fleet: no worker reachable; running here instead"]
+    assert lanes.all_leases() == []
+
+
+def test_agent_and_container_jobs_never_fall_back(worker, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_decide", lambda *a, **k: Decision(None, "no host fits", [], {"w1": "on battery"}))
+    job = _job(tmp_path, worker, 'echo ran > ran.txt')
+    with open(job, "a") as f:
+        f.write('[needs]\nimage = "alpine"\n')
+    assert _run(job) == wait.NOTHING_FITS
+    assert "not running it here: a container job" in capsys.readouterr().err
+    assert not (worker / "ran.txt").exists()
+
+
 def test_stays_local_runs_here(worker, tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "_decide", lambda *a: Decision("local", "estimated 1 min"))
+    monkeypatch.setattr(cli, "_decide", lambda *a, **k: Decision("local", "estimated 1 min"))
     job = _job(tmp_path, worker, 'echo "local=$FLEET_LOCAL" > ran.txt; echo out; exit 5')
     assert _run(job) == 5
     out, err = capsys.readouterr()

@@ -24,6 +24,9 @@ from pathlib import Path
 
 from . import config, events, lanes, remote
 
+# CPU threads an exec holds on its worker unless --cpus says otherwise: test suites and builds use
+# several. Placement counts them against the worker's hardware threads; the command sees $FLEET_CPUS.
+DEFAULT_EXEC_CPUS = 4
 DOCKER_RE = re.compile(r"(?<![\w-])(docker|docker-compose|compose|buildx)(?![\w-])")
 _IDENTITY = {
     "GIT_AUTHOR_NAME": "fleet exec", "GIT_AUTHOR_EMAIL": "fleet-exec@localhost",
@@ -126,11 +129,13 @@ def subdir(repo: str, cwd: str) -> str:
     return "" if str(rel) == "." else rel.as_posix()
 
 
-def build_job(argv: list[str], cwd: str | None = None, secrets: list[str] | None = None) -> dict:
+def build_job(argv: list[str], cwd: str | None = None, secrets: list[str] | None = None,
+              cpus: int | None = None) -> dict:
     """The in-memory job for `fleet exec`: title and command from argv, needs guessed from it.
 
     est_min is left unset on purpose: place() keeps a job local only when est_min is set and
-    under the threshold, so an exec always goes to a worker unless none fits.
+    under the threshold, so an exec always goes to a worker unless none fits. `local` is how it
+    runs here when no worker can take it: the command as typed, in your directory.
     """
     cwd = cwd or os.getcwd()
     repo, _ = lanes.repo_info(cwd)
@@ -138,7 +143,9 @@ def build_job(argv: list[str], cwd: str | None = None, secrets: list[str] | None
     rel = subdir(repo, cwd)
     run = f"cd {shlex.quote(rel)} && {command}" if rel else command
     title = " ".join(command.split())
-    needs: dict = {"docker": needs_docker(command)}
+    if cpus is not None and (isinstance(cpus, bool) or not isinstance(cpus, int) or cpus < 1):
+        raise ValueError(f"--cpus must be a whole number of at least 1, not {cpus!r}")
+    needs: dict = {"docker": needs_docker(command), "cpus": cpus or DEFAULT_EXEC_CPUS}
     if secrets:
         needs["secrets"] = config.check_secret_names(list(dict.fromkeys(secrets)), "--secret")
     return {
@@ -147,6 +154,7 @@ def build_job(argv: list[str], cwd: str | None = None, secrets: list[str] | None
         "command": run,
         "exec_command": command,
         "needs": needs,
+        "local": {"cwd": os.path.realpath(cwd), "command": command},
     }
 
 

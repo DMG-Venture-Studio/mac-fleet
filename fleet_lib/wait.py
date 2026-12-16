@@ -8,6 +8,7 @@ out of the range jobs normally use (see EXIT below and the README).
 
 from __future__ import annotations
 
+import codecs
 import os
 import re
 import shlex
@@ -37,6 +38,7 @@ EXIT = {
 }
 
 _CHUNK = 4_000_000  # most log bytes fetched per poll
+FIRST_POLL = 0.3  # seconds before the first status check; each wait after grows 1.6x up to --interval
 
 
 def parse_duration(text: str) -> float:
@@ -65,11 +67,44 @@ def _log_since(lease: dict, offset: int) -> bytes | None:
     return res.stdout if res.returncode == 0 else None
 
 
+_MARK = b"\x1efleet-log\x1e\n"
+
+
+def _poll(lease: dict, offset: int | None) -> tuple[str | None, bytes | None]:
+    """One SSH call per poll: the lane's status row, then its log past `offset` (skipped when None).
+
+    Returns (status, log bytes); (None, None) when the worker can't be read."""
+    lid = shlex.quote(lease["id"])
+    script = f'"$HOME/{config.LANE_BIN}" status {lid} || exit 97\n'
+    if offset is not None:
+        script += (f"printf '\\036fleet-log\\036\\n'\n"
+                   f'f="$HOME/.fleet/lanes/"{lid}/log; [ -f "$f" ] || exit 0; tail -c +{offset + 1} "$f" | head -c {_CHUNK}\n')
+    try:
+        res = remote.run_script(lease["host"], script, timeout=30)
+    except (subprocess.TimeoutExpired, OSError):
+        return None, None
+    if res.returncode != 0:
+        return None, None
+    out = res.stdout or b""
+    if offset is None:
+        return out.decode(errors="replace"), None
+    status, mark, data = out.partition(_MARK)
+    return status.decode(errors="replace"), (data if mark else b"")
+
+
 class _Stream:
     """Copies new lane output to `sink`, whole lines only, so a poll never splits a line or a character."""
 
     def __init__(self, sink):
         self.sink, self.offset, self.pending = sink, 0, b""
+
+    def feed(self, data: bytes, final: bool = False) -> None:
+        self.offset += len(data)
+        self.pending += data
+        cut = len(self.pending) if final else self.pending.rfind(b"\n") + 1
+        if cut:
+            self.sink(self.pending[:cut].decode(errors="replace"))
+        self.pending = self.pending[cut:]
 
     def pull(self, lease: dict, final: bool = False) -> bool:
         if not self.sink:
@@ -78,12 +113,7 @@ class _Stream:
             data = _log_since(lease, self.offset)
             if data is None:
                 return False
-            self.offset += len(data)
-            self.pending += data
-            cut = len(self.pending) if final else self.pending.rfind(b"\n") + 1
-            if cut:
-                self.sink(self.pending[:cut].decode(errors="replace"))
-            self.pending = self.pending[cut:]
+            self.feed(data, final)
             if len(data) < _CHUNK:
                 return True
 
@@ -101,17 +131,33 @@ def follow(cfg: config.Config, lane_id: str, sink=None, note=None, timeout: floa
     """
     note = note or (lambda s: None)
     stream = _Stream(sink)
+    complete = False
     deadline = time.time() + timeout if timeout else None
     try:
+        # Poll quickly at first (short commands finish in a second or two), then back off to `interval`.
+        delay = min(FIRST_POLL, interval)
         while True:
-            lanes.reconcile(cfg)
             lease = lanes.get(lane_id)
             if lease["state"] not in lanes.ACTIVE:
                 break
-            stream.pull(lease)
+            # Status and new output in one SSH call; only this lane is reconciled.
+            status, data = _poll(lease, stream.offset if sink else None)
+            lanes.reconcile_one(cfg, lane_id, status)
+            if data:
+                stream.feed(data)
+                if len(data) >= _CHUNK:
+                    stream.pull(lease)
+            lease = lanes.get(lane_id)
+            if lease["state"] not in lanes.ACTIVE:
+                # The status said it ended before the log was read, so the log we got is the whole of it.
+                # (done/failed are written after the command's output is flushed; a stop isn't.)
+                complete = (sink is not None and lease["state"] in ("done", "failed") and status is not None
+                            and data is not None and len(data) < _CHUNK)
+                break
             if deadline and time.time() >= deadline:
                 return {"state": "timeout", "exit": TIMEOUT, "lane": lease, "log": None}
-            time.sleep(interval)
+            time.sleep(delay)
+            delay = min(interval, delay * 1.6)
     except KeyboardInterrupt:
         note(f"interrupted; stopping lane {lane_id} on {lanes.get(lane_id)['host']}")
         # A second Ctrl-C while stopping shouldn't leave the lane running unseen.
@@ -127,7 +173,9 @@ def follow(cfg: config.Config, lane_id: str, sink=None, note=None, timeout: floa
         return {"state": "interrupted", "exit": INTERRUPTED, "lane": lease, "log": _log_path(lease)}
 
     # The lane ended: print what's left. If the worker is gone, fall back to the copy saved locally.
-    if not stream.pull(lease, final=True) and sink:
+    if complete:
+        stream.feed(b"", final=True)
+    elif not stream.pull(lease, final=True) and sink:
         local = local_log_path(lane_id)
         if local.exists():
             raw = local.read_bytes()
@@ -145,19 +193,37 @@ def _log_path(lease: dict) -> str | None:
     return p if Path(p).exists() else None
 
 
-def run_local(job: dict, out=sys.stdout) -> int:
-    """Run a job's command here, in its repo, the way a lane would (login shell, repo root)."""
+# What a lane's login shell runs before the command (worker/lane does the same): ~/.local/bin ahead of
+# MacPorts and Homebrew, and under zsh, sh rules (unquoted $var word-splits, a glob that matches
+# nothing stays literal) so a command written for sh or bash means the same thing here.
+SHELL_PRELUDE = ('if [ -d "$HOME/.local/bin" ]; then PATH="$HOME/.local/bin:$PATH"; export PATH; fi; '
+                 'if [ -n "${ZSH_VERSION:-}" ]; then emulate sh; fi; ')
+
+
+def login_shell() -> str:
+    return "/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/bash"
+
+
+def run_local(job: dict, out=sys.stdout, cwd: str | None = None, command: str | None = None) -> int:
+    """Run a job's command here the way a lane would (login shell, sh word-splitting, FLEET_* set).
+
+    By default in the job's repo root with its `command`; `fleet exec` passes your directory and
+    the command as you typed it."""
     repo, _ = lanes.repo_info(job.get("repo"))
-    env = {**os.environ, "FLEET_LOCAL": "1", "FLEET_WORKTREE": repo}
+    cpus = lanes.lease_cpus(job)
+    env = {**os.environ, "FLEET_LOCAL": "1", "FLEET_WORKTREE": repo, "FLEET_CPUS": str(min(cpus, os.cpu_count() or cpus))}
     if job.get("brief"):
         env["FLEET_BRIEF"] = job["brief"]
-    sh = "/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/bash"
-    proc = subprocess.Popen([sh, "-lc", f"cd {shlex.quote(repo)} && {job['command']}"], env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    line = f"{SHELL_PRELUDE}cd {shlex.quote(cwd or repo)} && {command or job['command']}"
+    proc = subprocess.Popen([login_shell(), "-lc", line], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    decode = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
     try:
-        for line in iter(proc.stdout.readline, b""):
-            out.write(line.decode(errors="replace"))
+        while True:
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            out.write(decode(chunk, final=not chunk))
             out.flush()
+            if not chunk:
+                break
         return proc.wait()
     except KeyboardInterrupt:
         proc.wait()  # the child got the same Ctrl-C from the terminal

@@ -9,6 +9,8 @@ the lease, the lane is marked lost and the caller decides what to do next.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import io
 import json
 import os
@@ -27,12 +29,24 @@ from pathlib import Path
 from . import config, events, logs, remote
 from .place import AGENT_FLAG_KEYS, BYPASS_RE, Agent
 
-ACTIVE = {"dispatched", "starting", "running"}
+# "reserved": placement picked a host and the hand-off is under way; nothing runs on the worker yet.
+# It counts against the host like a running lane, so parallel `fleet exec`s spread out.
+ACTIVE = {"reserved", "dispatched", "starting", "running"}
 TERMINAL = {"done", "failed", "stopped", "lost"}
+RESERVE_MAX_S = 1800  # a reservation older than this is a leftover, whatever its process
 
 
 class LaneError(Exception):
     pass
+
+
+class HandoffError(LaneError):
+    """Dispatch failed. `started` says whether the command may be running on the worker:
+    False (it certainly isn't: safe to run it elsewhere) or None (unknown: never run it twice)."""
+
+    def __init__(self, msg: str, started: bool | None = False):
+        super().__init__(msg)
+        self.started = started
 
 
 # ---------- job spec ----------
@@ -131,19 +145,104 @@ def save(lease: dict) -> None:
     tmp.replace(_path(lease["id"]))
 
 
+@contextlib.contextmanager
+def lock():
+    """One driver-wide lock for read-decide-write on leases: placement + reservation, and state changes.
+
+    Held only for local file work, never across an SSH call."""
+    config.LANES.mkdir(parents=True, exist_ok=True)
+    with open(config.LANES / ".lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _stale_reservation(lease: dict) -> bool:
+    return lease.get("state") == "reserved" and (
+        not _pid_alive(lease.get("pid")) or time.time() - lease.get("created_ts", 0) > RESERVE_MAX_S)
+
+
 def all_leases() -> list[dict]:
     if not config.LANES.exists():
         return []
-    return sorted((json.loads(p.read_text()) for p in config.LANES.glob("*.json")), key=lambda x: x["created_ts"])
+    out = []
+    for p in config.LANES.glob("*.json"):
+        try:
+            lease = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue  # removed or being replaced under us
+        if _stale_reservation(lease):
+            p.unlink(missing_ok=True)  # its `fleet exec` died before the hand-off finished
+            continue
+        out.append(lease)
+    return sorted(out, key=lambda x: x["created_ts"])
 
 
 def pending_by_host(since_ts: float) -> dict[str, int]:
-    """Lanes started after the last probe, which that probe couldn't have counted."""
+    """Lanes started (or reserved) after the last probe, which that probe couldn't have counted."""
     out: dict[str, int] = {}
     for lease in all_leases():
         if lease["state"] in ACTIVE and lease["created_ts"] > since_ts:
             out[lease["host"]] = out.get(lease["host"], 0) + 1
     return out
+
+
+def lease_cpus(lease: dict) -> int:
+    try:
+        return max(1, int((lease.get("needs") or {}).get("cpus") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def cpus_by_host() -> dict[str, int]:
+    """CPU threads this driver's active (and reserved) lanes asked for, per host."""
+    out: dict[str, int] = {}
+    for lease in all_leases():
+        if lease["state"] in ACTIVE:
+            out[lease["host"]] = out.get(lease["host"], 0) + lease_cpus(lease)
+    return out
+
+
+def reserve(job: dict, host: str, reason: str, lane_id: str) -> dict:
+    """Hold a slot on `host` for this process's coming hand-off. Call under lock(), right after place()."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", lane_id):
+        raise LaneError(f"bad lane id {lane_id!r}")
+    if _path(lane_id).exists():
+        raise LaneError(f"lane {lane_id} already exists")
+    now = time.time()
+    lease = {
+        "id": lane_id, "title": job.get("title") or job["command"][:60], "host": host, "state": "reserved",
+        "created": events.now_iso(), "created_ts": now, "lease_until": now + RESERVE_MAX_S, "pid": os.getpid(),
+        "repo_path": job.get("repo"), "repo_name": None, "base_sha": None, "branch": job.get("branch") or f"lane/{lane_id}",
+        "command": job["command"], "brief": bool(job.get("brief")), "agent": job.get("agent"),
+        "needs": job.get("needs", {}), "placement": reason, "dirty_at_dispatch": False,
+        "touches": job.get("touches") or [], "proposal_id": job.get("proposal_id"),
+    }
+    save(lease)
+    return lease
+
+
+def release(lane_id: str) -> None:
+    """Drop this process's reservation if the hand-off never turned it into a lane."""
+    with lock():
+        try:
+            lease = get(lane_id)
+        except LaneError:
+            return
+        if lease.get("state") == "reserved" and lease.get("pid") == os.getpid():
+            _path(lane_id).unlink(missing_ok=True)
 
 
 # ---------- git helpers (driver side) ----------
@@ -215,7 +314,7 @@ def container_command(command: str, image: str, secret_names: list[str] | None =
     q = shlex.quote
     return "\n".join([
         f"# fleet: runs inside {image}. Your command: {command.splitlines()[0][:200] if command.strip() else ''}",
-        'set -- docker run --rm --init -v "$FLEET_WORKTREE:/work" -w /work -e FLEET_LANE -e FLEET_WORKTREE=/work'
+        'set -- docker run --rm --init -v "$FLEET_WORKTREE:/work" -w /work -e FLEET_LANE -e FLEET_CPUS -e FLEET_WORKTREE=/work'
         + "".join(f" -e {n}" for n in config.check_secret_names(secret_names, "needs.secrets")),
         'if [ -n "${FLEET_BRIEF:-}" ]; then',
         '  set -- "$@" -v "$(dirname "$FLEET_BRIEF"):/fleet:ro" -e FLEET_BRIEF=/fleet/BRIEF.md',
@@ -265,7 +364,9 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
     if not re.fullmatch(r"[A-Za-z0-9._-]+", lane_id):
         raise LaneError(f"bad lane id {lane_id!r}")
     if _path(lane_id).exists():
-        raise LaneError(f"lane {lane_id} already exists")
+        mine = get(lane_id)
+        if not (mine.get("state") == "reserved" and mine.get("pid") == os.getpid()):
+            raise LaneError(f"lane {lane_id} already exists")
     repo, name = repo_info(job.get("repo"))
     ref = job.get("ref", "HEAD")
     sha = _git(repo, "rev-parse", f"{ref}^{{commit}}")
@@ -276,14 +377,54 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
     except ValueError as e:
         raise LaneError(str(e)) from e
 
-    _check(remote.run(host, [config.LANE_BIN, "prepare", name]), f"{host}: prepare {name}")
-    hand_off(repo, name, host, sha, f"refs/fleet/base/{lane_id}")
-    _check(
-        remote.run(host, [config.LANE_BIN, "start", lane_id, name, f"refs/fleet/base/{lane_id}", branch],
-                   stdin=_payload(lane_command(job, secret_names), job.get("brief"), secret_names, cfg)),
-        f"{host}: start lane",
-    )
-    now = time.time()
+    # FLEET_CPUS goes in cmd.sh itself, so it reaches the command whatever version the worker's runner is.
+    cmd = f"export FLEET_CPUS={lease_cpus(job)}\n{lane_command(job, secret_names)}"
+    payload = _payload(cmd, job.get("brief"), secret_names, cfg)
+
+    try:
+        _check(remote.run(host, [config.LANE_BIN, "prepare", name]), f"{host}: prepare {name}")
+        hand_off(repo, name, host, sha, f"refs/fleet/base/{lane_id}")
+    except (LaneError, subprocess.TimeoutExpired, OSError) as e:
+        raise HandoffError(str(e) if not isinstance(e, subprocess.TimeoutExpired) else f"{host}: no answer",
+                           started=False) from e
+    started_ts = time.time()
+    try:
+        _check(remote.run(host, [config.LANE_BIN, "start", lane_id, name, f"refs/fleet/base/{lane_id}", branch],
+                          stdin=payload), f"{host}: start lane")
+        start_error = None
+    except (LaneError, subprocess.TimeoutExpired, OSError) as e:
+        start_error = str(e) if not isinstance(e, subprocess.TimeoutExpired) else f"{host}: start lane: no answer"
+    if start_error and not _not_started(host, lane_id):
+        # The start may have reached the worker. Track it as a lane (reconcile finds it or marks it lost)
+        # and never run the command anywhere else.
+        _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirty, started_ts)
+        raise HandoffError(f"{start_error}; lane {lane_id} may have started on {host}", started=None)
+    if start_error:
+        raise HandoffError(start_error, started=False)
+    return _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirty, started_ts, emit=True)
+
+
+def _not_started(host: str, lane_id: str) -> bool:
+    """True only if the worker answers and says the lane isn't there (or never got a session)."""
+    try:
+        res = remote.run(host, [config.LANE_BIN, "status", lane_id], timeout=15)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    if res.returncode != 0:
+        return False
+    row = _parse_status(res.stdout.decode(errors="replace")).get(lane_id)
+    if row is None:
+        return True
+    if row["state"] == "dead" and not row["started"]:  # no session ever ran it
+        try:
+            remote.run(host, [config.LANE_BIN, "clean", lane_id], timeout=15)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return True
+    return False
+
+
+def _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirty, now, emit=False) -> dict:
     lease = {
         "id": lane_id,
         "title": job.get("title") or job["command"][:60],
@@ -306,7 +447,8 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
         "proposal_id": job.get("proposal_id"),
     }
     save(lease)
-    events.emit(cfg, "lane.dispatched", lease, f"lane {lane_id} → {host}: {lease['title']}")
+    if emit:
+        events.emit(cfg, "lane.dispatched", lease, f"lane {lane_id} → {host}: {lease['title']}")
     return lease
 
 
@@ -320,18 +462,22 @@ def _parse_status(text: str) -> dict[str, dict]:
     return rows
 
 
-def _transition(cfg: config.Config, lease: dict, state: str, note: str = "") -> dict:
+def _set_state(lease: dict, state: str, note: str = "") -> str:
+    """Save the lease in its new state; returns the event's text."""
     lease["state"] = state
     rc = f" rc={lease['rc']}" if lease.get("rc") not in (None, "") else ""
-    text = f"lane {lease['id']} {state} on {lease['host']}{rc}: {lease['title']}" + (f" ({note})" if note else "")
     save(lease)
+    return f"lane {lease['id']} {state} on {lease['host']}{rc}: {lease['title']}" + (f" ({note})" if note else "")
+
+
+def _transition(cfg: config.Config, lease: dict, state: str, note: str = "") -> dict:
+    text = _set_state(lease, state, note)
     return events.emit(cfg, f"lane.{state}", lease, text)
 
 
 def reconcile(cfg: config.Config) -> list[dict]:
     """Ask each host about its active lanes, renew leases, emit an event per state change."""
-    changes: list[dict] = []
-    active = [lease for lease in all_leases() if lease["state"] in ACTIVE]
+    active = [lease for lease in all_leases() if lease["state"] in ACTIVE and lease["state"] != "reserved"]
     by_host: dict[str, list[dict]] = {}
     for lease in active:
         by_host.setdefault(lease["host"], []).append(lease)
@@ -342,41 +488,74 @@ def reconcile(cfg: config.Config) -> list[dict]:
         except subprocess.TimeoutExpired:
             return host, None
 
-    now = time.time()
+    changes: list[dict] = []
     for host, res in remote.parallel(ask, by_host):
-        if res is None or res.returncode != 0:
-            for lease in by_host[host]:
-                if now > lease["lease_until"]:
-                    changes.append(_transition(cfg, lease, "lost", f"{host} unreachable past the lease"))
-            continue
-        rows = _parse_status(res.stdout.decode(errors="replace"))
-        for lease in by_host[host]:
-            row = rows.get(lease["id"])
-            if not row:
-                changes.append(_transition(cfg, lease, "lost", "lane missing on host"))
-                continue
-            lease.update(rc=row["rc"], started=row["started"], ended=row["ended"])
-            lease["lease_until"] = now + cfg.lease_ttl_min * 60
-            state = "lost" if row["state"] == "dead" else row["state"]
-            if state != lease["state"]:
-                if state in ("done", "failed", "stopped"):
-                    _pull_log(lease)
-                note = "session ended without a result (reboot or crash?)" if row["state"] == "dead" else ""
-                changes.append(_transition(cfg, lease, state, note))
-            else:
-                save(lease)
+        text = res.stdout.decode(errors="replace") if res is not None and res.returncode == 0 else None
+        changes += apply_status(cfg, host, by_host[host], text)
     return changes
 
 
-def _pull_log(lease: dict) -> None:
+def apply_status(cfg: config.Config, host: str, leases: list[dict], status: str | None) -> list[dict]:
+    """Bring these leases in line with `lane status` output from their host (None: the host didn't answer).
+
+    Each change is re-checked against the lease on disk under lock(), so a `fleet run --wait` and the
+    background watcher reconciling the same lane emit its events once, not twice."""
+    moved: list[tuple[dict, str, str]] = []
+    now = time.time()
+    rows = _parse_status(status) if status is not None else None
+    for lease in leases:
+        if rows is None:
+            new, note, update = ("lost", f"{host} unreachable past the lease", {}) if now > lease["lease_until"] else (None, "", {})
+        else:
+            row = rows.get(lease["id"])
+            if not row:
+                new, note, update = "lost", "lane missing on host", {}
+            else:
+                update = {"rc": row["rc"], "started": row["started"], "ended": row["ended"],
+                          "lease_until": now + cfg.lease_ttl_min * 60}
+                new = "lost" if row["state"] == "dead" else row["state"]
+                note = "session ended without a result (reboot or crash?)" if row["state"] == "dead" else ""
+        log = None
+        if new in ("done", "failed", "stopped") and new != lease["state"]:
+            log = _pull_log(lease)  # an SSH call: before taking the lock
+        with lock():
+            try:
+                cur = get(lease["id"])
+            except LaneError:
+                continue  # cleaned up meanwhile
+            if cur["state"] not in ACTIVE or cur["state"] == "reserved":
+                continue  # someone else already moved it on
+            cur.update(update)
+            if log:
+                cur["log"] = log
+            lease.clear()
+            lease.update(cur)
+            if new and new != cur["state"]:
+                moved.append((cur, new, _set_state(cur, new, note)))
+                lease.update(cur)
+            elif update:
+                save(cur)
+    # Notifiers run after the lock is released: one may well call `fleet` itself.
+    return [events.emit(cfg, f"lane.{state}", cur, text) for cur, state, text in moved]
+
+
+def reconcile_one(cfg: config.Config, lane_id: str, status: str | None) -> list[dict]:
+    """reconcile() for one lane, from a status line already fetched (wait.follow's combined poll)."""
+    lease = get(lane_id)
+    if lease["state"] not in ACTIVE or lease["state"] == "reserved":
+        return []
+    return apply_status(cfg, lease["host"], [lease], status)
+
+
+def _pull_log(lease: dict) -> str | None:
     """Keep a local copy of the lane's output so doctor can read it later, even if the worker is gone."""
     try:
         res = remote.run(lease["host"], [config.LANE_BIN, "log", lease["id"], "100000"], timeout=30)
         if res.returncode == 0:
-            path = logs.save_lane_log(lease["id"], res.stdout.decode(errors="replace"))
-            lease["log"] = str(path)
+            return str(logs.save_lane_log(lease["id"], res.stdout.decode(errors="replace")))
     except subprocess.TimeoutExpired:
         pass
+    return None
 
 
 def collect(cfg: config.Config, lane_id: str, clean: bool = False) -> dict:

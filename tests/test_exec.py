@@ -120,7 +120,8 @@ def test_job_runs_in_your_subdir_and_always_offloads(worker, monkeypatch):
     (worker / "pkg").mkdir()
     monkeypatch.chdir(worker / "pkg")
     job = exec_.build_job(["--", "docker compose up"])
-    assert job["command"] == "cd pkg && docker compose up" and job["needs"] == {"docker": True}
+    assert job["command"] == "cd pkg && docker compose up" and job["needs"] == {"docker": True, "cpus": exec_.DEFAULT_EXEC_CPUS}
+    assert job["local"] == {"cwd": str((worker / "pkg").resolve()), "command": "docker compose up"}
     assert job["title"] == "docker compose up" and job["repo"] == git(worker, "rev-parse", "--show-toplevel").strip()
     d = place(Needs.from_dict(job["needs"]), [view("w1")], local_below_min=1e9)
     assert d.host == "w1"  # no est_min, so never "stay local"
@@ -217,18 +218,23 @@ def test_exec_placement(worker, monkeypatch, capsys):
     (worker / "a.txt").write_text("dirty\n")
     seen = []
 
-    def decide(cfg, job, fresh):
-        seen.append(job)
+    def decide(cfg, job, fresh, reserve=None, fast=False):
+        seen.append((job, fast))
         return Decision(None, "no host fits", [], {"w1": "on battery"})
 
     monkeypatch.setattr(cli, "_decide", decide)
     before = _state(worker)
-    assert _exec("--", "docker build .") == wait.NOTHING_FITS
-    assert seen[0]["needs"] == {"docker": True} and lanes.all_leases() == []
+    assert _exec("--remote-only", "--", "docker build .") == wait.NOTHING_FITS
+    assert seen[0][0]["needs"] == {"docker": True, "cpus": 4} and seen[0][1] and lanes.all_leases() == []
     assert _state(worker) == before  # no snapshot when nothing was sent
-    assert _exec("--local-ok", "--", 'cat a.txt; echo "local=$FLEET_LOCAL"; exit 4') == 4
-    out, err = capsys.readouterr()
-    assert out == "dirty\nlocal=1\n" and "--local-ok, so running here" in err
+    capsys.readouterr()
+    # By default it runs here instead, and --local-ok (the old opt-in) still parses.
+    for flags in ([], ["--local-ok"]):
+        assert _exec(*flags, "--", 'cat a.txt; echo "local=$FLEET_LOCAL"; exit 4') == 4
+        out, err = capsys.readouterr()
+        assert out == "dirty\nlocal=1\n"
+        assert err == "fleet: no worker fits (w1: on battery); running here instead\n"
+    assert _state(worker) == before and lanes.all_leases() == []
 
 
 def test_exec_dispatch_errors(worker, tmp_path, monkeypatch, capsys):

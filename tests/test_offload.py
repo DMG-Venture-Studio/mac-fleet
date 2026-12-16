@@ -417,7 +417,7 @@ def test_container_lane_runs_the_command_in_the_image(worker, tmp_path, monkeypa
     log = lanes.lane_log("c1")
     assert done["state"] == "done", log
     args = (home / "docker-args").read_text()
-    assert args.startswith("run --rm --init -v ") and ":/work -w /work -e FLEET_LANE -e FLEET_WORKTREE=/work" in args
+    assert args.startswith("run --rm --init -v ") and ":/work -w /work -e FLEET_LANE -e FLEET_CPUS -e FLEET_WORKTREE=/work" in args
     assert ":/fleet:ro -e FLEET_BRIEF=/fleet/BRIEF.md python:3.12-slim sh -c" in args and "image=python:3.12-slim" in args
     assert "it's in /work" in log
     lanes.collect(cfg, "c1", clean=True)  # the runner committed what the container left in the mounted worktree

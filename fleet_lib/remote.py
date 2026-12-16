@@ -38,7 +38,7 @@ def run(host: str, argv: list[str], stdin: bytes | None = None, timeout: float =
     )
 
 
-def run_script(host: str, script: str, timeout: float = 20) -> subprocess.CompletedProcess:
+def run_script(host: str, script: str, timeout: float = 20, connect_timeout: int = 6) -> subprocess.CompletedProcess:
     """Pipe a POSIX sh script to the host. No quoting games."""
     if _local():
         home = fake_home(host)
@@ -47,7 +47,7 @@ def run_script(host: str, script: str, timeout: float = 20) -> subprocess.Comple
             cwd=home, env={**os.environ, "HOME": str(home)},
         )
     return subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", host, "sh -s"],
+        ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={connect_timeout}", host, "sh -s"],
         input=script.encode(), capture_output=True, timeout=timeout,
     )
 
