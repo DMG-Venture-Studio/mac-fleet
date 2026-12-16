@@ -333,3 +333,18 @@ def test_filevault_and_claude_findings_carry_steps(monkeypatch):
     f = doctor.agent_auth_finding("i9a", {"claude": "present", "logged_in": "false", "env_token": False, "cred_file": False})
     assert f.step == "claude_token"
     assert sp.parse_reboot(fv)["filevault"] is True
+
+
+def test_token_accepted_on_one_enter(monkeypatch):
+    token = "sk-ant-oat01-" + "a" * 95
+    feed(monkeypatch, [token])  # no empty line follows: one Enter must be enough
+    monkeypatch.setattr(update, "stdin_pending", lambda wait=0.3: False)
+    assert update.read_token() == token
+
+
+def test_wrapped_token_keeps_reading_while_paste_is_pending(monkeypatch):
+    token = "sk-ant-oat01-" + "b" * 95
+    feed(monkeypatch, [token[:60], token[60:], ""])
+    pending = iter([True, False])
+    monkeypatch.setattr(update, "stdin_pending", lambda wait=0.3: next(pending))
+    assert update.read_token() == token

@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -253,8 +254,8 @@ def clean_token(raw: str) -> str:
 
 def read_token() -> str:
     """Read a pasted token visibly (it is already on screen above) across as many lines as the paste
-    spans: a wrapped token arrives as several lines, so read until an empty line."""
-    print("  Paste the token, then press Enter on an empty line (just Enter to skip):")
+    spans: a wrapped token arrives as several lines, so read until the paste is complete or an empty line."""
+    print("  Paste the token and press Enter (just Enter to skip):")
     lines: list[str] = []
     while True:
         try:
@@ -264,7 +265,23 @@ def read_token() -> str:
         if not line.strip():
             break
         lines.append(line)
+        # One Enter is enough once the paste is complete: stop when what we have looks like a
+        # whole token and the rest of a wrapped paste isn't still waiting to be read.
+        if looks_complete(clean_token("".join(lines))) and not stdin_pending():
+            break
     return clean_token("".join(lines))
+
+
+def looks_complete(token: str) -> bool:
+    return token.startswith("sk-ant-") and len(token) >= 90 and bool(TOKEN_RE.fullmatch(token))
+
+
+def stdin_pending(wait: float = 0.3) -> bool:
+    """Whether more pasted input is already waiting on the terminal (the next lines of a wrapped paste)."""
+    try:
+        return bool(select.select([sys.stdin], [], [], wait)[0])
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def step_claude_token(host: str) -> str:
