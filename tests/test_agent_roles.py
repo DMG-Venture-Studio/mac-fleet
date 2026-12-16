@@ -210,6 +210,20 @@ def test_roles_driver_from_config_and_cli(fleet_state, tmp_path, monkeypatch):
     assert r["driver"] == "m1" and r["workers"] == ["i9a", "i9b"] and r["other"] == ["ci"]
 
 
+def test_roles_user_paragraph(fleet_state):
+    cfg = config.load()
+    cfg.driver_name = "m1"
+    md = roles.user_paragraph(cfg)
+    assert md.startswith("## Extra compute (fleet)\n\n")
+    assert "This Mac (m1) has 2 worker Macs: i9a (14 lanes), i9b." in md
+    assert "`fleet exec -- <command>`" in md and "more than 3 minutes" in md and "one per shard" in md
+    assert "Docker and compose builds" in md and "Stay local for quick checks" in md and "`--local-ok`" in md
+    plain = roles.user_paragraph(cfg, markdown=False)
+    assert "`" not in plain and not plain.startswith("##")
+    r = roles.report(cfg, user=True)
+    assert r["scope"] == "user" and r["markdown"] == md
+
+
 def test_roles_cli_prints_and_writes_nothing(tmp_path):
     env = {**__import__("os").environ, "FLEET_STATE": str(tmp_path / "s")}
     before = sorted(p.name for p in ROOT.iterdir())
@@ -218,5 +232,8 @@ def test_roles_cli_prints_and_writes_nothing(tmp_path):
     js = json.loads(subprocess.run([sys.executable, "-m", "fleet_lib", "roles", "--json"], cwd=ROOT, capture_output=True,
                                    text=True, env=env).stdout)
     assert js["markdown"].startswith("## Machines")
+    user = subprocess.run([sys.executable, "-m", "fleet_lib", "roles", "--user"], cwd=ROOT, capture_output=True, text=True,
+                          env=env)
+    assert user.returncode == 0 and user.stdout.startswith("## Extra compute (fleet)") and "fleet exec" in user.stdout
     assert sorted(p.name for p in ROOT.iterdir()) == before
 

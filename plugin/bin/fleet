@@ -1,23 +1,36 @@
 #!/usr/bin/env bash
-# Plugin shim: finds your fleet checkout and runs its CLI.
-# The checkout records its own path in ~/.config/fleet/home each time ./fleet runs.
-home="${FLEET_HOME:-}"
-if [ -z "$home" ] && [ -f "$HOME/.config/fleet/home" ]; then home="$(cat "$HOME/.config/fleet/home")"; fi
-if [ ! -x "$home/fleet" ]; then
-  # Workers have the lane runner and a fleet- hostname, but no checkout: they never drive.
-  prefix="${FLEET_PREFIX:-fleet-}"
-  name="$(scutil --get LocalHostName 2>/dev/null || true)"
-  [ -n "$name" ] || name="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
-  lower="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
-  case "$lower" in "$prefix"*) worker=1 ;; *) worker=0 ;; esac
-  [ -x "$HOME/.fleet/bin/lane" ] && worker=1
-  if [ "$worker" = 1 ]; then
-    short="$name"
-    case "$lower" in "$prefix"*) short="${name:${#prefix}}" ;; esac
-    echo "fleet: this Mac is fleet worker ${short:-unknown}. Workers don't drive the fleet; run fleet from the driver Mac." >&2
-    exit 127
-  fi
-  echo "fleet: can't find your fleet checkout. Run ./fleet ls once from it, or set FLEET_HOME." >&2
+# Plugin entry point: Claude Code puts this folder on the session's PATH.
+# The plugin carries the CLI itself (../cli, filled in when the plugin is installed), so no
+# checkout is needed. Config and state live in a per-user home (~/.config/fleet,
+# ~/.local/share/fleet, or $FLEET_HOME). Which fleet runs:
+#   1. FLEET_HOME pointing at a mac-fleet checkout (the old meaning): that checkout.
+#   2. A checkout recorded in ~/.config/fleet/home (written by ./fleet in a checkout): that checkout,
+#      so contributors run their own code and an unmigrated checkout keeps its state.
+#   3. On a worker Mac: nothing. Workers run lanes; only the driver drives.
+#   4. Otherwise the CLI shipped with this plugin.
+is_checkout() { [ -n "$1" ] && [ -x "$1/fleet" ] && [ -d "$1/fleet_lib" ]; }
+
+if is_checkout "${FLEET_HOME:-}"; then exec "$FLEET_HOME/fleet" "$@"; fi
+recorded=""
+if [ -f "$HOME/.config/fleet/home" ]; then recorded="$(cat "$HOME/.config/fleet/home")"; fi
+if is_checkout "$recorded"; then exec "$recorded/fleet" "$@"; fi
+
+# Workers have the lane runner and a fleet- hostname. They never drive.
+prefix="${FLEET_PREFIX:-fleet-}"
+name="$(scutil --get LocalHostName 2>/dev/null || true)"
+[ -n "$name" ] || name="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
+lower="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+case "$lower" in "$prefix"*) worker=1 ;; *) worker=0 ;; esac
+[ -x "$HOME/.fleet/bin/lane" ] && worker=1
+if [ "$worker" = 1 ]; then
+  short="$name"
+  case "$lower" in "$prefix"*) short="${name:${#prefix}}" ;; esac
+  echo "fleet: this Mac is fleet worker ${short:-unknown}. Workers don't drive the fleet; run fleet from the driver Mac." >&2
   exit 127
 fi
-exec "$home/fleet" "$@"
+
+self="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+cli="$(cd "$(dirname "$self")/.." && pwd)/cli/fleet"
+if [ -x "$cli" ]; then exec "$cli" "$@"; fi
+echo "fleet: this copy of the plugin has no CLI ($cli is missing). Run /plugin update fleet@mac-fleet, or set FLEET_HOME to a mac-fleet checkout." >&2
+exit 127

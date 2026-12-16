@@ -37,28 +37,42 @@ Older Intel Macs are still useful as workers. As of December 2026, a 16-inch 201
 
 ## How do I get started?
 
-1. **On your main Mac (the driver):** install [uv](https://docs.astral.sh/uv/), [Tailscale](https://tailscale.com/download) and [OrbStack](https://orbstack.dev) (it includes the `docker` CLI), then:
-   ```sh
-   git clone https://github.com/DMG-Venture-Studio/mac-fleet ~/code/mac-fleet
-   cd ~/code/mac-fleet && ./fleet init --link
+1. **On your main Mac (the driver):** install [uv](https://docs.astral.sh/uv/), [Tailscale](https://tailscale.com/download) and [OrbStack](https://orbstack.dev) (it includes the `docker` CLI). Then, in Claude Code:
    ```
+   /plugin marketplace add DMG-Venture-Studio/mac-fleet
+   /plugin install fleet@mac-fleet
+   ```
+   The plugin carries the `fleet` CLI and puts it on every session's PATH, so there is nothing to clone. Ask Claude to "set up the fleet" (the `fleet-init` skill), or run `fleet init` yourself from a Claude Code session.
 2. **On each worker Mac,** in Terminal. It names the Mac `fleet-<name>` and installs a package manager and Tailscale: MacPorts and the base ports on Intel Macs, Homebrew on Apple Silicon. It also turns on SSH and allows passwordless `pmset`, and nothing else.
    ```sh
    curl -fsSL https://raw.githubusercontent.com/DMG-Venture-Studio/mac-fleet/main/bootstrap.sh | bash -s -- i9a
    ```
 3. **Back on the driver:** run `fleet up`. On first contact it asks for each new Mac's password once. Then run `fleet doctor`.
-4. **Tell your repos:** run `fleet roles` and paste the paragraph into each repo's `CLAUDE.md`, so every agent session knows the driver is the only seat. It only prints; it never writes into a repo.
-5. **Optional, in Claude Code:**
-   ```
-   /plugin marketplace add DMG-Venture-Studio/mac-fleet
-   /plugin install fleet@mac-fleet
-   ```
+4. **Tell your sessions:** run `fleet roles --user` and paste the paragraph into `~/.claude/CLAUDE.md`, so every session, in any repo, knows when to reach for `fleet exec` and when to stay local. Run `fleet roles` for a repo's own `CLAUDE.md`, so its sessions know the driver is the only seat. Both only print; they never write a file.
+
+**Where fleet keeps your things.** Your configuration is `~/.config/fleet/fleet.toml`, created from the defaults the first time `fleet` runs. Everything else (SSH keys for the fleet, known machines, lanes, logs, the queue) is in `~/.local/share/fleet/state`. `XDG_CONFIG_HOME` and `XDG_DATA_HOME` move them; `FLEET_HOME=<dir>` puts both in one folder (`<dir>/fleet.toml`, `<dir>/state`). Updating the plugin never touches them.
+
+**Working on mac-fleet itself (contributors).** Clone it and run the CLI from the checkout:
+```sh
+git clone https://github.com/DMG-Venture-Studio/mac-fleet ~/code/mac-fleet
+cd ~/code/mac-fleet && ./fleet init --link
+```
+`./fleet` records where the checkout is, and the plugin's `fleet` then runs the checkout's code instead of its own copy. It uses the same per-user home.
+
+**Upgrading from a checkout-only setup.** Older versions kept `state/` and `fleet.toml` in the checkout. Until you move them, a checkout that still has `state/` keeps using it (fleet says so once, and `fleet doctor` notes it). To move them:
+```sh
+fleet migrate-home --dry-run   # what would move where
+fleet migrate-home
+```
+It moves `state/` (keys keep their modes; nothing prints their contents), copies `fleet.toml` (it is tracked in git, so the checkout keeps its copy) unless you already have one, and points `~/.ssh/config.d/fleet` at the moved admin key. Running it again does nothing. It refuses while a `fleet watch` is running against the checkout, and won't merge two states.
 
 ## Where do sessions run?
 
 Only on the driver. **Workers don't host interactive sessions.** They run fleet lanes and nothing else, hold no state you'd miss if they were wiped, and nobody needs to sit at one. Agent work on a worker is a headless lane whose permissions are set in its job file (see `[agent]` below), so nothing waits for someone to approve a prompt on a Mac across the room. One-time steps that need a password or a sign-in run from the driver over `ssh -t`.
 
 `fleet roles` prints this as a short paragraph for a repo's `CLAUDE.md`, naming your driver and workers from `fleet.toml` and the known machines (`--plain` for plain text, `--json` for both). Set `driver = "m1"` under `[fleet]` to choose the driver's name; it defaults to the hostname.
+
+`fleet roles --user` prints the user-level version for `~/.claude/CLAUDE.md`: the workers are extra compute that any session can reach for with `fleet exec` (full suites, Docker builds, anything over `local_below_min` minutes, shards in parallel), and what stays local. It names the workers and their lanes from the last `fleet up`.
 
 ## Run a command on the fleet
 
@@ -388,7 +402,7 @@ It targets the cmux CLI documented for 0.64.20 and later. Run `adapters/cmux/fle
 
 `fleet doctor` runs checks and gives a fix for each finding. Add `--collect` to pull a snapshot from every worker, or `--bundle` to get a shareable tarball with no keys.
 
-Everything doctor reads is stored on the driver under `state/logs/`:
+Everything doctor reads is stored on the driver under `state/logs/` (in the state folder, `~/.local/share/fleet/state` unless you moved it):
 
 | File | Contents |
 |---|---|
@@ -517,7 +531,7 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 
 ## Security
 
-- `state/keys/` holds a private key for each machine. It lives only on the driver, and `state/` is gitignored.
+- `state/keys/` (in `~/.local/share/fleet/state`, or a not-yet-migrated checkout's `state/`) holds a private key for each machine. It lives only on the driver. A checkout's `state/` is gitignored.
 - Workers allow passwordless sudo for `/usr/bin/pmset` only. On Intel Macs, installing MacPorts packages still asks for your password.
 - On MacPorts Macs, app downloads are checked against the SHA-256 in their Homebrew cask (or the one you pin) before anything is copied. `bootstrap.sh` installs the MacPorts package only after it passes Gatekeeper.
 - Every fleet Mac trusts every other fleet Mac over SSH. `fleet rm <name>` followed by `fleet up` revokes a machine.
@@ -529,14 +543,15 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 
 ```
 bootstrap.sh            run once on each worker Mac
-fleet                   CLI entry point (uv)
-fleet.toml              packages, roles, lanes, offload thresholds, notifiers
+fleet                   CLI entry point (uv); runs from a checkout or from the plugin's copy
+fleet.toml              defaults: packages, roles, lanes, offload thresholds, notifiers (copied to ~/.config/fleet)
 fleet_lib/              init, roles, audit, probe, place, lanes, wait, exec_, queue, drain, board, top, insights,
                         engines, doctor, worker_setup, pins, logs, events
 inventory.py, deploy.py pyinfra provisioning
 worker/lane             lane runner installed on workers (bash 3.2)
 adapters/cmux/          cmux notifier
-plugin/                 Claude Code plugin: six skills + bin/fleet
+plugin/                 Claude Code plugin: six skills, bin/fleet, and cli/ (links to the CLI's files; the
+                        plugin cache replaces them with the files, so the installed plugin carries the CLI)
 .claude-plugin/         marketplace entry
 examples/               job.toml ([agent] lane) + brief.md
 llms.txt                short overview for AI tools

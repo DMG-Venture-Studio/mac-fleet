@@ -275,8 +275,12 @@ def test_exec_cleans_up_after_success_and_keeps_failures(worker, monkeypatch, ca
     monkeypatch.chdir(worker)
     assert _exec("--host", "w1", "--id", "d1", "--", "true") == 0
     assert not _lane_dir(worker, "d1").exists() and lanes.get("d1")["state"] == "collected"
+    err = capsys.readouterr().err
+    # The last word is what happened to the lane, not a branch to collect that no longer exists.
+    assert "cleaned up lane d1 on w1" in err and "fleet collect d1" not in err and "result on branch" not in err
     assert _exec("--host", "w1", "--id", "d2", "--", "exit 2") == 2
-    assert "kept lane d2" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "kept lane d2" in err and "the command failed" in err and "result on branch" not in err
     assert _lane_dir(worker, "d2").exists() and lanes.get("d2")["state"] == "failed"
     assert _exec("--host", "w1", "--id", "d3", "--keep", "--json", "--", "true") == 0
     r = json.loads(capsys.readouterr().out)

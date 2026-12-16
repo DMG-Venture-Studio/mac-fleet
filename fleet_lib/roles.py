@@ -3,6 +3,9 @@
 Agent sessions follow what they read. If nothing in a repo says the driver is the only
 seat, a session may treat a worker as a place to open another session. This prints the
 paragraph; it never writes into another repo. Paste or include it yourself.
+
+`fleet roles --user` prints the user-level version for ~/.claude/CLAUDE.md: when any session,
+in any repo, should reach for `fleet exec` and when to stay local. It never writes it either.
 """
 
 from __future__ import annotations
@@ -56,7 +59,51 @@ def paragraph(cfg: config.Config, markdown: bool = True) -> str:
     return f"## Machines\n\n{text}\n" if markdown else text + "\n"
 
 
-def report(cfg: config.Config) -> dict:
+def lane_counts() -> dict[str, int]:
+    """Lanes per machine from the last `fleet up`, where known."""
+    out: dict[str, int] = {}
+    for hp in sorted(config.HOSTS.glob("*.json")) if config.HOSTS.exists() else []:
+        try:
+            prof = json.loads(hp.read_text()).get("profile") or {}
+        except ValueError:
+            continue
+        if prof.get("lanes"):
+            out[hp.stem] = int(prof["lanes"])
+    return out
+
+
+def user_paragraph(cfg: config.Config, markdown: bool = True) -> str:
+    """For ~/.claude/CLAUDE.md: the workers are extra compute any session can reach for with `fleet exec`."""
     m = machines(cfg)
-    return {"driver": driver_name(cfg), "workers": m["workers"], "other": m["other"],
-            "markdown": paragraph(cfg, True), "plain": paragraph(cfg, False)}
+    c = (lambda s: f"`{s}`") if markdown else (lambda s: s)
+    counts = lane_counts()
+    names = [f"{n} ({counts[n]} lanes)" if n in counts else n for n in m["workers"]]
+    threshold = f"{cfg.local_below_min:g}"
+    if names:
+        who = f"{len(names)} worker Mac{'s' if len(names) != 1 else ''}: {', '.join(names)}"
+    else:
+        who = f"worker Macs (none set up yet; until {c('fleet up')} adds one, {c('fleet exec')} exits 120)"
+    lines = [
+        f"This Mac ({driver_name(cfg)}) has {who}. Treat them as extra compute: "
+        f"{c('fleet exec -- <command>')}, run from any git repo, sends the working tree as it is "
+        "(uncommitted and untracked files included), streams the output and exits with the command's status, "
+        "like running it here.",
+        f"Reach for it for full test suites and anything likely to take more than {threshold} minutes, "
+        f"Docker and compose builds (it sets {c('needs.docker')} itself), and long suites that split: "
+        f"start several {c('fleet exec')} calls in parallel, one per shard, instead of one long local run. "
+        f"Add {c('--pull')} when the command changes files you want back.",
+        f"Stay local for quick checks under {threshold} minutes, a single test you are iterating on, interactive "
+        "commands, and anything that needs this Mac's screen, Keychain or files outside the repo.",
+        f"Secrets go by name ({c('--secret NAME')}), never by value. If it exits 120 (no worker fits), "
+        f"run the command here or pass {c('--local-ok')}.",
+        "Never open a session on a worker or SSH there by hand; this Mac is the only seat.",
+    ]
+    text = " ".join(lines)
+    return f"## Extra compute (fleet)\n\n{text}\n" if markdown else text + "\n"
+
+
+def report(cfg: config.Config, user: bool = False) -> dict:
+    m = machines(cfg)
+    fn = user_paragraph if user else paragraph
+    return {"driver": driver_name(cfg), "workers": m["workers"], "other": m["other"], "scope": "user" if user else "repo",
+            "markdown": fn(cfg, True), "plain": fn(cfg, False)}

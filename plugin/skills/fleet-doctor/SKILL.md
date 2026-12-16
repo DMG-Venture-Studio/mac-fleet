@@ -11,7 +11,7 @@ description: Diagnose mac-fleet problems from checks and locally collected logs,
 
 1. **Run** `fleet doctor --json`. Add `--collect` when a specific machine or lane is misbehaving. It pulls a snapshot from each worker (lanes, tmux, disk, power, tools, the tail of failed lane logs) into `state/logs/workers/<name>.txt`.
 2. **Report** errors first, then warnings, grouped by machine. One line each: what's wrong, then the fix. Leave notes out unless they explain the user's problem.
-3. **Dig into the evidence** before guessing. Everything is local on the driver under `state/logs/`:
+3. **Dig into the evidence** before guessing. Everything is local on the driver under `state/logs/`. `state/` is `~/.local/share/fleet/state` (or wherever `fleet init --json` shows `home.state`; an old checkout that hasn't run `fleet migrate-home` keeps its own `state/`):
 
    | File | What's in it |
    |---|---|
@@ -29,7 +29,7 @@ description: Diagnose mac-fleet problems from checks and locally collected logs,
    - `fleet lanes`: reconcile lanes and restart event flow. Safe.
    - `fleet collect <id>`: recover a finished lane's branch. Safe.
    - `fleet stop <id>`: stop a stuck lane. Interrupts work, so confirm.
-   - `adapters/cmux/fleet-cmux doctor`, run from the fleet checkout: shows which cmux calls work on the user's version. Safe.
+   - `<root>/adapters/cmux/fleet-cmux doctor`, where `<root>` is the `root` from `fleet init --json` (the plugin's copy of the CLI, or a checkout): shows which cmux calls work on the user's version. Safe.
 
    Version pin and worker setup findings are fixed in the repo's committed `.fleet/worker-setup.sh` (or `fleet.toml` for packages that need root), followed by `fleet up --only <name>`, not by editing the worker's shell files over SSH. Suggest the change to the repo's own session; don't edit another repo.
 

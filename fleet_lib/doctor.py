@@ -87,8 +87,13 @@ def check_driver(cfg: config.Config) -> list[Finding]:
     elif stat.S_IMODE(config.ADMIN_KEY.stat().st_mode) & 0o077:
         out.append(Finding("error", "driver", "admin key", f"{config.ADMIN_KEY} is readable by other users",
                            f"chmod 600 {config.ADMIN_KEY}"))
-    if (config.ROOT / ".git").exists():
-        ignored = subprocess.run(["git", "-C", str(config.ROOT), "check-ignore", "-q", "state/keys/admin"]).returncode == 0
+    if config.HOME.mode == "checkout":
+        out.append(Finding("info", "driver", "fleet home", f"state and fleet.toml are still in the checkout ({config.STATE.parent}); "
+                           "the plugin's fleet won't see them without it",
+                           "`fleet migrate-home --dry-run`, then `fleet migrate-home`"))
+    if (config.ROOT / ".git").exists() and config.ROOT in config.STATE.resolve().parents:
+        rel = config.ADMIN_KEY.resolve().relative_to(config.ROOT)
+        ignored = subprocess.run(["git", "-C", str(config.ROOT), "check-ignore", "-q", str(rel)]).returncode == 0
         if not ignored:
             out.append(Finding("error", "driver", "state ignored by git", "state/ is not gitignored; private keys could be committed",
                                "Add `state/` to .gitignore"))
@@ -566,7 +571,7 @@ def bundle() -> Path:
     """Tarball of logs and state for sharing, without keys. Lane logs can contain secrets a command printed; read before sharing."""
     out = config.LOGS / f"doctor-bundle-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
     with tarfile.open(out, "w:gz") as tar:
-        for p in [config.LOGS, config.LANES, config.HOSTS, config.PROBE, config.KNOWN, config.EVENTS, config.ROOT / "fleet.toml"]:
+        for p in [config.LOGS, config.LANES, config.HOSTS, config.PROBE, config.KNOWN, config.EVENTS, config.CONFIG]:
             if p.exists():
                 tar.add(p, arcname=str(p.relative_to(config.STATE)) if config.STATE in p.parents or p == config.STATE else p.name,
                         filter=lambda ti: None if ("keys" in Path(ti.name).parts or ti.name.endswith(".tar.gz")) else ti)
