@@ -36,13 +36,19 @@ On an Intel Mac, bootstrap installs MacPorts and the base ports rather than Home
 1. Run `fleet up --plan` and show which machines it will touch.
 2. Get an explicit yes. `fleet up` installs software and changes settings on every online fleet Mac.
 3. Run `fleet up`. On first contact it asks for the worker's password in the terminal. If you have no interactive terminal, ask the user to run `fleet up` themselves.
-4. Read the report. Items under a machine are either warnings or steps only a person can do, like approving AlDente's helper, opening OrbStack once, or logging in the agent CLI on that Mac. List them for the user as a checklist.
+4. Read the report. Items under a machine are either warnings or steps only a person can do, like approving AlDente's helper or opening OrbStack once. List them for the user as a checklist. Signing in the agent CLI is done from the driver (`ssh -t <worker> claude`, then /login); `fleet doctor` checks it.
 
 Run `fleet up --only <name>` to provision one machine, or `fleet up --dry` to preview changes.
 
 ## 4. Verify
 
 Run `fleet doctor --json` and walk through the findings with the `fleet-doctor` skill. Setup is done when there are no `error` findings and every worker shows reachable.
+
+## 5. Tell each repo's sessions who does what
+
+Run `fleet roles` and show the user the paragraph. It says the driver is the only seat, workers run fleet lanes only (no interactive sessions, no unique state), and heavy work goes through the fleet. Offer to add it to the CLAUDE.md of the repo you're in. Edit a repo's CLAUDE.md only with the user's yes, and only the repo they name; `fleet roles` itself never writes files. `fleet roles --plain` drops the Markdown.
+
+Workers never host interactive sessions. If a step seems to need someone at a worker, look for a way to do it from the driver first: `ssh -t <worker> ...` for a password or a one-time sign-in, or a lane.
 
 ## Retire a machine
 

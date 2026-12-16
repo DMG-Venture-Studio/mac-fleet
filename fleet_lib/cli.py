@@ -16,6 +16,7 @@ from . import audit as audit_mod
 from . import board as board_mod
 from . import config, discover, doctor, drain, engines, events, insights, lanes, logs, mesh, probe, queue, wait
 from . import init as init_mod
+from . import roles as roles_mod
 from .config import ADMIN_KEY, HOSTS, KEYS, RETIRED, ROOT, STATE, TARGETS
 from .place import Needs, place
 
@@ -480,6 +481,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0 if r["ready"] else 1
 
 
+def cmd_roles(args: argparse.Namespace) -> int:
+    r = roles_mod.report(config.load())
+    if args.json:
+        _json(r)
+    else:
+        print(r["plain" if args.plain else "markdown"], end="")
+    return 0
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     r = audit_mod.audit(args.path, issues=args.issues, use_gh=not args.no_gh)
     cached = probe.cached(config.load(), 3600) or []
@@ -741,6 +751,9 @@ def main(argv: list[str] | None = None) -> int:
 
     it = add("init", cmd_init, "check this Mac, create the admin key, print next steps", True)
     it.add_argument("--link", action="store_true", help="symlink fleet into ~/.local/bin")
+    ro = add("roles", cmd_roles, "print a roles paragraph for a repo's CLAUDE.md: the driver is the only seat", True)
+    ro.add_argument("--plain", action="store_true", help="plain text instead of Markdown")
+    ro.add_argument("--markdown", action="store_true", help="Markdown with a heading (the default)")
     au = add("audit", cmd_audit, "find work in a repo that could run on another Mac", True)
     au.add_argument("path", nargs="?", help="repo (default: current)")
     au.add_argument("--issues", nargs="?", const=True, metavar="LABEL", help="include open GitHub issues as agent tasks")

@@ -1,18 +1,30 @@
 # fleet run examples/job.toml   (from inside the repo you want worked on)
 title = "Stream the CSV export instead of buffering it"
-
-# Any command. It runs in a fresh worktree of your repo's last commit, in a login shell.
-# $FLEET_BRIEF points at the brief below; $FLEET_LANE is the lane id.
-command = 'claude -p "$(cat "$FLEET_BRIEF")" --permission-mode acceptEdits'
-brief = "brief.md"            # optional, relative to this file
+brief = "brief.md"            # the agent's prompt, relative to this file; required with [agent]
 
 # repo = "../my-app"          # default: the git repo you run fleet from
 # ref = "main"                # default: HEAD
 # branch = "lane/csv-stream"  # default: lane/<id>
 
+# A headless agent lane. Workers never host interactive sessions, so every permission the
+# agent gets is decided here, reviewed and committed, not typed on the worker. With no
+# `command`, fleet runs:
+#   claude -p "$(cat "$FLEET_BRIEF")" --permission-mode acceptEdits --allowedTools ... --max-turns 60
+# Any other work: drop [agent] and set `command` instead (it runs in a fresh worktree of your
+# repo's last commit, in a login shell; $FLEET_BRIEF is the brief, $FLEET_LANE the lane id).
+[agent]
+cli = "claude"                                    # default; must be on the worker's PATH
+permission_mode = "acceptEdits"                   # acceptEdits | auto | dontAsk | plan | manual
+allowed_tools = ["Edit", "Write", "Bash(git *)", "Bash(make check)", "Bash(uv run pytest*)"]
+disallowed_tools = ["WebFetch"]
+max_turns = 60                                    # --max-turns: works, but hidden from `claude --help`
+# max_budget_usd = 5                              # stop once this much is spent (API billing)
+# model = "sonnet"                                # default: the worker's default model
+# allow_bypass = true                             # required for bypassPermissions; don't
+
 [needs]
 ram_gb = 6                    # free memory the job needs
-tools = ["claude"]            # binaries that must exist on the worker
+tools = []                    # binaries that must exist on the worker; [agent] adds its cli
 docker = false
 arch = "any"                  # any | x86_64 | arm64
 data = "light"                # heavy = never over a relayed (DERP) link

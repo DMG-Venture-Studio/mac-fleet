@@ -13,6 +13,7 @@ fleet top                       # live board: this Mac, workers, lanes, queue, i
 fleet collect 1215-a3f9         # fetch branch lane/1215-a3f9 into your repo
 fleet insights                  # where parallelism is being lost
 fleet doctor                    # what's wrong, and how to fix it
+fleet roles                     # a paragraph for each repo's CLAUDE.md: this Mac is the only seat
 ```
 
 ## What does mac-fleet do?
@@ -21,7 +22,7 @@ It covers these steps. Each one is a CLI command and a Claude Code skill.
 
 | Step | Command | Skill | What happens |
 |---|---|---|---|
-| Set up | `fleet init`, `fleet up` | `fleet-init` | Checks the main Mac, then provisions every worker: packages, power settings, SSH between all machines, Docker contexts, and a lane runner |
+| Set up | `fleet init`, `fleet up`, `fleet roles` | `fleet-init` | Checks the main Mac, then provisions every worker: packages, power settings, SSH between all machines, Docker contexts, and a lane runner. Prints a roles paragraph for each repo's CLAUDE.md |
 | Find work | `fleet audit` | `fleet-audit` | Inventories scripts, Makefile targets, test suites, CI jobs, Dockerfiles and open issues, then marks each as good, maybe or not offloadable, and why |
 | Orchestrate | `fleet board`, `fleet top`, `fleet propose`, `fleet approve`, `fleet drain`, `fleet insights` | `fleet-board` | Keeps one shared queue across every repo and session, starts approved work fairly as lanes free up, and finds where parallelism is lost |
 | Offload | `fleet place`, `fleet run`, `fleet collect` | `fleet-offload` | Picks the best idle Mac, runs the job there in tmux, returns the work as branch `lane/<id>` |
@@ -46,11 +47,18 @@ Older Intel Macs are still useful as workers. As of December 2026, a 16-inch 201
    curl -fsSL https://raw.githubusercontent.com/DMG-Venture-Studio/mac-fleet/main/bootstrap.sh | bash -s -- i9a
    ```
 3. **Back on the driver:** run `fleet up`. On first contact it asks for each new Mac's password once. Then run `fleet doctor`.
-4. **Optional, in Claude Code:**
+4. **Tell your repos:** run `fleet roles` and paste the paragraph into each repo's `CLAUDE.md`, so every agent session knows the driver is the only seat. It only prints; it never writes into a repo.
+5. **Optional, in Claude Code:**
    ```
    /plugin marketplace add DMG-Venture-Studio/mac-fleet
    /plugin install fleet@mac-fleet
    ```
+
+## Where do sessions run?
+
+Only on the driver. **Workers don't host interactive sessions.** They run fleet lanes and nothing else, hold no state you'd miss if they were wiped, and nobody needs to sit at one. Agent work on a worker is a headless lane whose permissions are set in its job file (see `[agent]` below), so nothing waits for someone to approve a prompt on a Mac across the room. One-time steps that need a password or a sign-in run from the driver over `ssh -t`.
+
+`fleet roles` prints this as a short paragraph for a repo's `CLAUDE.md`, naming your driver and workers from `fleet.toml` and the known machines (`--plain` for plain text, `--json` for both). Set `driver = "m1"` under `[fleet]` to choose the driver's name; it defaults to the hostname.
 
 ## How do I find out what to offload?
 
@@ -80,17 +88,37 @@ A job file says what the work needs, never which Mac runs it:
 
 ```toml
 title = "Stream CSV export"
-command = 'claude -p "$(cat "$FLEET_BRIEF")" --permission-mode acceptEdits'   # any CLI
-brief = "brief.md"
+brief = "brief.md"     # the agent's prompt
+
+[agent]                # a headless Claude lane; fleet builds the command
+permission_mode = "acceptEdits"
+allowed_tools = ["Edit", "Write", "Bash(uv run pytest*)"]
+max_turns = 60
 
 [needs]
 ram_gb = 6
-tools = ["claude"]     # only Macs that have these
 docker = false
 arch = "any"           # any | x86_64 | arm64
 data = "light"         # heavy = never over a relayed link
 est_min = 40           # short jobs stay on the driver
 ```
+
+For work that isn't an agent, drop `[agent]` and set `command = "make check"` (any CLI, run in a login shell in a fresh worktree) and list its binaries in `needs.tools`.
+
+**Headless agent lanes.** With `[agent]` and no `command`, the lane runs `claude -p "$(cat "$FLEET_BRIEF")"` plus flags from the table, each shell-quoted. The permissions are reviewed and committed with the job instead of typed on a worker.
+
+| `[agent]` key | Flag | Default |
+|---|---|---|
+| `cli` | the program | `"claude"`; added to `needs.tools` |
+| `permission_mode` | `--permission-mode` | `"acceptEdits"`; one of `acceptEdits`, `auto`, `dontAsk`, `plan`, `manual`, `bypassPermissions` |
+| `allowed_tools` | `--allowedTools` | none, e.g. `["Edit", "Bash(make check)"]` |
+| `disallowed_tools` | `--disallowedTools` | none |
+| `max_turns` | `--max-turns` | none; this flag works but is hidden from `claude --help` (2.1.348), so a future Claude Code could drop it |
+| `max_budget_usd` | `--max-budget-usd` | none |
+| `model` | `--model` | the worker's default |
+| `allow_bypass` | | `false` |
+
+A job with `[agent]` needs a `brief`. fleet refuses `bypassPermissions`, and any command containing `--dangerously-skip-permissions`, unless the job sets `allow_bypass = true` under `[agent]`. You can keep a hand-written `command` next to `[agent]` (for `cli` and `allow_bypass`), but not the flag keys, which would be ignored. The CLI must be signed in on the worker; `fleet doctor` checks that over SSH.
 
 Then:
 
@@ -250,6 +278,7 @@ Everything doctor reads is stored on the driver under `state/logs/`:
 
 It catches, among other things:
 
+- Claude Code not signed in on a worker, checked over SSH in the same login shell a lane gets (`claude auth status`; no token is read or printed), with how to sign in from the driver: `ssh -t <worker> claude`, then /login
 - an agent CLI that isn't logged in on a worker, from auth errors in lane logs
 - outdated lane runners, by hash
 - Macs that keep dropping off, from the probe history
@@ -287,6 +316,7 @@ Yes. The contract is the CLI, which outputs JSON, plus an event stream.
 | `fleet drain --json [--dry]` | what started, and why everything else waits | |
 | `fleet insights --json` | parallelism findings with evidence and suggestion | |
 | `fleet doctor --json` | findings with severity, evidence and fix | 1 if any error |
+| `fleet roles --json` | driver, workers, and the paragraph as Markdown and plain text | |
 
 Each lane event is appended to `state/events.jsonl` and sent as JSON to every command listed under `[notify]`:
 
@@ -305,7 +335,7 @@ Yes, for now: workers are found through Tailscale. When two Macs are on the same
 Yes. Placement knows each Mac's chip type, and a job can require `x86_64` or `arm64`. Intel workers build amd64 Docker images natively.
 
 **Can it run Claude Code sessions on another Mac?**
-Yes. A lane runs any command, including headless `claude -p`. The agent CLI must be logged in on the worker. `fleet doctor` flags lanes that fail with authentication errors.
+Headless ones, yes; interactive ones, no. A lane with an `[agent]` table runs `claude -p` with the permissions set in the job file, so nobody has to approve anything at the worker. Workers don't host interactive sessions. Claude Code must be signed in on the worker: `fleet doctor` checks it over SSH, and you sign in from the driver with `ssh -t <worker> claude` and /login.
 
 **Does my code leave my machines?**
 No. Code moves between your own Macs over SSH. Tailscale coordinates the connections but doesn't carry your repository.
@@ -358,13 +388,13 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 bootstrap.sh            run once on each worker Mac
 fleet                   CLI entry point (uv)
 fleet.toml              packages, roles, lanes, offload thresholds, notifiers
-fleet_lib/              init, audit, probe, place, lanes, queue, drain, board, top, insights, engines, doctor, logs, events
+fleet_lib/              init, roles, audit, probe, place, lanes, queue, drain, board, top, insights, engines, doctor, logs, events
 inventory.py, deploy.py pyinfra provisioning
 worker/lane             lane runner installed on workers (bash 3.2)
 adapters/cmux/          cmux notifier
 plugin/                 Claude Code plugin: six skills + bin/fleet
 .claude-plugin/         marketplace entry
-examples/               job.toml + brief.md
+examples/               job.toml ([agent] lane) + brief.md
 llms.txt                short overview for AI tools
 ```
 

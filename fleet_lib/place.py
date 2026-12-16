@@ -6,6 +6,7 @@ comes with one line saying why, and every rejected host says why not.
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 
 LINK_POINTS = {"lan": 10, "direct": 5, "unknown": 3, "relay": 0}
@@ -34,6 +35,63 @@ class Needs:
         if n.data not in ("light", "heavy"):
             raise ValueError(f"needs.data must be light or heavy, not {n.data!r}")
         return n
+
+
+# Claude Code's --permission-mode choices, from `claude --help` (2.1.348).
+PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan")
+BYPASS_RE = re.compile(r"--(allow-)?dangerously-skip-permissions\b|\bbypassPermissions\b")
+_NAME_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+_MODEL_RE = re.compile(r"^[A-Za-z0-9._\[\]:@/-]+$")
+# Keys that become CLI flags. With a hand-written `command` they'd be silently ignored, so they're refused.
+AGENT_FLAG_KEYS = ("permission_mode", "allowed_tools", "disallowed_tools", "max_turns", "max_budget_usd", "model")
+
+
+@dataclass
+class Agent:
+    """The [agent] table: a headless agent lane whose permissions are committed in the job file.
+
+    With no `command`, the lane command is built from these keys (see lanes.agent_command).
+    """
+
+    cli: str = "claude"
+    permission_mode: str = "acceptEdits"
+    allowed_tools: list[str] = field(default_factory=list)
+    disallowed_tools: list[str] = field(default_factory=list)
+    max_turns: int | None = None
+    max_budget_usd: float | None = None
+    model: str | None = None
+    allow_bypass: bool = False
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> "Agent":
+        if not isinstance(d, dict):
+            raise ValueError("[agent] must be a table")
+        d = dict(d)
+        known = {k: d.pop(k) for k in list(d) if k in cls.__dataclass_fields__}
+        if d:
+            raise ValueError(f"unknown [agent] keys: {', '.join(sorted(d))}")
+        a = cls(**known)
+        if not isinstance(a.cli, str) or not _NAME_RE.match(a.cli):
+            raise ValueError(f"agent.cli must be a command name on the worker's PATH, not {a.cli!r}")
+        if a.permission_mode not in PERMISSION_MODES:
+            raise ValueError(f"agent.permission_mode must be one of {', '.join(PERMISSION_MODES)}, not {a.permission_mode!r}")
+        if not isinstance(a.allow_bypass, bool):
+            raise ValueError("agent.allow_bypass must be true or false")
+        for key in ("allowed_tools", "disallowed_tools"):
+            v = getattr(a, key)
+            if not isinstance(v, list) or not all(isinstance(t, str) and t.strip() and not t.startswith("-") and "\n" not in t for t in v):
+                raise ValueError(f"agent.{key} must be a list of tool rules, e.g. [\"Edit\", \"Bash(make check)\"]")
+        if a.max_turns is not None and (isinstance(a.max_turns, bool) or not isinstance(a.max_turns, int) or a.max_turns < 1):
+            raise ValueError("agent.max_turns must be a whole number of at least 1")
+        if a.max_budget_usd is not None and (isinstance(a.max_budget_usd, bool) or not isinstance(a.max_budget_usd, (int, float))
+                                             or a.max_budget_usd <= 0):
+            raise ValueError("agent.max_budget_usd must be a positive number")
+        if a.model is not None and (not isinstance(a.model, str) or not _MODEL_RE.match(a.model)):
+            raise ValueError(f"agent.model must be a model alias or name, not {a.model!r}")
+        if a.permission_mode == "bypassPermissions" and not a.allow_bypass:
+            raise ValueError("agent.permission_mode = \"bypassPermissions\" skips every permission check; "
+                             "set allow_bypass = true in [agent] if this job really needs it")
+        return a
 
 
 @dataclass

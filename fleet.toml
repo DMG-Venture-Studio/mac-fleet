@@ -5,6 +5,8 @@
 prefix = "fleet-"
 # macOS account on the workers. Defaults to your username on the driver.
 # ssh_user = "alex"
+# What `fleet roles` calls this Mac (the driver). Defaults to its hostname.
+# driver = "m1"
 # auto: MacPorts on Intel Macs (Homebrew is Tier 3 on Intel since Sept 2026 and stops running
 # there in Sept 2027), Homebrew on Apple Silicon. Or "brew" / "macports" for every Mac, or
 # package_manager = "..." on one machine under [machines].

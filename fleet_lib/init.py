@@ -83,6 +83,7 @@ def init(link: bool = False) -> dict:
         f"On each Mac to add, in Terminal: curl -fsSL {BOOTSTRAP_URL} | bash -s -- <name>",
         "Back here: fleet up",
         "Then: fleet doctor",
+        "Then: fleet roles  (paste it into each repo's CLAUDE.md so sessions know this Mac is the only seat)",
         f"Optional, in Claude Code: /plugin marketplace add {REPO}  then  /plugin install fleet@mac-fleet",
     ]
     return report

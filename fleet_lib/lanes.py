@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -24,6 +25,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import config, events, logs, remote
+from .place import AGENT_FLAG_KEYS, BYPASS_RE, Agent
 
 ACTIVE = {"dispatched", "starting", "running"}
 TERMINAL = {"done", "failed", "stopped", "lost"}
@@ -35,16 +37,70 @@ class LaneError(Exception):
 
 # ---------- job spec ----------
 
+def agent_command(agent: Agent) -> str:
+    """The headless command for an [agent] table: the brief as the prompt, permissions as flags.
+
+    The brief is expanded on the worker ("$(cat "$FLEET_BRIEF")"); every flag value is shell-quoted.
+    """
+    flags = ["--permission-mode", agent.permission_mode]
+    if agent.allowed_tools:
+        flags += ["--allowedTools", *agent.allowed_tools]
+    if agent.disallowed_tools:
+        flags += ["--disallowedTools", *agent.disallowed_tools]
+    if agent.max_turns is not None:
+        flags += ["--max-turns", str(agent.max_turns)]
+    if agent.max_budget_usd is not None:
+        flags += ["--max-budget-usd", f"{agent.max_budget_usd:g}"]
+    if agent.model:
+        flags += ["--model", agent.model]
+    return f'{shlex.quote(agent.cli)} -p "$(cat "$FLEET_BRIEF")" {shlex.join(flags)}'
+
+
+def check_bypass(job: dict, where: str = "job") -> None:
+    """Refuse a command that skips Claude Code's permission checks unless [agent] allow_bypass = true says so."""
+    if BYPASS_RE.search(job.get("command") or "") and not (job.get("agent") or {}).get("allow_bypass") is True:
+        raise LaneError(f"{where}: the command skips every permission check (bypassPermissions / "
+                        "--dangerously-skip-permissions); add `allow_bypass = true` under [agent] if this job really needs it")
+
+
+def resolve_agent(job: dict, where: str = "job") -> dict:
+    """Validate [agent], build `command` from it when there is none, and make needs.tools include its CLI."""
+    if "agent" not in job:
+        return job
+    raw = job["agent"]
+    try:
+        agent = Agent.from_dict(raw)
+    except ValueError as e:
+        raise LaneError(f"{where}: {e}") from None
+    if not job.get("brief"):
+        raise LaneError(f"{where}: an [agent] job needs a brief; it is the agent's prompt")
+    if job.get("command"):
+        flagged = [k for k in AGENT_FLAG_KEYS if k in raw]
+        if flagged:
+            raise LaneError(f"{where}: set either `command` or [agent] {', '.join(flagged)}, not both "
+                            "(with no `command`, fleet builds it from [agent])")
+    else:
+        job["command"] = agent_command(agent)
+    job["agent"] = {**raw, "cli": agent.cli}
+    needs = job.setdefault("needs", {})
+    tools = list(needs.get("tools") or [])
+    if agent.cli not in tools:
+        needs["tools"] = tools + [agent.cli]
+    return job
+
+
 def load_job(path: str | Path) -> dict:
     p = Path(path).expanduser().resolve()
     job = tomllib.loads(p.read_text())
-    if not job.get("command"):
-        raise LaneError(f"{p}: `command` is required")
     if job.get("brief"):
         brief = (p.parent / job["brief"]).expanduser()
         if not brief.exists():
             raise LaneError(f"{p}: brief file {brief} not found")
         job["brief"] = str(brief.resolve())
+    resolve_agent(job, str(p))
+    if not job.get("command"):
+        raise LaneError(f"{p}: `command` is required (or an [agent] table, which builds it)")
+    check_bypass(job, str(p))
     if job.get("repo"):
         job["repo"] = str((p.parent / job["repo"]).expanduser().resolve())
     return job
@@ -174,6 +230,7 @@ def _check(res: subprocess.CompletedProcess, what: str) -> str:
 def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id: str | None = None) -> dict:
     if os.environ.get("FLEET_LANE"):
         raise LaneError("this is already a lane; lanes don't start lanes (hand the work back to the driver instead)")
+    check_bypass(job)  # again here: queued jobs reach dispatch without going through load_job
     lane_id = lane_id or job.get("id") or new_id()
     if not re.fullmatch(r"[A-Za-z0-9._-]+", lane_id):
         raise LaneError(f"bad lane id {lane_id!r}")
@@ -207,6 +264,7 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
         "branch": branch,
         "command": job["command"],
         "brief": bool(job.get("brief")),
+        "agent": job.get("agent"),
         "needs": job.get("needs", {}),
         "placement": reason,
         "dirty_at_dispatch": dirty,
