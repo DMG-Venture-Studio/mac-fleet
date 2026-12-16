@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import agents, config, events, exec_, lanes, probe, remote, wait
+from . import agents, config, events, exec_, lanes, out, probe, remote, wait
 from .place import Needs
 
 PLUGIN = Path(__file__).with_name("fleet_test_plugin.py")
@@ -392,7 +392,8 @@ class Shard:
 class Run:
     def __init__(self, args: argparse.Namespace, note=None):
         self.args = args
-        self.note = note or (lambda m: print(f"fleet: {m}", file=sys.stderr, flush=True))
+        self.note = note or out.note
+        self.info = out.info if note is None else note  # progress lines; -q drops them
         self.t0 = time.time()
         self.cfg = config.load()
         cwd = os.getcwd()
@@ -450,7 +451,7 @@ class Run:
             self.note(warning)
         self.sha, changed = exec_.snapshot(self.repo, f"fleet test snapshot {self.id}")
         if changed:
-            self.note(f"sending your working tree as {self.sha[:12]} (uncommitted and untracked files included; "
+            self.info(f"sending your working tree as {self.sha[:12]} (uncommitted and untracked files included; "
                       "nothing in your repo changes)")
 
     def _start(self, job: dict, host: str, reason: str, lid: str) -> dict:
@@ -534,7 +535,7 @@ class Run:
         except (lanes.LaneError, ValueError, OSError, subprocess.SubprocessError) as e:
             lanes.release(lid)
             raise TestRunError(f"collection lane: {e}", wait.DISPATCH_ERROR, "dispatch_error") from e
-        self.note(f"collecting on {d.host} (lane {lid})")
+        self.info(f"collecting on {d.host} (lane {lid})")
         r = wait.follow(self.cfg, lid, sink=None, note=self.note, timeout=self._left(),
                         interval=self.args.interval)
         if r["state"] in ("timeout", "lost", "stopped", "interrupted"):
@@ -647,7 +648,7 @@ class Run:
         if par and not placed:
             return 0
         if par and len(placed) < len(par):
-            self.note(f"{len(placed)} of {len(par)} shards fit on the workers now; packing into {len(placed)}")
+            self.info(f"{len(placed)} of {len(par)} shards fit on the workers now; packing into {len(placed)}")
             # The reservations stand; only which ids go where changes.
             self._pack(len(placed))
         par = [s for s in self.shards if not s.serial]
@@ -719,7 +720,7 @@ class Run:
         hosts = sorted({s.host for s in self.shards if s.state == "running" and s.host != "local"})
         if hosts:
             n = len([s for s in self.shards if s.state == "running" and s.host != "local"])
-            self.note(f"{n} shard(s) on {', '.join(hosts)}; predicted {self.predicted:.1f}s; run {self.id}")
+            self.info(f"{n} shard(s) on {', '.join(hosts)}; predicted {self.predicted:.1f}s; run {self.id}")
 
     def _start_here(self, s: Shard, total: int) -> None:
         job = self._shard_job(s, total)
@@ -971,7 +972,10 @@ def render(res: dict, lines: int = SUMMARY_LINES) -> str:
             out += [f"  {t[:200]}" for t in tail]
     if res.get("not_run"):
         out.append(f"{len(res['not_run'])} test(s) did not run, e.g. {res['not_run'][0]}")
-    out.append(f"junit: {res['junit']} · logs: {res['dir']}")
+    if Path(res["junit"]).parent == Path(res["dir"]):  # the default: say the folder once
+        out.append(f"junit: {res['junit']} (summary.json and shard logs in the same folder)")
+    else:
+        out.append(f"junit: {res['junit']} · logs: {res['dir']}")
     if res["failures"]:
         out.append("rerun only the failures: fleet test --rerun-failed")
     return "\n".join(out)
@@ -985,9 +989,8 @@ def main(args: argparse.Namespace) -> int:
             first = str(why).strip().splitlines()[0] if str(why).strip() else state
             print(f"fleet: FLEET-ERROR {code} {state}: {first}", file=sys.stderr, flush=True)
         if args.json:
-            print(json.dumps({**(res or {}), "exit": code, **({"fleet_error": state} if state in wait.FLEET_FAILURES
-                                                               else {}), **({"error": why} if why else {})},
-                             indent=2))
+            out.emit_json({**(res or {}), "exit": code, **({"fleet_error": state} if state in wait.FLEET_FAILURES
+                                                            else {}), **({"error": why} if why else {})})
         elif res is not None:
             print(render(res, args.summary_lines))
         return code
@@ -1013,7 +1016,7 @@ def main(args: argparse.Namespace) -> int:
             data = {"items": [[from_repo(run.rel, i), i, i in serial] for i in last["failed"]],
                     "xdist": last.get("xdist", False), "args": []}
             options = list(last.get("options") or []) + run.pyargs
-            note(f"rerunning {len(last['failed'])} test(s) that failed in run {last.get('run')}")
+            run.info(f"rerunning {len(last['failed'])} test(s) that failed in run {last.get('run')}")
         else:
             data = run.collect()
             options = None

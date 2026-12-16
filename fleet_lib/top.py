@@ -127,6 +127,56 @@ def render(snap: dict, sel: int = 0, msg: str = "", show_insights: bool = True, 
     return Group(*parts)
 
 
+def _cols(rows: list[tuple]) -> list[str]:
+    widths = [max(len(str(r[i])) for r in rows) for i in range(len(rows[0]))]
+    return ["  ".join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows]
+
+
+def plain(snap: dict) -> str:
+    """The board as plain text for pipes, files and agents: same facts as render(), no boxes, bars, colour or keys."""
+    t, d = snap["totals"], snap["driver"]
+    up = [w for w in snap["workers"] if w["reachable"]]
+    lines = [f"mac-fleet: {len(up)}/{len(snap['workers'])} workers up, {t['running']}/{t['capacity']} lanes running, "
+             f"{t['approved']} approved, {t['proposed']} proposed, auto-drain {'on' if snap.get('auto_drain') else 'off'}"]
+    sess = ", ".join(f"{r} {n}" for r, n in sorted(d["sessions_by_repo"].items(), key=lambda kv: -kv[1])) or "none"
+    lines.append(f"this Mac: load {d['load_ratio']:.2f}x cpus, {d['mem_free_pct']:.0f}% mem free, agent sessions: {sess}")
+    if snap["workers"]:
+        rows_ = [("WORKER", "LANES", "MEM FREE", "LOAD", "LINK", "POWER", "CPU", "ORBSTACK")]
+        for w in snap["workers"]:
+            if not w["reachable"]:
+                rows_.append((w["name"], "down", "", "", "", "", "", (w.get("error") or "")[:40]))
+                continue
+            rows_.append((w["name"], f"{w['lanes_running']}/{w['lanes_capacity']}", f"{w['mem_free_pct'] or 0:.0f}%",
+                          f"{w['load1'] or 0:.1f}", w["link"] or "?", "AC" if w["on_ac"] else "battery",
+                          f"{w['cpu_speed_limit'] or 100:.0f}%", "up" if w["docker"] else "down"))
+        lines += [""] + _cols(rows_)
+    if snap["repos"]:
+        rows_ = [("REPO", "SESSIONS", "LANES", "APPROVED", "PROPOSED", "CAP", "PRIORITY")]
+        for r in snap["repos"]:
+            rows_.append((r["repo"], r["sessions_here"] or "", r["lanes_running"] or "", r["approved"] or "",
+                          r["proposed"] or "", r["max_lanes"] or "-", r["priority"]))
+        lines += [""] + _cols(rows_)
+    items = rows(snap)
+    if items:
+        rows_ = [("ID", "REPO", "WHERE", "STATE", "AGE", "WHAT")]
+        for r in items:
+            rows_.append((r["id"], r["repo"], r["where"], r["state"], r["age"],
+                          r["title"][:56] + (f"  [{r['note'][:40]}]" if r.get("note") else "")))
+        lines += [""] + _cols(rows_)
+    else:
+        lines += ["", "No lanes or proposals. `fleet audit --propose` in a repo to add some."]
+    for e in snap.get("engines") or []:
+        extra = ([f"waiting on handoff from {', '.join(e['waiting_handoff'])}"] if e["waiting_handoff"] else []) + \
+                ([f"resume on OrbStack: {', '.join(e['waiting_resume'])}"] if e["waiting_resume"] else [])
+        lines.append(f"Docker Desktop -> OrbStack on {e['host']}: {e['phase']}" + (f"; {'; '.join(extra)}" if extra else ""))
+    if snap.get("insights"):
+        lines.append("")
+        for ins in snap["insights"][:4]:
+            lines.append(f"{'WARN' if ins['severity'] == 'warn' else 'info'} {ins['title']}: {ins['evidence']}")
+            lines.append(f"  -> {ins['suggestion']}")
+    return "\n".join(lines)
+
+
 def action_for(key: str, row: dict | None) -> str | None:
     """Pure key → action mapping, so it can be tested without a terminal."""
     simple = {"q": "quit", "k": "up", "UP": "up", "j": "down", "DOWN": "down", "a": "approve_all", "d": "drain",
@@ -282,10 +332,14 @@ def _read_key(timeout: float) -> str | None:
 
 
 def run(cfg: config.Config, once: bool = False, interval: float = 5) -> int:
-    console = Console()
-    if once or not sys.stdin.isatty():
+    from . import out
+    console = Console(no_color=out.no_color() or None)
+    if once or not sys.stdin.isatty() or out.plain():
         snap = board.snapshot(cfg, fresh=False, with_insights=True)
-        console.print(render(snap, auto=cfg.auto_drain))
+        if out.plain():
+            print(plain(snap))
+        else:
+            console.print(render(snap, auto=cfg.auto_drain))
         return 0
     app = App(cfg, interval=interval)
     threading.Thread(target=app.refresher, daemon=True).start()

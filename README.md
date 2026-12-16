@@ -61,6 +61,8 @@ cd ~/code/mac-fleet && ./fleet init --link
 ```
 `./fleet` records where the checkout is, and the plugin's `fleet` then runs the checkout's code instead of its own copy. It uses the same per-user home.
 
+**Changing fleet's CLI** (a command, flag, exit code, `--json` field or message that sessions read): follow [vendor/better-cli/SKILL.md](vendor/better-cli/SKILL.md), a vendored guide to CLIs for humans and agents. Keep existing `--json` fields and exit codes as they are; the skills and the SessionStart hook depend on them.
+
 **Upgrading from a checkout-only setup.** Older versions kept `state/` and `fleet.toml` in the checkout. Until you move them, a checkout that still has `state/` keeps using it (fleet says so once, and `fleet doctor` notes it). To move them:
 ```sh
 fleet migrate-home --dry-run   # what would move where
@@ -96,7 +98,7 @@ Only on the driver. **Workers don't host interactive sessions.** They run fleet 
 
 `fleet roles` prints this as a short paragraph for a repo's `CLAUDE.md`, naming your driver and workers from `fleet.toml` and the known machines (`--plain` for plain text, `--json` for both). Set `driver = "m1"` under `[fleet]` to choose the driver's name; it defaults to the hostname.
 
-`fleet roles --user` prints the user-level version for `~/.claude/CLAUDE.md`: the workers are extra compute that any session can reach for with `fleet exec` (full suites, Docker builds, anything over `local_below_min` minutes, shards in parallel) and `fleet test` (a pytest suite sharded by test id), and what stays local. It names the workers and their lanes from the last `fleet up`.
+`fleet roles --user` prints the user-level version for `~/.claude/CLAUDE.md`: the workers are extra compute that any session can reach for with `fleet exec -q` (full suites, Docker builds, anything over `local_below_min` minutes, shards in parallel) and `fleet test -q` (a pytest suite sharded by test id; `-q` keeps fleet's progress lines out of the session), and what stays local. It names the workers and their lanes from the last `fleet up`.
 
 ## How sessions find the fleet
 
@@ -106,8 +108,8 @@ A SessionStart hook (`plugin/hooks/session-start.sh`) runs `fleet status` from c
 
 ```text
 fleet ready: 2 workers, 10 lanes free (docker, x86_64); 32 CPU threads; 38 GB RAM free; tools claude, docker, uv; probed 4m ago.
-Without asking, run work likely to take over 3 min (full test suites, docker/compose builds, long builds) as `fleet exec -- <cmd>`: it sends the working tree, streams output, exits with the command's status, and runs it here instead if no worker can take it.
-pytest suites: `fleet test -- <pytest args>` shards by test id across up to 10 free lanes and gives back one short summary (exit 0 passed, 1 failures; don't hand-shard pytest). Other splittable work: parallel `fleet exec` calls, one per shard (`fleet preflight` first). Keep quick checks, single tests and interactive commands local.
+Without asking, run work likely to take over 3 min (full test suites, docker/compose builds, long builds) as `fleet exec -q -- <cmd>`: it sends the working tree, streams output, exits with the command's status, and runs it here instead if no worker can take it.
+pytest suites: `fleet test -q -- <pytest args>` shards by test id across up to 10 free lanes and gives back one short summary (exit 0 passed, 1 failures; don't hand-shard pytest). Other splittable work: parallel `fleet exec` calls, one per shard (`fleet preflight` first). Keep quick checks, single tests and interactive commands local.
 Only a stderr line starting `fleet: FLEET-ERROR` means the fleet failed (any exit code alone is the command's): then run it locally, don't ask the user to fix the fleet, mention it once at the end. More: fleet-offload skill.
 ```
 
@@ -170,7 +172,7 @@ fleet test: 1 failed, 198 passed, 1 skipped in 16.1s · 4 shards on w1, w2 · ma
 FAILED tests/test_math.py::test_broken (tests/test_math.py:8)
   AssertionError: arithmetic
   assert (1 + 1) == 3
-junit: ~/.local/share/fleet/state/test-runs/1216-092939-4133/junit.xml · logs: ~/.local/share/fleet/state/test-runs/1216-092939-4133
+junit: ~/.local/share/fleet/state/test-runs/1216-092939-4133/junit.xml (summary.json and shard logs in the same folder)
 rerun only the failures: fleet test --rerun-failed
 ```
 
@@ -653,6 +655,15 @@ Yes. The contract is the CLI, which outputs JSON, plus an event stream.
 | `fleet doctor --json` | findings with severity, evidence and fix | 1 if any error |
 | `fleet roles --json` | driver, workers, and the paragraph as Markdown and plain text | |
 
+Every command with `--json` also takes:
+
+- `--fields a,b,lane.id`: keep only those keys, of the object or of each item of a list (dotted for nested keys). It implies `--json`. `fleet exec --json --fields exit,state,log_tail -- make lint` is about 90 bytes instead of the whole lane record.
+- `--envelope`: the same shape for every command, `{"schema_version": 1, "command", "ok", "exit", "data"}`. A fleet failure in `exec`, `run --wait` or `test` adds `"error": {"code": "FLEET_NOTHING_FITS", "message", "fix", "transient"}`. Plain `--json` keeps the shapes above.
+
+When a command fails with an error instead of a result, `--json` prints `{"schema_version": 1, "command", "ok": false, "exit", "error": {"code", "message", "fix", "transient"}}` on stdout (`code` is `NOT_FOUND`, `INVALID_INPUT`, `USAGE` and so on), and stderr gets `fleet: <message>` and a `fix:` line. Exit codes are as listed above.
+
+Progress lines go to stderr. `-q` (or `FLEET_QUIET=1`) on `exec`, `run --wait` and `test` drops them and keeps warnings, fallbacks, kept-lane lines and `FLEET-ERROR`, so a successful `fleet exec -q -- <cmd>` prints only the command's own output. Off a terminal, `fleet board` and `fleet top` print plain text: no boxes, bars or key legend. `NO_COLOR` is honoured. `fleet help <command>` shows a command's flags, examples and exit codes; `fleet --version`; `fleet completion zsh|bash` prints shell completion (`eval "$(fleet completion zsh)"` in `~/.zshrc`). [docs/cli-audit.md](docs/cli-audit.md) rates the CLI against [better-cli](vendor/better-cli/SKILL.md) and lists what's left.
+
 Each lane event is appended to `state/events.jsonl` and sent as JSON to every command listed under `[notify]`:
 
 ```json
@@ -727,7 +738,8 @@ fleet                   CLI entry point (uv); runs from a checkout or from the p
 fleet.toml              defaults: packages, roles, lanes, offload thresholds, notifiers (copied to ~/.config/fleet)
 fleet_lib/              init, roles, agents (agent policy), audit, probe, status, preflight, place, lanes, slots, wait, exec_, testrun
                         (+ fleet_test_plugin, the pytest plugin each `fleet test` run loads), gc, queue, drain,
-                        board, top, insights, engines, doctor, update, worker_setup, pins, logs, events
+                        board, top, insights, engines, doctor, update, worker_setup, pins, logs, events, out (--json, --fields,
+                        --envelope, -q, plain text off a terminal)
 inventory.py, deploy.py pyinfra provisioning
 worker/lane             lane runner installed on workers (bash 3.2)
 adapters/cmux/          cmux notifier
@@ -737,8 +749,12 @@ plugin/                 Claude Code plugin: seven skills (with their scripts), a
 examples/               job.toml ([agent] lane) + brief.md; agents.toml (a repo's agent policy);
                         warm-slots/ (lane hooks and a path-hashed compose stack)
 llms.txt                short overview for AI tools
+docs/cli-audit.md       the CLI rated against better-cli, with follow-ups
+vendor/better-cli/      contributor guide for CLI changes (Apache-2.0, not shipped in the plugin)
 ```
 
 ## License and maintainers
 
 MIT. Built and maintained by [DMG Studio](https://github.com/DMG-Venture-Studio), an agent-native venture studio. Issues and pull requests are welcome. See [CHANGELOG.md](CHANGELOG.md) for what changed.
+
+`vendor/better-cli/` is [better-cli](https://github.com/yogin16/better-cli) by yogin, Apache-2.0, copied unmodified for contributors (see [NOTICE](NOTICE) and [VENDORED.md](vendor/better-cli/VENDORED.md)). It isn't part of the plugin.

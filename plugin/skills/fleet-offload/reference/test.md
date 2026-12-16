@@ -3,12 +3,12 @@
 Prefer this over starting several `fleet exec` calls with hand-picked `-k` or path shards. It needs no job file and no commit: like `fleet exec`, it sends the working tree as it is and changes nothing in the repo.
 
 ```sh
-fleet test [--shards N|auto] [--cpus N] [--timeout T] [--rerun-failed] [--json] [--summary-lines K]
+fleet test [-q] [--shards N|auto] [--cpus N] [--timeout T] [--rerun-failed] [--json] [--summary-lines K]
            [--junitxml PATH] [--collect-local] [--runner CMD] [--docker] [--secret NAME]... [--keep]
            -- <pytest args...>
 ```
 
-Run it from inside the repo; a subfolder is respected. Everything after `--` goes to pytest as written. Put fleet's options before `--`.
+Run it from inside the repo; a subfolder is respected. `-q` drops fleet's progress lines on stderr (sending the tree, collecting, shard placement); the summary on stdout, warnings and `FLEET-ERROR` stay. Everything after `--` goes to pytest as written. Put fleet's options before `--`.
 
 ## What happens
 
@@ -24,7 +24,7 @@ fleet test: 2 failed, 310 passed, 4 skipped in 95.3s · 6 shards on i9a, i9b · 
 FAILED tests/test_api.py::test_export[csv] (tests/test_api.py:88)
   AssertionError: expected 3 rows
 ...
-junit: <state>/test-runs/<run>/junit.xml · logs: <state>/test-runs/<run>
+junit: <state>/test-runs/<run>/junit.xml (summary.json and shard logs in the same folder)
 rerun only the failures: fleet test --rerun-failed
 ```
 
@@ -48,7 +48,7 @@ When no worker can take the collection or any shard, the whole suite runs here w
 
 fleet needs to know how pytest starts in a checkout on a worker:
 
-- `--runner "uv run --group dev pytest"`, or write it after `--`: `fleet test -- uv run --group dev pytest -x`
+- `--runner "uv run --group dev pytest"`, or write it after `--`: `fleet test -q -- uv run --group dev pytest -x`
 - per repo in fleet.toml: `[repos.<repo>] test_runner = "..."`; for all repos: `[test] runner = "..."`
 - otherwise: `uv run pytest` with a `uv.lock`, `poetry run pytest` with a `poetry.lock`, else `python3 -m pytest`.
 
@@ -57,7 +57,7 @@ fleet needs to know how pytest starts in a checkout on a worker:
 If the suite needs a Docker engine (testcontainers, a compose stack the repo's `.fleet/lane-pre.sh` starts) or secrets from the worker, say so, or placement may pick a worker that can't run it:
 
 - `--docker`, and `--secret NAME` for each environment variable it reads (repeatable; names only, never values);
-- or once per repo in fleet.toml, so plain `fleet test -- ...` is enough: `[repos.<repo>] test_needs = {docker = true, secrets = ["DATABASE_URL"], ram_gb = 6}`. The flags add to it.
+- or once per repo in fleet.toml, so plain `fleet test -q -- ...` is enough: `[repos.<repo>] test_needs = {docker = true, secrets = ["DATABASE_URL"], ram_gb = 6}`. The flags add to it.
 
 With no worker that has them free, the suite runs here.
 

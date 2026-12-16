@@ -142,7 +142,7 @@ def test_hook_text_is_at_most_six_lines_and_says_when_to_fall_back(home):
     lines = text.strip().splitlines()
     assert 1 < len(lines) <= 6
     assert lines[0].startswith("fleet ready: 2 workers, 10 lanes free")
-    assert "fleet exec -- <cmd>" in text and "--local-ok" not in text and "FLEET-ERROR" in text
+    assert "fleet exec -q -- <cmd>" in text and "fleet test -q -- <pytest args>" in text and "--local-ok" not in text and "FLEET-ERROR" in text
     assert "run it locally" in text and "don't ask" in text
 
 

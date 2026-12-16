@@ -144,6 +144,21 @@ def test_exec_runs_the_working_tree_and_exits_with_its_code(messy, monkeypatch, 
 
 
 @needs_tmux
+def test_exec_quiet_drops_progress_but_keeps_what_needs_acting_on(messy, monkeypatch, capsys):
+    """-q: a success prints only the command's output; a failure still says where the kept lane is."""
+    monkeypatch.chdir(messy)
+    config.load()  # the one-time "created fleet.toml" note isn't progress; get it out of the way
+    capsys.readouterr()
+    assert _exec("--host", "w1", "-q", "--", "echo ok") == 0
+    out, err = capsys.readouterr()
+    assert out == "ok\n" and err == ""
+    assert _exec("--host", "w1", "-q", "--", "exit 4") == 4
+    err = capsys.readouterr().err
+    assert "sending your working tree" not in err and "waiting" not in err
+    assert "fleet: log: " in err and "kept lane" in err and "(the command failed)" in err
+
+
+@needs_tmux
 def test_exec_quoting(worker, monkeypatch, capsys):
     monkeypatch.chdir(worker)
     monkeypatch.delenv("FLEET_LANE", raising=False)

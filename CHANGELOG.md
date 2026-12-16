@@ -3,6 +3,17 @@
 ## Unreleased
 
 - **`fleet update` fixes from the first real run.** The token prompt failed when a pasted token arrived wrapped across lines or wrapped in bracketed-paste markers, and gave no second try. It now reads the paste visibly (the token is already on screen), joins wrapped lines, strips paste markers and escape codes, checks for `sk-ant-`, and allows 3 tries. The lock-screen step gives up to 3 tries after a wrong password, then points at System Settings > Lock Screen.
+- **CLI audit against better-cli** (`docs/cli-audit.md`): every subcommand rated on the guide's checklist, with evidence and a ranked follow-up list. What it fixed, all additive (existing `--json` shapes and exit codes are unchanged):
+  - **`-q/--quiet` on `fleet exec`, `fleet run --wait` and `fleet test`**, and `FLEET_QUIET=1`: drops fleet's progress lines on stderr (sending the tree, lane -> host, done, log path, cleaned up) and keeps warnings, fallbacks, kept-lane lines and `FLEET-ERROR`. A successful `fleet exec -q -- <cmd>` prints only the command's output.
+  - **`--fields a,b,lane.id`** on every command with `--json` (it implies `--json`), including `fleet status`: only those keys, of the object or of each list item.
+  - **`--envelope`**: `{"schema_version": 1, "command", "ok", "exit", "data"}` for every command, with `error: {code, message, fix, transient}` for fleet failures (`FLEET_NOTHING_FITS`, ...).
+  - **Errors say how to fix them.** A `fix:` line under `fleet: <error>`; with `--json`, a JSON error object on stdout (`NOT_FOUND`, `INVALID_INPUT`, `USAGE`, ...) where stdout used to be empty. A missing job file, Ctrl-C and a closed pipe no longer print Python tracebacks (exit 1, 130 and 141). Usage errors are two lines with a did-you-mean instead of every command name; same exit code 2. `fleet rm <unknown>` now says so on stderr.
+  - **`fleet board` and `fleet top` print plain text off a terminal** (pipes, agents): the same facts in about a fifth of the bytes, with no box drawing, bars or key legend. `NO_COLOR` is passed to rich.
+  - **Help:** examples under 28 commands' `--help`, exit codes under `exec`, `run`, `test`, `place`, `preflight`, `doctor`, `init` and `gc`, a "start here" block in `fleet --help`, **`fleet help <command>`** and **`fleet --version`**.
+  - **Sessions are told to use `-q`.** The SessionStart hook, `fleet roles --user` and the fleet-offload skill now say `fleet exec -q -- <cmd>` and `fleet test -q -- <pytest args>`, so a successful offload adds only the command's own output to a session.
+  - **`fleet test`'s last line names the run folder once** (`junit: <run>/junit.xml (summary.json and shard logs in the same folder)`); with `--junitxml` elsewhere it still names both.
+  - **`fleet completion zsh|bash`**: shell completion generated from the parser (commands, flags, fixed choices; files after `--`).
+- **Contributors: `vendor/better-cli/`.** [better-cli](https://github.com/yogin16/better-cli) (Apache-2.0, commit `11bde57`), a guide to CLIs that work for humans and agents, is vendored unmodified for anyone changing fleet's CLI; the README points at it. `NOTICE` carries the attribution and `vendor/better-cli/VENDORED.md` says how to refresh it. It isn't part of the plugin.
 
 ## 0.8.0 (2026-12-16)
 
