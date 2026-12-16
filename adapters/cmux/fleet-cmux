@@ -27,7 +27,21 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-STATE = Path(os.environ.get("FLEET_STATE", ROOT / "state"))
+
+
+def _state() -> Path:
+    """FLEET_STATE when fleet runs this as a notifier; otherwise the same home fleet itself resolves."""
+    if os.environ.get("FLEET_STATE"):
+        return Path(os.environ["FLEET_STATE"])
+    sys.path.insert(0, str(ROOT))
+    try:
+        from fleet_lib import config
+        return config.STATE
+    except Exception:  # noqa: BLE001
+        return ROOT / "state"
+
+
+STATE = _state()
 MAP = STATE / "cmux.json"
 LOG = STATE / "logs" / "cmux.log"
 FLEET_BIN = os.environ.get("FLEET_BIN") or str(ROOT / "fleet")

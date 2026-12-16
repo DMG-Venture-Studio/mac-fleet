@@ -1,16 +1,73 @@
-"""Load fleet.toml and define where state lives."""
+"""Load fleet.toml and define where state lives.
+
+Two kinds of path. ROOT is where fleet's own files are (fleet_lib, worker/lane, deploy.py,
+adapters, the default fleet.toml): a git checkout, or the copy the Claude Code plugin ships.
+It is read-only as far as fleet is concerned. Everything that belongs to the user (state/:
+keys, lanes, logs, known machines, the queue; and their fleet.toml) lives in a per-user home:
+
+- FLEET_HOME, if set: $FLEET_HOME/fleet.toml and $FLEET_HOME/state. A FLEET_HOME that is a
+  checkout (the old meaning) therefore keeps using that checkout's files.
+- otherwise XDG: ${XDG_CONFIG_HOME:-~/.config}/fleet/fleet.toml and
+  ${XDG_DATA_HOME:-~/.local/share}/fleet/state.
+- a checkout that still has its own state/ while the per-user state doesn't exist yet keeps
+  using the checkout (mode "checkout"); `fleet migrate-home` moves it.
+
+FLEET_STATE and FLEET_CONFIG still override the state folder and the config file one by one.
+Every path to user data comes from this module; nothing else joins ROOT with "state".
+"""
 
 from __future__ import annotations
 
 import getpass
 import os
 import re
+import shutil
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-STATE = Path(os.environ.get("FLEET_STATE", ROOT / "state"))
+DEFAULT_CONFIG = ROOT / "fleet.toml"  # shipped; copied to the per-user home on first run
+
+
+@dataclass(frozen=True)
+class Home:
+    config: Path  # fleet.toml
+    state: Path  # state/
+    mode: str  # "fleet_home", "user" (XDG) or "checkout" (legacy, not migrated yet)
+
+
+def _xdg(var: str, default: str) -> Path:
+    v = os.environ.get(var, "")
+    return Path(v) if v and os.path.isabs(v) else Path.home() / default
+
+
+def user_home() -> Home:
+    """Where the per-user home is, ignoring the legacy checkout fallback (migrate-home's target)."""
+    fh = os.environ.get("FLEET_HOME", "")
+    if fh:
+        h = Path(fh).expanduser()
+        return Home(h / "fleet.toml", h / "state", "fleet_home")
+    return Home(_xdg("XDG_CONFIG_HOME", ".config") / "fleet" / "fleet.toml",
+                _xdg("XDG_DATA_HOME", ".local/share") / "fleet" / "state", "user")
+
+
+def resolve(root: Path = ROOT) -> Home:
+    """The home this run uses: user_home(), or the checkout's own state/ until it is migrated."""
+    h = user_home()
+    if h.mode == "user" and (root / "state").is_dir() and not h.state.exists():
+        h = Home(root / "fleet.toml", root / "state", "checkout")
+    if os.environ.get("FLEET_CONFIG"):
+        h = Home(Path(os.environ["FLEET_CONFIG"]), h.state, h.mode)
+    if os.environ.get("FLEET_STATE"):
+        h = Home(h.config, Path(os.environ["FLEET_STATE"]), h.mode)
+    return h
+
+
+HOME = resolve()
+CONFIG = HOME.config
+STATE = HOME.state
 KEYS = STATE / "keys"
 HOSTS = STATE / "hosts"
 RETIRED = STATE / "retired"
@@ -100,8 +157,17 @@ def packages(section: dict) -> list[str]:
     return list(dict.fromkeys(list(section.get("packages", [])) + list(section.get("brew", []))))
 
 
+def ensure_config() -> Path:
+    """Copy the shipped fleet.toml to the per-user home the first time; return the config path."""
+    if not CONFIG.exists() and HOME.mode != "checkout" and not os.environ.get("FLEET_CONFIG"):
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(DEFAULT_CONFIG, CONFIG)
+        print(f"fleet: created {CONFIG} from the defaults; edit it to configure your fleet", file=sys.stderr)
+    return CONFIG
+
+
 def load(path: Path | None = None) -> Config:
-    raw = tomllib.loads(Path(path or os.environ.get("FLEET_CONFIG") or ROOT / "fleet.toml").read_text())
+    raw = tomllib.loads(Path(path or os.environ.get("FLEET_CONFIG") or ensure_config()).read_text())
     fleet = raw.get("fleet", {})
     lanes = raw.get("lanes", {})
     off = raw.get("offload", {})

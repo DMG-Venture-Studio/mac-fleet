@@ -314,13 +314,14 @@ def test_plugin_layout():
         for cmd in set(re.findall(r"`fleet ([a-z]+)", text)):
             assert cmd in {"init", "audit", "doctor", "ls", "probe", "events", "up", "rm", "place", "run", "lanes", "logs",
                            "collect", "stop", "attach", "board", "top", "propose", "queue", "approve", "reject", "drain",
-                           "insights", "engines", "roles", "exec"}, cmd
+                           "insights", "engines", "roles", "exec", "migrate"}, cmd
 
 
 def test_cli_help_lists_every_skill_command():
     out = subprocess.run([sys.executable, "-m", "fleet_lib", "--help"], cwd=ROOT, capture_output=True, text=True).stdout
     for cmd in ("init", "audit", "doctor", "up", "ls", "rm", "probe", "place", "run", "lanes", "watch", "collect", "stop",
-                "attach", "logs", "events", "board", "top", "propose", "queue", "approve", "reject", "drain", "insights", "engines", "roles", "exec"):
+                "attach", "logs", "events", "board", "top", "propose", "queue", "approve", "reject", "drain", "insights", "engines", "roles", "exec",
+                "migrate-home"):
         assert cmd in out
 
 
@@ -355,7 +356,6 @@ def test_hand_off_runs_no_push_hooks_and_any_ref(worker):
 @pytest.mark.parametrize("hostname,lane_bin,expect", [
     ("fleet-i9a", False, "this Mac is fleet worker i9a. Workers don't drive the fleet; run fleet from the driver Mac."),
     ("studio", True, "this Mac is fleet worker studio."),
-    ("studio", False, "can't find your fleet checkout"),
 ])
 def test_plugin_shim_on_a_worker(tmp_path, hostname, lane_bin, expect):
     home, bin_dir = tmp_path / "home", tmp_path / "bin"
@@ -370,8 +370,6 @@ def test_plugin_shim_on_a_worker(tmp_path, hostname, lane_bin, expect):
     env = {"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin"}
     res = subprocess.run([str(ROOT / "plugin" / "bin" / "fleet"), "ls"], env=env, capture_output=True, text=True)
     assert res.returncode == 127 and expect in res.stderr
-    if "worker" in expect:
-        assert "can't find your fleet checkout" not in res.stderr
 
 
 FAKE_DOCKER = """#!/bin/sh

@@ -7,7 +7,9 @@ description: Set up mac-fleet and add or retire worker Macs. Use when the user w
 
 `fleet` is on your PATH while this plugin is enabled. The **driver** is the Mac you're running on. **Workers** are the Macs that run offloaded work. Workers are found through Tailscale.
 
-If `fleet` says it can't find the checkout, the user needs to clone `DMG-Venture-Studio/mac-fleet` and run `./fleet init` once from that folder.
+The plugin carries the CLI, so no clone of mac-fleet is needed. fleet needs `uv` on the PATH (`brew install uv` on Apple Silicon, `sudo port install uv` on Intel); `fleet init` reports it. The user's configuration is `~/.config/fleet/fleet.toml` (created from the defaults the first time `fleet` runs) and fleet's state, keys included, is in `~/.local/share/fleet/state`; `fleet init --json` shows both under `home`. If `fleet` says this copy of the plugin has no CLI, the user should run `/plugin update fleet@mac-fleet`.
+
+If `home.mode` is `checkout`, the user set fleet up from a clone before and its state is still there. Offer `fleet migrate-home --dry-run`, show what it would move, and run `fleet migrate-home` only with their yes.
 
 ## 1. Check the driver
 
@@ -17,7 +19,7 @@ Run `fleet init --json`.
 - `on_tailnet`: fleet Macs already visible on Tailscale.
 - `next`: the remaining steps.
 
-If the user wants `fleet` available in every terminal, run `fleet init --link`. It symlinks into `~/.local/bin`.
+If the user wants `fleet` available in every terminal, run `fleet init --link`. It symlinks into `~/.local/bin`. When fleet runs from the plugin, the link points into the plugin's versioned folder, so it needs `fleet init --link` again after a plugin update.
 
 ## 2. Add a worker
 
@@ -45,7 +47,7 @@ Run `fleet up --only <name>` to provision one machine, or `fleet up --dry` to pr
 A worker should never need someone at its keyboard to get a repo's toolchain. If a repo needs pinned tools on the workers (a uv or Node version, a cache, a clone of a sibling repo), set it up through fleet, not by hand on the worker:
 
 1. The repo commits `.fleet/worker-setup.sh`. That repo's own session writes it; don't add it to a repo you weren't asked to change. It must be idempotent and must not use sudo. It runs with a clean environment in the login shell lanes use, with `FLEET_REPO`, `FLEET_MACHINE`, `FLEET_REPO_SHA`, `FLEET_SETUP_DIR` and `FLEET_REPO_GIT` set and stdin closed.
-2. With the user's go-ahead, add the repo to `fleet.toml` in the fleet checkout:
+2. With the user's go-ahead, add the repo to their `fleet.toml` (`~/.config/fleet/fleet.toml`; `fleet init --json` shows the path under `home.config`):
    ```toml
    [repos.<name>]
    path = "~/Dev/<name>"   # where the repo is on this Mac
@@ -67,6 +69,8 @@ Run `fleet doctor --json` and walk through the findings with the `fleet-doctor` 
 
 Run `fleet roles` and show the user the paragraph. It says the driver is the only seat, workers run fleet lanes only (no interactive sessions, no unique state), and heavy work goes through the fleet. Offer to add it to the CLAUDE.md of the repo you're in. Edit a repo's CLAUDE.md only with the user's yes, and only the repo they name; `fleet roles` itself never writes files. `fleet roles --plain` drops the Markdown.
 
+Then run `fleet roles --user` and offer to add that paragraph to `~/.claude/CLAUDE.md`, with the user's yes. It tells every session, in any repo, to reach for `fleet exec` for full test suites, Docker builds and multi-minute jobs (and to split long suites into parallel execs), and to keep quick work local.
+
 Workers never host interactive sessions. If a step seems to need someone at a worker, look for a way to do it from the driver first: `ssh -t <worker> ...` for a password or a one-time sign-in, or a lane.
 
 ## Retire a machine
@@ -78,4 +82,4 @@ Confirm first, then run `fleet rm <name>` followed by `fleet up`. The second run
 - Don't run `bootstrap.sh` over SSH. It needs the local user at the keyboard.
 - Don't fix a worker's PATH or tools by hand in an SSH session. Put the fix in the repo's `.fleet/worker-setup.sh` or in `fleet.toml`, then `fleet up`, so the next worker gets it too.
 - Don't run `fleet up` or `fleet rm` without the user's go-ahead.
-- Don't read, copy or print anything in `state/keys/`.
+- Don't read, copy or print anything in `state/keys/`. `fleet migrate-home` moves that folder without opening the keys; don't move it by hand.

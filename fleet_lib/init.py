@@ -44,7 +44,7 @@ def checks() -> list[dict]:
         out.append(_check(name, bool(path), path or "not found", False, fix))
     try:
         config.load()
-        out.append(_check("fleet.toml", True, str(config.ROOT / "fleet.toml"), True))
+        out.append(_check("fleet.toml", True, os.environ.get("FLEET_CONFIG") or str(config.CONFIG), True))
     except Exception as e:  # noqa: BLE001
         out.append(_check("fleet.toml", False, str(e), True, "Fix the TOML syntax"))
     return out
@@ -62,15 +62,20 @@ def link_cli() -> dict:
     else:
         status = "exists (not a symlink; left alone)"
     on_path = str(target_dir) in os.environ.get("PATH", "").split(os.pathsep)
-    return {"path": str(link), "status": status, "on_path": on_path,
-            "fix": "" if on_path else 'Add to ~/.zshrc: export PATH="$HOME/.local/bin:$PATH"'}
+    fix = "" if on_path else 'Add to ~/.zshrc: export PATH="$HOME/.local/bin:$PATH"'
+    if not (config.ROOT / ".git").exists():
+        # The plugin's copy lives in a folder named after its version; a plugin update moves it.
+        fix = (fix + ". " if fix else "") + "This links to the plugin's copy of fleet; run `fleet init --link` again after /plugin update"
+    return {"path": str(link), "status": status, "on_path": on_path, "fix": fix}
 
 
 def init(link: bool = False) -> dict:
     cfg = config.load()
     config.STATE.mkdir(parents=True, exist_ok=True)
     mesh.ensure_key(config.ADMIN_KEY, "fleet-admin")
-    report = {"root": str(config.ROOT), "checks": checks(), "linked": link_cli() if link else None}
+    report = {"root": str(config.ROOT), "home": {"config": str(config.CONFIG), "state": str(config.STATE),
+                                                 "mode": config.HOME.mode},
+              "checks": checks(), "linked": link_cli() if link else None}
     found = []
     try:
         found = [p.name for p in discover.fleet_peers(discover.tailscale_status(), cfg.prefix)[0]]
@@ -84,6 +89,10 @@ def init(link: bool = False) -> dict:
         "Back here: fleet up",
         "Then: fleet doctor",
         "Then: fleet roles  (paste it into each repo's CLAUDE.md so sessions know this Mac is the only seat)",
-        f"Optional, in Claude Code: /plugin marketplace add {REPO}  then  /plugin install fleet@mac-fleet",
+        "And: fleet roles --user  (paste it into ~/.claude/CLAUDE.md so every session knows when to reach for fleet exec)",
     ]
+    if (config.ROOT / ".git").exists():
+        report["next"].append(f"Optional, in Claude Code: /plugin marketplace add {REPO}  then  /plugin install fleet@mac-fleet")
+    if config.HOME.mode == "checkout":
+        report["next"].append("Move this checkout's state to the per-user home: fleet migrate-home --dry-run, then fleet migrate-home")
     return report

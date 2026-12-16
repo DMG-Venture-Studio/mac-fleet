@@ -431,6 +431,9 @@ def _blocking(args: argparse.Namespace, make_job, local_ok: bool = False, prepar
     if r["state"] == "timeout":
         note(f"timed out; lane {lid} is still {lane['state']} on {lane['host']}. "
              f"fleet logs {lid} · fleet attach {lid} · fleet stop {lid}")
+    elif r["state"] in ("done", "failed") and job.get("exec"):
+        # exec says what became of the lane (cleaned up, or kept and why) once after() has run
+        note(f"lane {lid} {r['state']} on {lane['host']} rc={lane.get('rc')}")
     elif r["state"] in ("done", "failed"):
         note(f"lane {lid} {r['state']} on {lane['host']} rc={lane.get('rc')}; result on branch {lane['branch']} "
              f"(fleet collect {lid})")
@@ -513,6 +516,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
         try:
             exec_.clean(cfg, lid)
             result["cleaned"] = True
+            _note(f"cleaned up lane {lid} on {result['lane']['host']}; nothing left there to collect")
         except (lanes.LaneError, subprocess.SubprocessError, OSError) as e:
             _note(f"couldn't clean up lane {lid} on the worker: {e}. Later: fleet collect {lid} --clean")
             result["cleaned"] = False
@@ -609,11 +613,42 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_roles(args: argparse.Namespace) -> int:
-    r = roles_mod.report(config.load())
+    r = roles_mod.report(config.load(), user=args.user)
     if args.json:
         _json(r)
     else:
         print(r["plain" if args.plain else "markdown"], end="")
+    return 0
+
+
+def cmd_migrate_home(args: argparse.Namespace) -> int:
+    from . import home
+    try:
+        r = home.migrate(dry_run=args.dry_run)
+    except (home.MigrateError, OSError) as e:
+        print(f"fleet migrate-home: {e}", file=sys.stderr)
+        return 1
+    if args.json:
+        _json(r)
+        return 0
+    verb = "Would" if args.dry_run else "Did"
+    print(f"Per-user home ({r['home']['via']}): config {r['home']['config']}, state {r['home']['state']}")
+    for s in r["steps"]:
+        if s["action"] == "none":
+            print(f"  {s['what']}: nothing to do ({s['why']})")
+        elif s["action"] == "move":
+            print(f"  {s['what']}: {verb.lower()} move {s['from']} -> {s['to']} ({s['files']} files"
+                  + (f", {s['how']})" if s.get("how") else ")"))
+        elif s["action"] == "copy":
+            print(f"  {s['what']}: {verb.lower()} copy {s['from']} -> {s['to']} (the checkout keeps its copy)")
+        else:
+            print(f"  {s['what']}: {verb.lower()} point {s['file']} at {s['to']}")
+    if not r["changes"]:
+        print("Nothing to migrate.")
+    elif args.dry_run:
+        print("Dry run: nothing changed. Run without --dry-run to do it.")
+    else:
+        print("Done. `fleet doctor` should come back clean; the plugin's `fleet` and this checkout now share this home.")
     return 0
 
 
@@ -876,6 +911,23 @@ def cmd_rm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _migrate_hint(cmd: str) -> None:
+    """Running from a checkout that still keeps its own state/: say once how to move it."""
+    if config.HOME.mode != "checkout" or cmd in ("watch", "attach", "top"):
+        return
+    marker = STATE / ".migrate-hint-shown"
+    if marker.exists():
+        return
+    home = config.user_home()
+    _note(f"this checkout keeps its own state ({STATE}). fleet now keeps state in {home.state} and config in "
+          f"{home.config}, so the plugin works without a checkout. To move it: fleet migrate-home --dry-run, "
+          "then fleet migrate-home. (Shown once.)")
+    try:
+        marker.touch()
+    except OSError:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="fleet", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -892,6 +944,12 @@ def main(argv: list[str] | None = None) -> int:
     ro = add("roles", cmd_roles, "print a roles paragraph for a repo's CLAUDE.md: the driver is the only seat", True)
     ro.add_argument("--plain", action="store_true", help="plain text instead of Markdown")
     ro.add_argument("--markdown", action="store_true", help="Markdown with a heading (the default)")
+    ro.add_argument("--user", action="store_true",
+                    help="for ~/.claude/CLAUDE.md: when any session should reach for `fleet exec` and when to stay local")
+    mh = add("migrate-home", cmd_migrate_home,
+             "move this checkout's state/ and fleet.toml into the per-user home (~/.local/share/fleet, ~/.config/fleet)",
+             True)
+    mh.add_argument("--dry-run", action="store_true", help="say what would move; change nothing")
     au = add("audit", cmd_audit, "find work in a repo that could run on another Mac", True)
     au.add_argument("path", nargs="?", help="repo (default: current)")
     au.add_argument("--issues", nargs="?", const=True, metavar="LABEL", help="include open GitHub issues as agent tasks")
@@ -1000,7 +1058,9 @@ def main(argv: list[str] | None = None) -> int:
     ev.add_argument("-n", type=int, default=20)
 
     args = ap.parse_args(argv)
-    STATE.mkdir(parents=True, exist_ok=True)
+    if args.cmd != "migrate-home":
+        STATE.mkdir(parents=True, exist_ok=True)
+        _migrate_hint(args.cmd)
     started, error, rc = time.time(), None, 1
     try:
         rc = args.fn(args)
@@ -1010,5 +1070,5 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fleet: {e}", file=sys.stderr)
         return 1
     finally:
-        if args.cmd not in ("watch", "attach", "top"):
+        if args.cmd not in ("watch", "attach", "top", "migrate-home"):
             logs.command(sys.argv[1:] if argv is None else argv, rc, time.time() - started, error)

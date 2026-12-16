@@ -1,10 +1,25 @@
 #!/usr/bin/env bash
 # fleet: run on your main Mac. `fleet --help` lists commands.
-# Keeps your current directory (so `fleet run` sees your repo) and records where
-# this checkout lives, so the Claude Code plugin's `fleet` shim can find it.
+# Runs from a git checkout or from the copy the Claude Code plugin ships (plugin/cli, which the
+# plugin cache fills in). Keeps your current directory, so `fleet run` and `fleet exec` see your repo.
+# Your config and state live in a per-user home, not here: see fleet_lib/config.py.
 set -euo pipefail
 SELF="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
 ROOT="$(cd "$(dirname "$SELF")" && pwd)"
 command -v uv >/dev/null || { echo "uv not found: brew install uv (Apple Silicon) or sudo port install uv (Intel)" >&2; exit 1; }
-mkdir -p "$HOME/.config/fleet" && printf '%s\n' "$ROOT" > "$HOME/.config/fleet/home"
-PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec uv run --quiet --project "$ROOT" python -m fleet_lib "$@"
+frozen=()
+if [ -e "$ROOT/.git" ]; then
+  # A checkout records where it is, so the plugin's `fleet` can prefer it (contributors).
+  mkdir -p "$HOME/.config/fleet" && printf '%s\n' "$ROOT" > "$HOME/.config/fleet/home"
+else
+  # The plugin's copy: keep its virtualenv and bytecode out of Claude Code's plugin cache.
+  # fleet_lib/__main__.py takes UV_PROJECT_ENVIRONMENT back out, so commands fleet runs here
+  # (fleet exec --local-ok, local jobs) don't get fleet's virtualenv.
+  if [ -z "${UV_PROJECT_ENVIRONMENT:-}" ]; then
+    key="$(printf '%s' "$ROOT" | cksum | cut -d' ' -f1)"
+    export UV_PROJECT_ENVIRONMENT="${XDG_CACHE_HOME:-$HOME/.cache}/fleet/venv-$key" FLEET_SET_UV_ENV=1
+  fi
+  export PYTHONDONTWRITEBYTECODE=1
+  frozen=(--frozen)  # use the shipped uv.lock as is; never rewrite it in the cache
+fi
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec uv run --quiet ${frozen[@]+"${frozen[@]}"} --project "$ROOT" python -m fleet_lib "$@"
