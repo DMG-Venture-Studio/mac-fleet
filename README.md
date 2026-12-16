@@ -60,6 +60,26 @@ Only on the driver. **Workers don't host interactive sessions.** They run fleet 
 
 `fleet roles` prints this as a short paragraph for a repo's `CLAUDE.md`, naming your driver and workers from `fleet.toml` and the known machines (`--plain` for plain text, `--json` for both). Set `driver = "m1"` under `[fleet]` to choose the driver's name; it defaults to the hostname.
 
+## Run a command on the fleet
+
+From any git repo on the driver:
+
+```sh
+fleet exec -- make check                  # runs on whichever worker has room; exits with make's status
+fleet exec --pull -- uv run ruff format . # brings the command's changes back into your working tree
+fleet exec -- 'docker compose run --rm tests && echo "ran on $(hostname)"'
+```
+
+No job file and no commit needed. `fleet exec` sends your working tree as it is now (uncommitted changes and untracked files included, ignored files left out), runs the command on a worker in the same subfolder you ran it from, streams its output, and exits with its exit code. A Makefile target can wrap it as `check-remote: ; fleet exec -- make check`.
+
+- **Nothing in your repo changes.** The snapshot is a commit built from a copy of your index (`GIT_INDEX_FILE`), so your refs, index, stash and files stay as they were. Its objects are written to your repo's object store with nothing pointing at them, and `git gc` prunes them after two weeks.
+- **Placement is automatic.** An `exec` always goes to a worker (there's no `est_min` to keep it local), and it needs Docker on the worker if the command mentions `docker`, `compose` or `buildx`. If no worker fits it exits 120; `--local-ok` runs it here instead. `--host <mac>` skips placement.
+- **Results.** Without `--pull`, only the output and the exit code come back. With `--pull`, if the command succeeded, its changes are applied to your working tree (not staged). If you edited the same lines in the meantime, they're left on branch `lane/<id>` instead, and fleet says so.
+- **Quoting.** The command runs as-is in the worker's login shell (zsh on macOS). One argument is a shell line: in `fleet exec -- 'echo $HOME'`, `$HOME` expands on the worker. Several arguments are passed as exactly those words (`fleet exec -- pytest -k "a and b"`), after your own shell has expanded them. Put fleet's options before `--`.
+- `--timeout 30m`, `--json`, Ctrl-C and the exit codes work as in [`fleet run --wait`](#waiting-for-a-job-fleet-run---wait).
+
+Reach for it for full test suites, Docker builds and anything that takes minutes. Quick commands are faster here.
+
 ## How do I find out what to offload?
 
 Run `fleet audit` in a repo. It reads the commands the repo already defines and reports each one as a candidate:
@@ -140,7 +160,7 @@ fleet attach <id>        # live terminal
 fleet collect <id>       # fetch the branch, show commits and diffstat
 ```
 
-Commit first: a lane gets your last commit, not uncommitted changes.
+Commit first: a lane started from a job file gets your last commit, not uncommitted changes. (`fleet exec` sends the working tree.)
 
 ### Waiting for a job: `fleet run --wait`
 
@@ -427,6 +447,7 @@ Yes. The contract is the CLI, which outputs JSON, plus an event stream.
 | `fleet place job.toml --json` | `{host, reason, ranked, rejected}`; host is a name, `"local"` or `null` | 0 placed, 2 nothing fits |
 | `fleet run job.toml --json` | `{dispatched, lane}` | 0 started, 3 stay local, 2 nothing fits, 1 error |
 | `fleet run --wait job.toml --json` | `{dispatched, state, exit, rc, lane, log, log_tail}` | the job's own code; 120 nothing fits, 121 stopped, 122 lost, 124 timeout, 125 dispatch error, 130 Ctrl-C (stay-local jobs run here) |
+| `fleet exec --json [--pull] -- <command>` | as `run --wait`, plus `pull` (`applied`, `branch`, `nothing`, `skipped`) with `--pull` | the command's own code; same fleet codes as `run --wait` |
 | `fleet lanes --json`, `fleet collect <id> --json` | lane records, branch, commits, diffstat | |
 | `fleet board --json` | this Mac, workers, lanes, queue, per-repo rollup, insights | |
 | `fleet propose job.toml --json`, `fleet queue --json` | proposals across repos | |
@@ -507,8 +528,8 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 bootstrap.sh            run once on each worker Mac
 fleet                   CLI entry point (uv)
 fleet.toml              packages, roles, lanes, offload thresholds, notifiers
-fleet_lib/              init, roles, audit, probe, place, lanes, queue, drain, board, top, insights, engines,
-                        doctor, worker_setup, pins, logs, events
+fleet_lib/              init, roles, audit, probe, place, lanes, wait, exec_, queue, drain, board, top, insights,
+                        engines, doctor, worker_setup, pins, logs, events
 inventory.py, deploy.py pyinfra provisioning
 worker/lane             lane runner installed on workers (bash 3.2)
 adapters/cmux/          cmux notifier

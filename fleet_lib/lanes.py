@@ -269,7 +269,7 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
     repo, name = repo_info(job.get("repo"))
     ref = job.get("ref", "HEAD")
     sha = _git(repo, "rev-parse", f"{ref}^{{commit}}")
-    dirty = bool(_git(repo, "status", "--porcelain"))
+    dirty = bool(_git(repo, "--no-optional-locks", "status", "--porcelain"))  # never rewrites the index
     branch = job.get("branch") or f"lane/{lane_id}"
     try:
         secret_names = config.check_secret_names(((job.get("needs") or {}).get("secrets")), "needs.secrets")

@@ -137,6 +137,7 @@ def worker(tmp_path, monkeypatch):
     bin_dir = hosts / "w1" / ".fleet" / "bin"
     bin_dir.mkdir(parents=True)
     shutil.copy(ROOT / "worker" / "lane", bin_dir / "lane")
+    known_before = mesh.KNOWN.read_bytes() if mesh.KNOWN.exists() else None
     mesh.save_known({"w1": {"hostname": "fleet-w1", "ip": "100.64.0.21", "user": "me"}})
     repo = tmp_path / "repo"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -147,6 +148,11 @@ def worker(tmp_path, monkeypatch):
     subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
     yield repo
     subprocess.run(["tmux", "kill-server"], capture_output=True)
+    # Don't leak the fake worker into tests that read the known machines (state is shared per session).
+    if known_before is None:
+        mesh.KNOWN.unlink(missing_ok=True)
+    else:
+        mesh.KNOWN.write_bytes(known_before)
 
 
 def _wait(cfg, lane_id, states, timeout=15):
@@ -308,13 +314,13 @@ def test_plugin_layout():
         for cmd in set(re.findall(r"`fleet ([a-z]+)", text)):
             assert cmd in {"init", "audit", "doctor", "ls", "probe", "events", "up", "rm", "place", "run", "lanes", "logs",
                            "collect", "stop", "attach", "board", "top", "propose", "queue", "approve", "reject", "drain",
-                           "insights", "engines", "roles"}, cmd
+                           "insights", "engines", "roles", "exec"}, cmd
 
 
 def test_cli_help_lists_every_skill_command():
     out = subprocess.run([sys.executable, "-m", "fleet_lib", "--help"], cwd=ROOT, capture_output=True, text=True).stdout
     for cmd in ("init", "audit", "doctor", "up", "ls", "rm", "probe", "place", "run", "lanes", "watch", "collect", "stop",
-                "attach", "logs", "events", "board", "top", "propose", "queue", "approve", "reject", "drain", "insights", "engines", "roles"):
+                "attach", "logs", "events", "board", "top", "propose", "queue", "approve", "reject", "drain", "insights", "engines", "roles", "exec"):
         assert cmd in out
 
 

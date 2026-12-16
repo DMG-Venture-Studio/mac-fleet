@@ -357,26 +357,46 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _note(msg: str) -> None:
+    print(f"fleet: {msg}", file=sys.stderr, flush=True)
+
+
 def _run_wait(args: argparse.Namespace) -> int:
     """`fleet run --wait`: block until the job ends and exit with its status (codes in fleet_lib/wait.py)."""
-    def note(msg: str) -> None:
-        print(f"fleet: {msg}", file=sys.stderr, flush=True)
+    return _blocking(args, lambda cfg: lanes.load_job(args.job))
+
+
+def _blocking(args: argparse.Namespace, make_job, local_ok: bool = False, prepare=None, after=None) -> int:
+    """Place, dispatch and follow one job; exit with its status. Shared by `run --wait` and `exec`.
+
+    make_job(cfg) -> job. prepare(job) runs once a worker is chosen, before the hand-off (exec
+    snapshots the working tree there). after(result) may add to the result once the lane ended.
+    With local_ok, a job no worker fits runs here instead of exiting 120.
+    """
+    note = _note
 
     def done(result: dict) -> int:
         if args.json:
             _json(result)
         return result["exit"]
 
+    def here(job: dict, d) -> int:
+        rc = wait.run_local(job, out=sys.stderr if args.json else sys.stdout)
+        return done({"dispatched": False, "state": "local", "exit": rc, "rc": rc, **d.to_dict()})
+
     try:
         timeout = wait.parse_duration(args.timeout) if args.timeout else None
         cfg = config.load()
-        job = lanes.load_job(args.job)
+        job = make_job(cfg)
         if args.host:
             host, reason = args.host, "host chosen by caller"
             if host not in mesh.load_known():
                 raise lanes.LaneError(f"{host} is not in the fleet")
         else:
             d = _decide(cfg, job, args.fresh)
+            if d.host is None and local_ok:
+                note(f"nothing fits ({d.reason}); --local-ok, so running here on your working tree")
+                return here(job, d)
             if d.host is None:
                 note(f"nothing fits: {d.reason}")
                 for h, why in d.rejected.items():
@@ -385,9 +405,10 @@ def _run_wait(args: argparse.Namespace) -> int:
             if d.host == "local":
                 note(f"running here: {d.reason}. This runs your working tree, uncommitted changes included; "
                      "use --host to send it to a worker anyway.")
-                rc = wait.run_local(job, out=sys.stderr if args.json else sys.stdout)
-                return done({"dispatched": False, "state": "local", "exit": rc, "rc": rc, **d.to_dict()})
+                return here(job, d)
             host, reason = d.host, d.reason
+        if prepare:
+            prepare(job)
         lease = lanes.dispatch(cfg, job, host, reason, args.id)
     except KeyboardInterrupt:
         note("interrupted before the lane started")
@@ -396,10 +417,13 @@ def _run_wait(args: argparse.Namespace) -> int:
         note(f"dispatch failed: {e}")
         return done({"dispatched": False, "state": "dispatch_error", "exit": wait.DISPATCH_ERROR, "error": str(e)})
 
+    if job.get("exec"):
+        lease["exec"] = job["exec"]
+        lanes.save(lease)
     lanes.ensure_watcher()  # keeps lane events flowing if this process dies
     lid = lease["id"]
     note(f"lane {lid} → {host} ({reason}); waiting" + (f" up to {args.timeout}" if timeout else ""))
-    if lease["dirty_at_dispatch"]:
+    if lease["dirty_at_dispatch"] and not job.get("exec"):
         note("you have uncommitted changes; the lane got the last commit only")
     sink = None if args.json else (lambda text: (sys.stdout.write(text), sys.stdout.flush()))
     r = wait.follow(cfg, lid, sink=sink, note=note, timeout=timeout, interval=args.interval)
@@ -420,7 +444,55 @@ def _run_wait(args: argparse.Namespace) -> int:
               "log": r["log"]}
     if args.json and r["log"]:
         result["log_tail"] = Path(r["log"]).read_text(errors="replace").splitlines()[-50:]
+    if after:
+        after(cfg, result)
     return done(result)
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    """`fleet exec -- <command...>`: run a command on a worker against the working tree, exit with its status."""
+    from . import exec_
+
+    def make_job(cfg: config.Config) -> dict:
+        job = exec_.build_job(args.command)
+        if args.id:
+            job["id"] = args.id
+        return job
+
+    def prepare(job: dict) -> None:
+        sha, changed = exec_.snapshot(job["repo"], f"fleet exec snapshot: {job['title']}")
+        job["ref"] = sha
+        job["exec"] = {"command": job["exec_command"], "snapshot": sha, "head": exec_.head_sha(job["repo"]),
+                       "uncommitted": changed}
+        if changed:
+            _note(f"sending your working tree as {sha[:12]} (uncommitted and untracked files included; "
+                  "nothing in your repo changes)")
+
+    def after(cfg: config.Config, result: dict) -> None:
+        if not args.pull:
+            return
+        lid = result["lane"]["id"]
+        if result["state"] != "done":
+            _note(f"--pull: the lane didn't succeed ({result['state']}), so nothing was pulled. "
+                  f"Its branch is on the worker: fleet collect {lid}")
+            result["pull"] = {"pulled": "skipped", "why": result["state"]}
+            return
+        try:
+            p = exec_.pull(cfg, result["lane"])
+        except (lanes.LaneError, subprocess.SubprocessError, OSError) as e:
+            _note(f"--pull failed: {e}. The lane's branch is still on the worker: fleet collect {lid}")
+            result["pull"] = {"pulled": "error", "error": str(e)}
+            return
+        result["pull"] = p
+        if p["pulled"] == "applied":
+            _note(f"--pull: applied the lane's changes to your working tree ({len(p['files'])} file(s), not staged)")
+        elif p["pulled"] == "nothing":
+            _note("--pull: the lane changed nothing")
+        else:
+            _note(f"--pull: the lane's changes don't apply cleanly to your working tree (it changed since the "
+                  f"snapshot); left them on branch {p['branch']}. Review: {p['review']}")
+
+    return _blocking(args, make_job, local_ok=args.local_ok, prepare=prepare, after=after)
 
 
 def cmd_lanes(args: argparse.Namespace) -> int:
@@ -865,6 +937,16 @@ def main(argv: list[str] | None = None) -> int:
                            help="follow the lane, stream its log, exit with the job's status (see README for codes)")
             p.add_argument("--timeout", metavar="DURATION", help="with --wait: stop waiting after e.g. 90s, 30m, 2h (exit 124)")
             p.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)
+    ex = add("exec", cmd_exec, "run a command on a worker against your working tree; exit with its status", True)
+    ex.add_argument("--host", help="skip placement and use this machine")
+    ex.add_argument("--pull", action="store_true",
+                    help="on success, apply the lane's changes to your working tree (or keep them as lane/<id>)")
+    ex.add_argument("--timeout", metavar="DURATION", help="stop waiting after e.g. 90s, 30m, 2h (exit 124)")
+    ex.add_argument("--local-ok", action="store_true", help="if no worker fits, run it here instead of exiting 120")
+    ex.add_argument("--fresh", action="store_true", help="probe now instead of using a recent probe")
+    ex.add_argument("--id", help=argparse.SUPPRESS)
+    ex.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)
+    ex.add_argument("command", nargs=argparse.REMAINDER, help="-- then the command, e.g. -- make test")
     ln = add("lanes", cmd_lanes, "refresh and list lanes", True)
     ln.add_argument("--all", action="store_true", help="include collected lanes")
     w = add("watch", cmd_watch, "poll lanes and emit events until none are active")
