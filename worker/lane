@@ -131,7 +131,12 @@ row() {
   local id="$1" state
   state="$(get "$id" state)"
   if { [ "$state" = "running" ] || [ "$state" = "starting" ]; } && ! session_alive "$id"; then
-    state="dead"   # the session vanished without writing an end state (reboot, crash)
+    # The lane may have written its end state between the read above and the session check:
+    # read it again before calling the lane dead, or a finished lane is reported lost.
+    state="$(get "$id" state)"
+    if [ "$state" = "running" ] || [ "$state" = "starting" ]; then
+      state="dead"   # the session vanished without writing an end state (reboot, crash)
+    fi
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$(get "$id" rc)" "$(get "$id" started)" "$(get "$id" ended)" "$(get "$id" branch)"
 }
