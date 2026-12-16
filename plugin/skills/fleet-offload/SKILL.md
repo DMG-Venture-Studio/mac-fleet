@@ -27,6 +27,7 @@ fleet test -- tests/                          # whatever you'd pass pytest goes 
 fleet test -- -m "not slow" -x                # markers, -k, paths, node ids: pytest selects
 fleet test --rerun-failed                     # after fixing: only what failed last time
 fleet test --runner "uv run --group dev pytest" -- tests/   # when pytest needs a particular launcher
+fleet test --docker --secret DATABASE_URL -- tests/        # a suite that needs Docker or a secret on the worker
 ```
 
 It collects once, balances by learned per-test durations, runs each shard as a lane (`-n $FLEET_CPUS` with xdist), merges one junit and prints a short summary: counts, wall time, predicted vs actual makespan, the failures (node id and the first lines of the error) and where the full logs are. Read the summary, not the logs, unless a failure needs more. Exit 0 means all passed, 1 test failures (treat them like local failures: fix and `--rerun-failed`), 2-5 pytest couldn't run or collect (the stderr shows pytest's last lines). With no worker free it runs the whole suite here and says so in one line. `--json` gives the same as one object; `reference/test.md` has the details.

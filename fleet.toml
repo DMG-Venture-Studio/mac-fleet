@@ -91,6 +91,9 @@ auto_drain = false
 # slots = 4                # warm slots per worker for this repo (default: its lane capacity, at most
 #                          # [lanes] max_slots); false = a fresh worktree for every lane
 # test_runner = "uv run --group dev pytest"   # `fleet test`'s runner for this repo (overrides [test] runner)
+# test_needs = { docker = true, secrets = ["DATABASE_URL"], ram_gb = 6 }   # what every `fleet test` lane of
+#                          # this repo needs (docker, secrets, ram_gb, tools, arch, data); --docker and
+#                          # --secret NAME add to it
 # keep = ["data/cache"]    # also kept when a slot is reset, besides .venv, node_modules, target and the
 #                          # tool caches; the repo can list more in a committed .fleet/keep
 

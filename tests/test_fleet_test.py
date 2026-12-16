@@ -272,7 +272,8 @@ def test_fleet_test_runs_here_when_no_worker_fits(suite, monkeypatch, capsys):
 
 def test_fleet_test_script_reads_ids_from_a_file():
     text = testrun.script("pkg", ["uv", "run", "pytest"], ["-m", "not slow"], "shard", numprocesses='"$FLEET_CPUS"')
-    assert 'FLEET_TEST_IDS="$FLEET_BRIEF"' in text and "cd pkg || exit 1" in text
+    assert 'FLEET_TEST_IDS="$_fo/payload/files/test-ids"' in text and "cd pkg || exit 1" in text
+    assert "FLEET_BRIEF" not in text  # the brief is an agent's prompt, not a channel for test ids
     assert "uv run pytest -p fleet_test_plugin -m 'not slow' --disable-warnings --junitxml=" in text
     assert text.rstrip().endswith('(exit "$_rc")') and '-n "$FLEET_CPUS"' in text
     # The plugin travels inside the script, so any worker can run it.
@@ -328,3 +329,61 @@ def test_fleet_test_usage_errors_are_fleet_errors(suite, capsys):
     assert rc == wait.DISPATCH_ERROR and "FLEET-ERROR 125 dispatch_error: bad duration" in err
     rc, out, err = _test(capsys, "--collect-local", "--shards", "many", "--", "tests")
     assert rc == wait.DISPATCH_ERROR and "--shards must be a number or auto" in err and lanes.all_leases() == []
+
+
+# ---------- what the suite needs ----------
+
+def _cfg_with(tmp_path, monkeypatch, body: str):
+    toml = tmp_path / "fleet.toml"
+    toml.write_text((ROOT / "fleet.toml").read_text() + "\n" + body)
+    monkeypatch.setenv("FLEET_CONFIG", str(toml))
+    return config.load()
+
+
+def test_repo_test_needs_merge_flags_and_validate(tmp_path, monkeypatch):
+    cfg = _cfg_with(tmp_path, monkeypatch, '[repos.land]\ntest_needs = {docker = true, secrets = ["DATABASE_URL"], ram_gb = 6}\n')
+    assert testrun.repo_test_needs(cfg, "other") == {}
+    assert testrun.repo_test_needs(cfg, "other", docker=True, secrets=["A"]) == {"docker": True, "secrets": ["A"]}
+    assert testrun.repo_test_needs(cfg, "land", secrets=["GH_TOKEN", "DATABASE_URL"]) == {
+        "docker": True, "secrets": ["DATABASE_URL", "GH_TOKEN"], "ram_gb": 6}
+    for bad, msg in (('{cpus = 4}', "unknown keys cpus"), ('{secrets = ["no-dash"]}', "not valid environment"),
+                     ('{arch = "ppc"}', "needs.arch"), ('"docker"', "must be a table")):
+        cfg = _cfg_with(tmp_path, monkeypatch, f"[repos.land]\ntest_needs = {bad}\n")
+        with pytest.raises(ValueError, match=msg):
+            testrun.repo_test_needs(cfg, "land")
+
+
+def test_shard_jobs_carry_needs_and_ids_as_a_payload_file(suite, tmp_path, monkeypatch):
+    import argparse
+    import io
+    import tarfile
+    _cfg_with(tmp_path, monkeypatch, f'[repos.{lanes.repo_info(str(suite))[1]}]\ntest_needs = {{secrets = ["DB_URL"]}}\n')
+    args = argparse.Namespace(pytest_args=[], runner=RUNNER, junitxml=None, timeout=None, docker=True, secret=["X_KEY"])
+    run = testrun.Run(args)
+    ids = tmp_path / "ids"
+    ids.write_text("tests/test_math.py::test_broken\n")
+    job = run._job("t", "c", "true", 4, ids)
+    assert job["needs"] == {"docker": True, "secrets": ["DB_URL", "X_KEY"], "cpus": 4}
+    assert "brief" not in job and job["files"] == {"test-ids": str(ids)}
+    payload = lanes._payload("true", None, None, None, None, job["files"])
+    with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
+        assert tar.extractfile("files/test-ids").read() == ids.read_bytes()
+    with pytest.raises(lanes.LaneError, match="bad payload file name"):
+        lanes._payload("true", None, files={"../x": str(ids)})
+
+
+def test_fleet_test_with_docker_runs_here_when_no_worker_has_it(suite, monkeypatch, capsys):
+    views = [view(n, lanes_running=0, lanes_capacity=2, cpus=8, docker=False) for n in ("w1", "w2")]
+    monkeypatch.setattr(probe, "cached", lambda cfg, *a: views)
+    rc, out, err = _test(capsys, "--docker", "--collect-local", "--", "-m", "not serial", "tests/test_math.py")
+    assert rc == 1 and "isn't running" in err and "running the whole suite here instead" in err
+    assert out.startswith("fleet test: 1 failed, 6 passed, 1 skipped") and lanes.all_leases() == []
+
+
+def test_exec_docker_flag_and_auto_detect(worker, monkeypatch):
+    from fleet_lib import exec_
+    monkeypatch.chdir(worker)
+    assert exec_.build_job(["make", "check"])["needs"]["docker"] is False
+    assert exec_.build_job(["make", "check"], docker=True)["needs"]["docker"] is True
+    for cmd in ("docker compose up -d", "docker-compose run t", "make build && docker buildx bake"):
+        assert exec_.build_job([cmd])["needs"]["docker"] is True

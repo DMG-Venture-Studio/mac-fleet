@@ -323,10 +323,16 @@ def container_command(command: str, image: str, secret_names: list[str] | None =
     ])
 
 
+FILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
 def _payload(command: str, brief: str | None, secrets: list[str] | None = None, cfg: config.Config | None = None,
-             conf: str | None = None) -> bytes:
+             conf: str | None = None, files: dict[str, str] | None = None) -> bytes:
     """cmd.sh, BRIEF.md, lane.conf (CPU threads, warm slots, keep list), and for jobs with needs.secrets
-    the secret NAMES and where to fetch missing ones. Never values."""
+    the secret NAMES and where to fetch missing ones. Never values.
+
+    `files` ({name: local path}) go under files/: data for the command (a `fleet test` shard's ids), read
+    from $FLEET_LANE_DIR/payload/files/<name>. Every runner unpacks the whole payload, so old ones too."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         def add(name: str, data: bytes) -> None:
@@ -338,6 +344,10 @@ def _payload(command: str, brief: str | None, secrets: list[str] | None = None, 
             add("BRIEF.md", Path(brief).read_bytes())
         if conf:
             add("lane.conf", conf.encode())
+        for name, path in (files or {}).items():
+            if not FILE_NAME_RE.match(name):
+                raise LaneError(f"bad payload file name {name!r}")
+            add(f"files/{name}", Path(path).read_bytes())
         if secrets:
             add("secrets", ("\n".join(config.check_secret_names(secrets, "needs.secrets")) + "\n").encode())
             sec = cfg.secrets if cfg else config.Secrets()
@@ -395,7 +405,7 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
         conf = slots.lane_conf(cfg, name, host, lease_cpus(job))
     except slots.SlotError as e:
         raise LaneError(str(e)) from e
-    payload = _payload(cmd, job.get("brief"), secret_names, cfg, conf)
+    payload = _payload(cmd, job.get("brief"), secret_names, cfg, conf, job.get("files"))
 
     if not base_ref:
         base_ref = f"refs/fleet/base/{lane_id}"
