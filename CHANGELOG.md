@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 (2026-12-16)
 
 - **`fleet update` fixes from the first real run.** The token prompt failed when a pasted token arrived wrapped across lines or wrapped in bracketed-paste markers, and gave no second try. It now reads the paste visibly (the token is already on screen), joins wrapped lines, strips paste markers and escape codes, checks for `sk-ant-`, and allows 3 tries. The lock-screen step gives up to 3 tries after a wrong password, then points at System Settings > Lock Screen.
 - **CLI audit against better-cli** (`docs/cli-audit.md`): every subcommand rated on the guide's checklist, with evidence and a ranked follow-up list. What it fixed, all additive (existing `--json` shapes and exit codes are unchanged):
