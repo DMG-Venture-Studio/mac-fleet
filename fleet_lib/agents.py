@@ -279,14 +279,30 @@ def apply(raw: dict, policy: Policy | None, brief_text: str | None, job_secrets:
         raise PolicyError("agent.role must be a role name, e.g. \"implement\"")
     if policy is None and role_name is not None:
         policy = builtin(known)
-    if policy is None:  # a job with no role in a repo with no policy: as before policies, models still checked
+    if policy is None:
+        # A job with no role in a repo with no policy: any known model, but the built-in implement role's caps
+        # (budget, turns, permission mode no looser than acceptEdits; bypass only with the usual opt-in).
         if raw.get("model") is not None:
             check_model(raw["model"], known, "agent.model")
-        mode = raw.get("permission_mode") or "acceptEdits"
+        implement = builtin(known).roles["implement"]
+        where = "an [agent] job with no role in a repo with no .fleet/agents.toml (built-in implement limits)"
+        mode = raw.get("permission_mode") or implement.permission_mode
         if mode == "bypassPermissions":
             ok, why = bypass_ok(None, None, raw.get("allow_bypass") is True, driver_allow_bypass)
             if not ok:
                 raise PolicyError(f"agent.permission_mode = \"bypassPermissions\" skips every permission check; {why}")
+        elif mode in PERMISSION_MODES and _rank(mode) > _rank(implement.permission_mode):
+            raise PolicyError(f"{where}: permission_mode {mode!r} is looser than {implement.permission_mode!r}; "
+                              "commit a .fleet/agents.toml with a role that allows it")
+        if has_command:  # a hand-written command: fleet can't add flags to it
+            return out
+        out["permission_mode"] = mode
+        for key, what in (("max_budget_usd", "budget"), ("max_turns", "turn limit")):
+            cap, v = getattr(implement, key), raw.get(key)
+            if v is not None and cap is not None and v > cap:
+                raise PolicyError(f"{where}: {key} {v:g} is above the {what} of {cap:g}; commit a "
+                                  ".fleet/agents.toml with a role that allows more")
+            out[key] = v if v is not None else cap
         return out
     role = policy.role(role_name or policy.default_role)
     where = f"role {role.name} ({policy.source})"

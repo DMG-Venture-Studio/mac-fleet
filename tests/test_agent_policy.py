@@ -166,11 +166,21 @@ def test_role_without_a_policy_file_uses_the_builtin(tmp_path, cfg_file):
     assert job["agent"]["policy"].startswith("built in") and "--max-budget-usd 5" in job["command"]
     with pytest.raises(lanes.LaneError, match="doesn't allow model"):
         lanes.load_job(job_file(repo, 'role = "implement"\nmodel = "claude-opus-5-5"'))
-    # No role, no policy: as before (no budget forced), but the model is still checked.
+    # No role, no policy: any known model, but the built-in implement caps.
     job = lanes.load_job(job_file(repo, 'model = "opus"'))
-    assert "role" not in job["agent"] and "--max-budget-usd" not in job["command"]
+    assert "role" not in job["agent"] and "--model opus" in job["command"]
+    assert "--max-budget-usd 5" in job["command"] and "--max-turns 80" in job["command"]
+    assert "--permission-mode acceptEdits" in job["command"]
+    assert "--max-budget-usd 2" in lanes.load_job(job_file(repo, 'max_budget_usd = 2'))["command"]
+    assert "--permission-mode plan" in lanes.load_job(job_file(repo, 'permission_mode = "plan"'))["command"]
     with pytest.raises(lanes.LaneError, match="isn't a model id fleet knows"):
         lanes.load_job(job_file(repo, 'model = "gpt-5"'))
+    with pytest.raises(lanes.LaneError, match="above the budget of 5"):
+        lanes.load_job(job_file(repo, 'max_budget_usd = 20'))
+    with pytest.raises(lanes.LaneError, match="above the turn limit of 80"):
+        lanes.load_job(job_file(repo, 'max_turns = 200'))
+    with pytest.raises(lanes.LaneError, match="looser than 'acceptEdits'"):
+        lanes.load_job(job_file(repo, 'permission_mode = "auto"'))
 
 
 # ---------- bypass ----------

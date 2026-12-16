@@ -39,7 +39,7 @@ permission_mode = "acceptEdits"                # acceptEdits | auto | dontAsk | 
 allowed_tools = ["Edit", "Write", "Bash(uv run pytest*)"]
 disallowed_tools = ["WebFetch"]
 max_turns = 60
-# max_budget_usd = 5
+# max_budget_usd = 2                          # caps: the role's, or $5 and 80 turns with no policy
 # model = "sonnet"
 
 [needs]

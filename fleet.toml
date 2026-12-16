@@ -69,7 +69,7 @@ tools = ["claude", "codex", "docker", "uv", "git"]
 # Agent lanes (and any lane that bypasses permissions) get only the names their job lists, plus
 # CLAUDE_CODE_OAUTH_TOKEN; other lanes get the whole file.
 
-[agent]
+# [agent]
 # Headless Claude lanes. Each repo's committed .fleet/agents.toml says which model, permission mode,
 # budget and secrets each kind of work gets (`fleet roles --policy`; `fleet audit` drafts one).
 # allow_bypass = true lets roles use permission_mode = "bypassPermissions" without each job saying
