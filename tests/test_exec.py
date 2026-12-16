@@ -208,7 +208,8 @@ def test_exec_ctrl_c_stops_the_lane(worker, monkeypatch):
 
     _hook_sleep(monkeypatch, interrupt)
     assert _exec("--host", "w1", "--id", "c1", "--", "sleep 60") == wait.INTERRUPTED
-    assert lanes.get("c1")["state"] == "stopped"
+    lease = lanes.get("c1")  # stopped on the worker, then cleaned up there
+    assert lease["outcome"] == "stopped" and lease["state"] == "collected" and not _lane_dir(worker, "c1").exists()
 
 
 def test_exec_placement(worker, monkeypatch, capsys):
@@ -241,3 +242,67 @@ def test_exec_dispatch_errors(worker, tmp_path, monkeypatch, capsys):
     assert _exec("--host", "w1", "--json", "--", "true") == wait.DISPATCH_ERROR
     assert json.loads(capsys.readouterr().out)["state"] == "dispatch_error"
     assert config.LANES.exists() is False or lanes.all_leases() == []
+
+
+# ---------- secrets, cleanup, big untracked files ----------
+
+def _lane_dir(worker, lid):
+    return worker.parent / "hosts" / "w1" / ".fleet" / "lanes" / lid
+
+
+@needs_tmux
+def test_exec_secret_reaches_the_command(worker, monkeypatch, capsys):
+    monkeypatch.chdir(worker)
+    env = worker.parent / "hosts" / "w1" / ".fleet" / "secrets.env"
+    env.write_text("export EXEC_TOKEN=s3cret\n")
+    env.chmod(0o600)
+    assert _exec("--host", "w1", "--id", "k1", "--secret", "EXEC_TOKEN", "--secret", "EXEC_TOKEN", "--",
+                 'test "$EXEC_TOKEN" = s3cret && echo ok') == 0
+    assert capsys.readouterr().out.endswith("ok\n")
+    assert lanes.get("k1")["needs"]["secrets"] == ["EXEC_TOKEN"]
+    assert _exec("--host", "w1", "--id", "k2", "--secret", "NOT_THERE", "--", "true") != 0
+
+
+def test_exec_secret_names_are_checked(worker, monkeypatch, capsys):
+    monkeypatch.chdir(worker)
+    assert _exec("--host", "w1", "--secret", "bad-name", "--", "true") == wait.DISPATCH_ERROR
+    assert "--secret: not valid" in capsys.readouterr().err
+    assert exec_.build_job(["true"], secrets=["A", "B", "A"])["needs"]["secrets"] == ["A", "B"]
+
+
+@needs_tmux
+def test_exec_cleans_up_after_success_and_keeps_failures(worker, monkeypatch, capsys):
+    monkeypatch.chdir(worker)
+    assert _exec("--host", "w1", "--id", "d1", "--", "true") == 0
+    assert not _lane_dir(worker, "d1").exists() and lanes.get("d1")["state"] == "collected"
+    assert _exec("--host", "w1", "--id", "d2", "--", "exit 2") == 2
+    assert "kept lane d2" in capsys.readouterr().err
+    assert _lane_dir(worker, "d2").exists() and lanes.get("d2")["state"] == "failed"
+    assert _exec("--host", "w1", "--id", "d3", "--keep", "--json", "--", "true") == 0
+    r = json.loads(capsys.readouterr().out)
+    assert r["kept"] == "--keep" and _lane_dir(worker, "d3").exists()
+    assert _exec("--host", "w1", "--id", "d4", "--pull", "--", "echo x > a.txt") == 0
+    assert not _lane_dir(worker, "d4").exists() and lanes.get("d4")["state"] == "collected"
+
+
+@needs_tmux
+def test_exec_keeps_the_lane_when_pull_falls_back_to_a_branch(worker, monkeypatch, capsys):
+    monkeypatch.chdir(worker)
+    _hook_sleep(monkeypatch, lambda lid: (worker / "a.txt").write_text("edited here meanwhile\n"))
+    assert _exec("--host", "w1", "--id", "d5", "--pull", "--", "sleep 1; echo lane > a.txt") == 0
+    assert "kept lane d5" in capsys.readouterr().err and _lane_dir(worker, "d5").exists()
+
+
+def test_big_untracked_files_warn(worker):
+    (worker / "small.txt").write_text("x")
+    assert exec_.big_untracked_warning(str(worker)) is None
+    with open(worker / "huge.bin", "wb") as f:
+        f.truncate(40 * 1024 * 1024)
+    with open(worker / "big.bin", "wb") as f:
+        f.truncate(20 * 1024 * 1024)
+    (worker / ".gitignore").write_text("ignored.bin\n")
+    with open(worker / "ignored.bin", "wb") as f:
+        f.truncate(100 * 1024 * 1024)
+    w = exec_.big_untracked_warning(str(worker))
+    assert w.startswith("untracked files add 60 MB") and "huge.bin (40 MB), big.bin (20 MB)" in w
+    assert "ignored.bin" not in w

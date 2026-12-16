@@ -22,7 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import events, lanes, remote
+from . import config, events, lanes, remote
 
 DOCKER_RE = re.compile(r"(?<![\w-])(docker|docker-compose|compose|buildx)(?![\w-])")
 _IDENTITY = {
@@ -89,6 +89,34 @@ def snapshot(repo: str, message: str = "fleet exec snapshot") -> tuple[str, bool
     return _git(repo, "commit-tree", tree, *parents, env=_IDENTITY, input=message + "\n"), True
 
 
+BIG_UNTRACKED = 50 * 1024 * 1024
+
+
+def untracked_sizes(repo: str) -> list[tuple[int, str]]:
+    """(bytes, path) of untracked, not-ignored files, biggest first. Read-only (never writes the index)."""
+    res = subprocess.run(["git", "--no-optional-locks", "-C", repo, "ls-files", "--others", "--exclude-standard", "-z"],
+                         capture_output=True)
+    out = []
+    for rel in filter(None, res.stdout.decode(errors="replace").split("\0")):
+        try:
+            out.append((os.lstat(os.path.join(repo, rel)).st_size, rel))
+        except OSError:
+            pass
+    return sorted(out, reverse=True)
+
+
+def big_untracked_warning(repo: str, limit: int = BIG_UNTRACKED, show: int = 3) -> str | None:
+    """A warning when untracked files would add more than `limit` bytes to the snapshot."""
+    files = untracked_sizes(repo)
+    total = sum(n for n, _ in files)
+    if total <= limit:
+        return None
+    mb = lambda n: f"{n / 1048576:.0f} MB"  # noqa: E731
+    top = ", ".join(f"{p} ({mb(n)})" for n, p in files[:show])
+    return (f"untracked files add {mb(total)} to the snapshot; biggest: {top}. "
+            "Add them to .gitignore if the command doesn't need them.")
+
+
 def subdir(repo: str, cwd: str) -> str:
     """cwd relative to the repo root ('' at the root), so the lane runs where you are."""
     try:
@@ -98,7 +126,7 @@ def subdir(repo: str, cwd: str) -> str:
     return "" if str(rel) == "." else rel.as_posix()
 
 
-def build_job(argv: list[str], cwd: str | None = None) -> dict:
+def build_job(argv: list[str], cwd: str | None = None, secrets: list[str] | None = None) -> dict:
     """The in-memory job for `fleet exec`: title and command from argv, needs guessed from it.
 
     est_min is left unset on purpose: place() keeps a job local only when est_min is set and
@@ -110,12 +138,15 @@ def build_job(argv: list[str], cwd: str | None = None) -> dict:
     rel = subdir(repo, cwd)
     run = f"cd {shlex.quote(rel)} && {command}" if rel else command
     title = " ".join(command.split())
+    needs: dict = {"docker": needs_docker(command)}
+    if secrets:
+        needs["secrets"] = config.check_secret_names(list(dict.fromkeys(secrets)), "--secret")
     return {
         "title": (title[:57] + "...") if len(title) > 60 else title,
         "repo": repo,
         "command": run,
         "exec_command": command,
-        "needs": {"docker": needs_docker(command)},
+        "needs": needs,
     }
 
 
@@ -168,3 +199,24 @@ def pull(cfg, lease: dict) -> dict:
                 "branch": f"kept as {out.get('branch')}"}[out["pulled"]]
         lanes._transition(cfg, lease, "collected", f"fleet exec --pull: {what}")
     return out
+
+
+# ---------- cleanup ----------
+
+def clean(cfg, lane_id: str) -> None:
+    """Remove the lane's worktree and directory on the worker and mark the lane collected here.
+
+    The worker's `lane clean`; its bare repo keeps the branch, which costs nothing and lets
+    the next hand-off of this repo be smaller.
+    """
+    lease = lanes.get(lane_id)
+    lanes._check(remote.run(lease["host"], [config.LANE_BIN, "clean", lane_id], timeout=60),
+                 f"{lease['host']}: clean")
+    lease = lanes.get(lane_id)
+    lease["cleaned"] = events.now_iso()
+    if lease["state"] in lanes.TERMINAL:
+        lease["outcome"] = lease["state"]
+        lease["collected"] = lease["cleaned"]
+        lanes._transition(cfg, lease, "collected", "fleet exec: cleaned up on the worker")
+    else:
+        lanes.save(lease)

@@ -454,12 +454,15 @@ def cmd_exec(args: argparse.Namespace) -> int:
     from . import exec_
 
     def make_job(cfg: config.Config) -> dict:
-        job = exec_.build_job(args.command)
+        job = exec_.build_job(args.command, secrets=args.secret)
         if args.id:
             job["id"] = args.id
         return job
 
     def prepare(job: dict) -> None:
+        warning = exec_.big_untracked_warning(job["repo"])
+        if warning:
+            _note(warning)
         sha, changed = exec_.snapshot(job["repo"], f"fleet exec snapshot: {job['title']}")
         job["ref"] = sha
         job["exec"] = {"command": job["exec_command"], "snapshot": sha, "head": exec_.head_sha(job["repo"]),
@@ -468,13 +471,10 @@ def cmd_exec(args: argparse.Namespace) -> int:
             _note(f"sending your working tree as {sha[:12]} (uncommitted and untracked files included; "
                   "nothing in your repo changes)")
 
-    def after(cfg: config.Config, result: dict) -> None:
-        if not args.pull:
-            return
+    def pull(cfg: config.Config, result: dict) -> None:
         lid = result["lane"]["id"]
         if result["state"] != "done":
-            _note(f"--pull: the lane didn't succeed ({result['state']}), so nothing was pulled. "
-                  f"Its branch is on the worker: fleet collect {lid}")
+            _note(f"--pull: the lane didn't succeed ({result['state']}), so nothing was pulled")
             result["pull"] = {"pulled": "skipped", "why": result["state"]}
             return
         try:
@@ -491,6 +491,37 @@ def cmd_exec(args: argparse.Namespace) -> int:
         else:
             _note(f"--pull: the lane's changes don't apply cleanly to your working tree (it changed since the "
                   f"snapshot); left them on branch {p['branch']}. Review: {p['review']}")
+
+    def tidy(cfg: config.Config, result: dict) -> None:
+        """Remove the lane from the worker unless there's something to inspect, or --keep."""
+        lid = result["lane"]["id"]
+        state = result["state"]
+        if state in ("timeout", "lost"):
+            return  # still running, or the worker isn't answering
+        keep = None
+        if args.keep:
+            keep = "--keep"
+        elif state == "failed":
+            keep = "the command failed"
+        elif (result.get("pull") or {}).get("pulled") in ("branch", "error"):
+            keep = "its changes didn't come back cleanly"
+        if keep:
+            result["kept"] = keep
+            _note(f"kept lane {lid} on {result['lane']['host']} ({keep}): fleet attach {lid} · "
+                  f"fleet collect {lid} · fleet collect {lid} --clean when done")
+            return
+        try:
+            exec_.clean(cfg, lid)
+            result["cleaned"] = True
+        except (lanes.LaneError, subprocess.SubprocessError, OSError) as e:
+            _note(f"couldn't clean up lane {lid} on the worker: {e}. Later: fleet collect {lid} --clean")
+            result["cleaned"] = False
+
+    def after(cfg: config.Config, result: dict) -> None:
+        if args.pull:
+            pull(cfg, result)
+        tidy(cfg, result)
+        result["lane"] = lanes.get(result["lane"]["id"])
 
     return _blocking(args, make_job, local_ok=args.local_ok, prepare=prepare, after=after)
 
@@ -943,6 +974,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="on success, apply the lane's changes to your working tree (or keep them as lane/<id>)")
     ex.add_argument("--timeout", metavar="DURATION", help="stop waiting after e.g. 90s, 30m, 2h (exit 124)")
     ex.add_argument("--local-ok", action="store_true", help="if no worker fits, run it here instead of exiting 120")
+    ex.add_argument("--secret", action="append", metavar="NAME",
+                    help="env var the command needs from the worker's secrets (repeatable; sets needs.secrets)")
+    ex.add_argument("--keep", action="store_true",
+                    help="keep the lane's worktree on the worker (by default it's removed unless the command failed)")
     ex.add_argument("--fresh", action="store_true", help="probe now instead of using a recent probe")
     ex.add_argument("--id", help=argparse.SUPPRESS)
     ex.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)

@@ -75,6 +75,9 @@ No job file and no commit needed. `fleet exec` sends your working tree as it is 
 - **Nothing in your repo changes.** The snapshot is a commit built from a copy of your index (`GIT_INDEX_FILE`), so your refs, index, stash and files stay as they were. Its objects are written to your repo's object store with nothing pointing at them, and `git gc` prunes them after two weeks.
 - **Placement is automatic.** An `exec` always goes to a worker (there's no `est_min` to keep it local), and it needs Docker on the worker if the command mentions `docker`, `compose` or `buildx`. If no worker fits it exits 120; `--local-ok` runs it here instead. `--host <mac>` skips placement.
 - **Results.** Without `--pull`, only the output and the exit code come back. With `--pull`, if the command succeeded, its changes are applied to your working tree (not staged). If you edited the same lines in the meantime, they're left on branch `lane/<id>` instead, and fleet says so.
+- **Cleanup.** When the lane ends, its worktree on the worker is removed, unless the command failed (kept so you can `fleet attach` or `fleet collect` it) or `--pull` fell back to a branch. fleet says which lanes it kept. `--keep` always keeps it.
+- **Secrets.** `--secret NAME` (repeatable) sets `needs.secrets`: placement only picks a worker that can provide `NAME` over SSH, and the command sees it as `$NAME` (see [How do lanes get secrets?](#how-do-lanes-get-secrets)).
+- **Big untracked files.** If untracked, not-ignored files add more than 50 MB to the snapshot, fleet warns and names the biggest. It still sends them; add them to `.gitignore` if the command doesn't need them.
 - **Quoting.** The command runs as-is in the worker's login shell (zsh on macOS). One argument is a shell line: in `fleet exec -- 'echo $HOME'`, `$HOME` expands on the worker. Several arguments are passed as exactly those words (`fleet exec -- pytest -k "a and b"`), after your own shell has expanded them. Put fleet's options before `--`.
 - `--timeout 30m`, `--json`, Ctrl-C and the exit codes work as in [`fleet run --wait`](#waiting-for-a-job-fleet-run---wait).
 
@@ -447,7 +450,7 @@ Yes. The contract is the CLI, which outputs JSON, plus an event stream.
 | `fleet place job.toml --json` | `{host, reason, ranked, rejected}`; host is a name, `"local"` or `null` | 0 placed, 2 nothing fits |
 | `fleet run job.toml --json` | `{dispatched, lane}` | 0 started, 3 stay local, 2 nothing fits, 1 error |
 | `fleet run --wait job.toml --json` | `{dispatched, state, exit, rc, lane, log, log_tail}` | the job's own code; 120 nothing fits, 121 stopped, 122 lost, 124 timeout, 125 dispatch error, 130 Ctrl-C (stay-local jobs run here) |
-| `fleet exec --json [--pull] -- <command>` | as `run --wait`, plus `pull` (`applied`, `branch`, `nothing`, `skipped`) with `--pull` | the command's own code; same fleet codes as `run --wait` |
+| `fleet exec --json [--pull] -- <command>` | as `run --wait`, plus `pull` (`applied`, `branch`, `nothing`, `skipped`) with `--pull`, and `cleaned` or `kept` | the command's own code; same fleet codes as `run --wait` |
 | `fleet lanes --json`, `fleet collect <id> --json` | lane records, branch, commits, diffstat | |
 | `fleet board --json` | this Mac, workers, lanes, queue, per-repo rollup, insights | |
 | `fleet propose job.toml --json`, `fleet queue --json` | proposals across repos | |
