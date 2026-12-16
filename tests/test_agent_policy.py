@@ -40,7 +40,7 @@ def job_file(repo, agent: str, needs: str = "", brief: str = "Add the export end
              extra: str = "") -> Path:
     (repo / "brief.md").write_text(brief)
     p = repo / "job.toml"
-    p.write_text(f'title = "t"\nbrief = "brief.md"\n{extra}[agent]\n{agent}\n' + (f"[needs]\n{needs}\n" if needs else ""))
+    p.write_text(f'title = "t"\nrepo = "."\nbrief = "brief.md"\n{extra}[agent]\n{agent}\n' + (f"[needs]\n{needs}\n" if needs else ""))
     return p
 
 
@@ -203,10 +203,10 @@ def test_bypass_needs_the_job_or_the_driver_and_the_policy_can_forbid(tmp_path, 
     assert not ok and "forbids it" in why
     # A hand-written bypass command without an [agent] role: the driver opt-in is enough, as allow_bypass was.
     legacy = make_repo(tmp_path, None, name="legacy")
-    (legacy / "job.toml").write_text('command = "claude -p x --dangerously-skip-permissions"\n')
+    (legacy / "job.toml").write_text('repo = "."\ncommand = "claude -p x --dangerously-skip-permissions"\n')
     assert lanes.load_job(legacy / "job.toml")["command"].endswith("--dangerously-skip-permissions")
     with pytest.raises(lanes.LaneError, match="forbids it"):
-        (forbid / "job.toml").write_text('command = "claude -p x --dangerously-skip-permissions"\n')
+        (forbid / "job.toml").write_text('repo = "."\ncommand = "claude -p x --dangerously-skip-permissions"\n')
         lanes.load_job(forbid / "job.toml")
 
 
@@ -292,7 +292,7 @@ def test_agent_lane_sees_only_its_named_secrets(worker, cfg_file, monkeypatch, c
     from fleet_lib import wait
     home = _secrets_worker(worker)
     (worker / "brief.md").write_text("Add the export endpoint.\n")
-    (worker / "job.toml").write_text('title = "agent"\nbrief = "brief.md"\n[agent]\nmodel = "sonnet"\n'
+    (worker / "job.toml").write_text('title = "agent"\nrepo = "."\nbrief = "brief.md"\n[agent]\nmodel = "sonnet"\n'
                                       '[needs]\nsecrets = ["GH_TOKEN"]\n')
     git(worker, "add", "-A")
     git(worker, "commit", "-qm", "job")
@@ -306,7 +306,7 @@ def test_agent_lane_sees_only_its_named_secrets(worker, cfg_file, monkeypatch, c
     assert "has GH_TOKEN" in out and "has CLAUDE_CODE_OAUTH_TOKEN" in out
     assert "no OTHER_SECRET" in out and "no DOPPLER_TOKEN" in out
     # A plain lane is unchanged: it still gets the whole file.
-    (worker / "plain.toml").write_text('command = "echo other=${OTHER_SECRET:-unset}"\n')
+    (worker / "plain.toml").write_text('repo = "."\ncommand = "echo other=${OTHER_SECRET:-unset}"\n')
     git(worker, "add", "-A")
     git(worker, "commit", "-qm", "plain")
     rc = cli.main(["run", "--wait", "--interval", "0.2", str(worker / "plain.toml")])
@@ -319,7 +319,7 @@ def test_scoped_lane_refused_when_the_worker_env_file_is_old(worker, cfg_file, m
     home = _secrets_worker(worker)
     (home / ".fleet" / "env").write_text('if [ -f "$HOME/.fleet/secrets.env" ]; then . "$HOME/.fleet/secrets.env"; fi\n')
     (worker / "brief.md").write_text("Add the export endpoint.\n")
-    (worker / "job.toml").write_text('title = "agent"\nbrief = "brief.md"\n[agent]\nmodel = "sonnet"\n')
+    (worker / "job.toml").write_text('title = "agent"\nrepo = "."\nbrief = "brief.md"\n[agent]\nmodel = "sonnet"\n')
     git(worker, "add", "-A")
     git(worker, "commit", "-qm", "job")
     monkeypatch.setattr(probe, "cached", lambda cfg, *a: [view("w1", lanes_running=0)])

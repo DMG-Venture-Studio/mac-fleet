@@ -88,9 +88,9 @@ def _policy(repo: str | None, ref: str, cfg: config.Config, where: str):
         raise LaneError(f"{where}: {e}") from None
 
 
-def _job_repo(job: dict, near: Path | None = None) -> str | None:
-    """The repo a job's policy comes from: its `repo`, else the repo holding the job file, else the cwd."""
-    for cand in (job.get("repo"), str(near) if near else None, os.getcwd()):
+def _job_repo(job: dict) -> str | None:
+    """The repo a job's policy comes from: the one it will run in, its `repo` or else the cwd (as dispatch)."""
+    for cand in (job.get("repo"), os.getcwd()):
         if not cand:
             continue
         res = subprocess.run(["git", "-C", cand, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
@@ -190,7 +190,7 @@ def load_job(path: str | Path, cfg: config.Config | None = None) -> dict:
         job["brief"] = str(brief.resolve())
     if job.get("repo"):
         job["repo"] = str((p.parent / job["repo"]).expanduser().resolve())
-    policy = _policy(_job_repo(job, p.parent), job.get("ref", "HEAD"), cfg, str(p))
+    policy = _policy(_job_repo(job), job.get("ref", "HEAD"), cfg, str(p))
     resolve_agent(job, str(p), cfg, policy)
     if not job.get("command"):
         raise LaneError(f"{p}: `command` is required (or an [agent] table, which builds it)")
