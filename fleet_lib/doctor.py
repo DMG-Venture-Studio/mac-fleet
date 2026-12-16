@@ -19,7 +19,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config, discover, lanes, logs, mesh, pins, probe, remote
+from . import config, discover, lanes, logs, mesh, pins, probe, queue, remote
+from . import specs as sp
 from . import worker_setup as ws
 
 SEVERITY = {"error": 0, "warn": 1, "info": 2}
@@ -299,7 +300,9 @@ true'
 AGENT_AUTH_FIX = (
     "From the driver, without anyone at the worker: `ssh -t {h} claude` and type /login, then open the link it prints "
     "in your browser here. If it still says signed out over SSH (the login Keychain is locked in SSH sessions), "
-    "run `ssh -t {h} claude setup-token` and give lanes the token as CLAUDE_CODE_OAUTH_TOKEN in ~/.zshenv on {h}"
+    "run `ssh -t {h} claude setup-token` and give lanes the token as CLAUDE_CODE_OAUTH_TOKEN in ~/.fleet/secrets.env on {h}: "
+    "`ssh {h} 'umask 077; cat >> ~/.fleet/secrets.env'`, paste `export CLAUDE_CODE_OAUTH_TOKEN=...`, then Ctrl-D "
+    "(the same route as every other lane secret; see the README, How do lanes get secrets?)"
 )
 
 
@@ -428,11 +431,106 @@ def check_pins(cfg: config.Config, views: list[dict]) -> list[Finding]:
     return out
 
 
-def run(cfg: config.Config, hours: float = 24 * 7, fresh: bool = True, engines_check: bool = True) -> dict:
+def secret_wants(cfg: config.Config, jobs: list[dict] | None = None) -> list[tuple[str, list[str]]]:
+    """(what wants them, secret names): [secrets] names, each open queue item, and job files given to doctor."""
+    wants: list[tuple[str, list[str]]] = []
+    if cfg.secrets.names:
+        wants.append(("[secrets] names in fleet.toml", list(cfg.secrets.names)))
+    for p in queue.all_proposals(queue.OPEN):
+        names = list(((p.get("job") or {}).get("needs") or {}).get("secrets") or [])
+        if names:
+            wants.append((f"queued job {p['id']} ({p['job'].get('title', '')[:50]})", names))
+    for j in jobs or []:
+        names = list((j.get("needs") or {}).get("secrets") or [])
+        if names:
+            wants.append((f"job {j.get('_path') or j.get('title') or j['command'][:40]}", names))
+    return wants
+
+
+def check_secrets(cfg: config.Config, views: list[dict], jobs: list[dict] | None = None) -> list[Finding]:
+    """Per job and worker: can the worker hand the named secrets to a lane over plain SSH? Names only, never values."""
+    out: list[Finding] = []
+    wants = secret_wants(cfg, jobs)
+    provider = cfg.secrets.provider
+    for v in views:
+        if not v.get("reachable") or not v.get("provisioned", True):
+            continue
+        n = v["name"]
+        have = v.get("secrets") or {}
+        mode = v.get("secrets_file_mode") or ""
+        if mode and re.fullmatch(r"[0-7]{3,4}", mode) and int(mode, 8) & 0o077:
+            out.append(Finding("warn", "secrets", "secrets file mode", f"~/.fleet/secrets.env is mode {mode}; other users can read it",
+                               f"ssh {n} chmod 600 .fleet/secrets.env", n))
+        if provider == "doppler" and wants:
+            state = v.get("secrets_provider")
+            if state == "missing":
+                out.append(Finding("warn", "secrets", "secrets provider", "The doppler CLI isn't installed here",
+                                   "Install the doppler CLI on that Mac (Homebrew: `brew install dopplerhq/cli/doppler`, or Doppler's install script into ~/.local/bin)", n))
+            elif state == "failed":
+                out.append(Finding("warn", "secrets", "secrets provider",
+                                   "doppler couldn't list secret names over SSH (no DOPPLER_TOKEN, or the token can't read this project/config)",
+                                   "Put a service token in ~/.fleet/secrets.env on that Mac: see the README, Secrets", n))
+        for who, names in wants:
+            missing = [s for s in names if s in have and not have[s]]
+            unchecked = [s for s in names if s not in have]
+            if missing:
+                out.append(Finding("warn", "secrets", "secret not readable over SSH",
+                                   f"{who} needs {', '.join(missing)}; this Mac can't provide {'it' if len(missing) == 1 else 'them'} "
+                                   "without a login session, so placement skips it",
+                                   "Add `export NAME=...` to ~/.fleet/secrets.env on that Mac (mode 600)"
+                                   + (", or add the name to Doppler" if provider else ", or set [secrets] provider = \"doppler\"")
+                                   + ". The login Keychain is locked over SSH, so Keychain items don't count", n))
+            if unchecked:
+                out.append(Finding("info", "secrets", "secret not checked", f"{who} needs {', '.join(unchecked)}; the last probe didn't check",
+                                   "Run `fleet doctor` without --no-probe", n))
+    return out
+
+
+def check_reboot(cfg: config.Config, views: list[dict]) -> list[Finding]:
+    """Does each reachable worker come back by itself after a reboot? One SSH round trip each, read-only."""
+    out: list[Finding] = []
+    hosts = [v for v in views if v.get("reachable")]
+
+    def one(v: dict) -> tuple[dict, str | None]:
+        try:
+            res = remote.run_script(v["name"], sp.REBOOT_SCRIPT, timeout=20)
+            return v, res.stdout.decode(errors="replace") if res.returncode == 0 else None
+        except (subprocess.TimeoutExpired, OSError):
+            return v, None
+
+    for v, text in remote.parallel(one, hosts):
+        n = v["name"]
+        if text is None:
+            out.append(Finding("info", "host", "unattended reboot", "Couldn't read FileVault, pmset and Tailscale settings", "", n))
+            continue
+        r = sp.parse_reboot(text)
+        prof = {}
+        hp = config.HOSTS / f"{n}.json"
+        if hp.exists():
+            prof = json.loads(hp.read_text()).get("profile") or {}
+        verdict = sp.reboot_verdict(r, v.get("hostname") or n, docker="orbstack" in prof.get("casks", []))
+        if verdict["unattended"]:
+            out.append(Finding("info", "host", "unattended reboot", "Comes back unattended after reboot: yes "
+                               "(FileVault off, boot-time Tailscale daemon running)", "", n))
+        else:
+            out.append(Finding("warn", "host", "unattended reboot",
+                               "Comes back unattended after reboot: no. " + "; ".join(verdict["reasons"]),
+                               "; ".join(verdict["fixes"]), n))
+        for note in verdict["notes"]:
+            out.append(Finding("info", "host", "unattended reboot", note, "", n))
+    return out
+
+
+def run(cfg: config.Config, hours: float = 24 * 7, fresh: bool = True, engines_check: bool = True,
+        jobs: list[dict] | None = None, reboot_check: bool = True) -> dict:
     since = time.time() - hours * 3600
-    views = probe.probe_all(cfg) if fresh else (probe.cached(cfg, 10**9) or [])
+    extra = [s for j in (jobs or []) for s in ((j.get("needs") or {}).get("secrets") or [])]
+    views = probe.probe_all(cfg, secrets=extra) if fresh else (probe.cached(cfg, 10**9) or [])
     findings = check_driver(cfg) + check_notify(cfg, since) + check_hosts(cfg, views, since) + check_lanes(cfg, since)
     findings += check_agent_auth(cfg, views)
+    findings += check_secrets(cfg, views, jobs)
+    if reboot_check:
+        findings += check_reboot(cfg, views)
     if engines_check:
         findings += check_engines(cfg, views)
     findings += check_pins(cfg, views)

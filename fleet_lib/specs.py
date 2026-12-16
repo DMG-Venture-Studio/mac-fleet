@@ -36,6 +36,9 @@ for d in /opt/homebrew/bin /usr/local/bin /opt/local/sbin /opt/local/bin "$HOME/
   case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$d:$PATH" ;; esac
 done
 export PATH
+# Secrets for lanes: `export NAME=value` lines (for example DOPPLER_TOKEN) in ~/.fleet/secrets.env, mode 600.
+# You write that file; fleet never writes it or reads its values, it only checks which names are set.
+if [ -f "$HOME/.fleet/secrets.env" ]; then . "$HOME/.fleet/secrets.env"; fi
 """
 
 # If Docker isn't answering, nudge OrbStack to start (works once it has been opened by hand).
@@ -44,6 +47,80 @@ HEALTH_SCRIPT = (
     "else open -ga OrbStack 2>/dev/null; echo docker=none; fi; "
     'echo "uptime=$(uptime | sed -e "s/.*up //" -e "s/,.*//")"'
 )
+
+
+# What decides whether a worker comes back by itself after a reboot. Read-only, no sudo.
+# `defaults read ... autoLoginUser` fails harmlessly when auto-login is off.
+REBOOT_SCRIPT = r"""
+echo "filevault=$(fdesetup status 2>/dev/null | head -n 1)"
+echo "authrestart=$(fdesetup supportsauthrestart 2>/dev/null | head -n 1)"
+echo "autologin=$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null)"
+echo "autorestart=$(pmset -g 2>/dev/null | awk '$1 == "autorestart" {print $2}')"
+if pmset -g batt 2>/dev/null | grep -q InternalBattery; then echo laptop=1; else echo laptop=0; fi
+D=
+for l in homebrew.mxcl.tailscale sh.brew.tailscale org.macports.tailscale com.tailscale.tailscaled; do
+  if [ -f "/Library/LaunchDaemons/$l.plist" ]; then D="$D${D:+,}$l"; fi
+done
+echo "ts_daemon=$D"
+if pgrep -x tailscaled >/dev/null 2>&1; then echo ts_daemon_running=1; else echo ts_daemon_running=0; fi
+if [ -d /Applications/Tailscale.app ]; then echo ts_app=1; else echo ts_app=0; fi
+"""
+
+TS_DAEMON_FIX = ("Run Tailscale as the boot-time daemon: quit and delete Tailscale.app, then rerun bootstrap.sh "
+                 "(MacPorts: `sudo port load tailscale`; Homebrew: `sudo brew services start tailscale`)")
+
+
+def parse_reboot(text: str) -> dict:
+    d = parse_kv(text)
+    fv = d.get("filevault", "")
+    return {
+        "filevault": True if "is On" in fv else False if "is Off" in fv else None,
+        "authrestart": d.get("authrestart", "").lower() == "true",
+        "autologin": d.get("autologin", ""),
+        "autorestart": d.get("autorestart", ""),
+        "laptop": d.get("laptop") == "1",
+        "ts_daemon": [x for x in d.get("ts_daemon", "").split(",") if x],
+        "ts_daemon_running": d.get("ts_daemon_running") == "1",
+        "ts_app": d.get("ts_app") == "1",
+    }
+
+
+def reboot_verdict(r: dict, host: str = "<mac>", docker: bool = False) -> dict:
+    """Does this Mac come back on the tailnet, reachable over SSH, after a reboot with nobody at it? And why."""
+    reasons: list[str] = []
+    fixes: list[str] = []
+    notes: list[str] = []
+    if r["filevault"] is None:
+        reasons.append("couldn't read FileVault status (`fdesetup status`)")
+    elif r["filevault"]:
+        reasons.append("FileVault is on: after a reboot it waits at the unlock screen, with no network or SSH, "
+                       "until someone types a password there")
+        if r["authrestart"]:
+            fixes.append(f"For planned reboots: `ssh -t {host} sudo fdesetup authrestart` (unlocks once on the way back up). "
+                         "Unplanned ones (power cut, crash, a macOS update) still stop at the unlock screen; "
+                         "turn FileVault off on this worker if nothing on it needs encryption at rest")
+        else:
+            fixes.append("This Mac doesn't support `fdesetup authrestart`, so every reboot needs someone at it; "
+                         "turn FileVault off on this worker if nothing on it needs encryption at rest")
+    if r["ts_daemon"] and r["ts_daemon_running"]:
+        pass
+    elif r["ts_daemon"]:
+        reasons.append(f"the boot-time Tailscale daemon is installed ({', '.join(r['ts_daemon'])}) but tailscaled isn't running")
+        fixes.append("Start it: `sudo port load tailscale` (MacPorts) or `sudo brew services start tailscale` (Homebrew)")
+    elif r["ts_app"]:
+        reasons.append("Tailscale runs only as the app, which starts after someone logs in, so the Mac stays off the tailnet")
+        fixes.append(TS_DAEMON_FIX)
+    else:
+        reasons.append("no boot-time Tailscale daemon found")
+        fixes.append(TS_DAEMON_FIX)
+    if not r["laptop"] and r["autorestart"] == "0":
+        # A reboot doesn't depend on it; a power cut does. A note, not a "no".
+        notes.append(f"autorestart is off, so it stays off after a power cut until someone presses the power button. "
+                     f"Fix: `ssh -t {host} sudo pmset -a autorestart 1` (or `fleet up`, which sets it on desktops)")
+    if r["filevault"] is False and not r["autologin"] and docker:
+        notes.append("No automatic login: SSH and lanes come back, but OrbStack (Docker) waits until someone logs in. "
+                     "Turn on automatic login for this user in System Settings > Users & Groups if Docker lanes must come back too")
+    return {"unattended": not reasons, "reasons": reasons, "fixes": fixes, "notes": notes}
 
 
 @dataclass

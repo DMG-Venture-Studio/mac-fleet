@@ -276,10 +276,14 @@ def cmd_probe(args: argparse.Namespace) -> int:
     return 0
 
 
-def _views(cfg: config.Config, fresh: bool) -> tuple[list[dict], float]:
+def _views(cfg: config.Config, fresh: bool, secrets: list[str] | None = None) -> tuple[list[dict], float]:
     views = None if fresh else probe.cached(cfg)
+    if views is not None and secrets:
+        # A cached probe that didn't check one of these secret names can't answer for it.
+        if any(v.get("reachable") and any(s not in (v.get("secrets") or {}) for s in secrets) for v in views):
+            views = None
     if views is None:
-        views = probe.probe_all(cfg)
+        views = probe.probe_all(cfg, secrets=secrets)
     ts = json.loads(config.PROBE.read_text())["ts"] if config.PROBE.exists() else 0
     return views, ts
 
@@ -291,7 +295,7 @@ def _decide(cfg: config.Config, job: dict, fresh: bool):
             needs.repo = lanes.repo_info(job.get("repo"))[1]
         except lanes.LaneError:
             pass
-    views, ts = _views(cfg, fresh)
+    views, ts = _views(cfg, fresh, needs.secrets)
     d = place(needs, views, lanes.pending_by_host(ts), cfg.local_below_min)
     logs.placement({"source": "place", "repo": needs.repo, "title": job.get("title") or job["command"][:60],
                     "host": d.host, "reason": d.reason, "rejected": d.rejected})
@@ -562,7 +566,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
 def cmd_doctor(args: argparse.Namespace) -> int:
     cfg = config.load()
     collected = doctor.collect_workers() if args.collect else None
-    r = doctor.run(cfg, hours=args.hours, fresh=not args.no_probe, engines_check=not args.no_engines)
+    jobs = []
+    for path in args.job or []:
+        j = lanes.load_job(path)
+        j["_path"] = path
+        jobs.append(j)
+    r = doctor.run(cfg, hours=args.hours, fresh=not args.no_probe, engines_check=not args.no_engines,
+                   jobs=jobs, reboot_check=not args.no_reboot)
     if collected:
         r["worker_snapshots"] = collected
     if args.bundle:
@@ -829,6 +839,8 @@ def main(argv: list[str] | None = None) -> int:
     dr.add_argument("--hours", type=float, default=24 * 7, help="history window (default 168)")
     dr.add_argument("--no-probe", action="store_true", help="use the last probe instead of probing now")
     dr.add_argument("--no-engines", action="store_true", help="skip the Docker Desktop / OrbStack checks")
+    dr.add_argument("--no-reboot", action="store_true", help="skip the unattended-reboot check (FileVault, Tailscale daemon)")
+    dr.add_argument("--job", action="append", help="also check this job file's needs.secrets on every worker (repeatable)")
     up = add("up", cmd_up, "discover, onboard and provision every online fleet Mac")
     up.add_argument("--only", help="comma-separated short names to provision")
     up.add_argument("--plan", action="store_true", help="discover and write targets, but don't connect")

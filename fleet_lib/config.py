@@ -34,6 +34,18 @@ DRIVER = "local"  # name the main Mac goes by on the board
 LANE_BIN = ".fleet/bin/lane"  # relative to the worker's home; SSH commands start there
 
 TOOL_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+SECRET_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")  # an environment variable name
+SCOPE_RE = re.compile(r"^[A-Za-z0-9._-]+$")  # a Doppler project or config name
+SECRET_PROVIDERS = ("", "doppler")
+
+
+@dataclass
+class Secrets:
+    """[secrets] in fleet.toml: where lanes get secrets. Only names live here, never values."""
+    provider: str = ""  # "" (only ~/.fleet/secrets.env on each worker) or "doppler"
+    project: str = ""  # Doppler project; leave empty with a service token (it is scoped already)
+    config: str = ""  # Doppler config
+    names: list[str] = field(default_factory=list)  # names every probe checks, so doctor can warn early
 
 
 @dataclass
@@ -60,6 +72,27 @@ class Config:
     apps: dict[str, dict] = field(default_factory=dict)  # pinned app downloads for MacPorts Macs
     driver_name: str = ""  # what `fleet roles` calls the driver; default: this Mac's hostname
     lid_closed: bool | None = None  # [laptop] lid_closed: keep laptops awake with the lid shut
+    secrets: Secrets = field(default_factory=Secrets)
+
+
+def check_secret_names(names, where: str = "secrets") -> list[str]:
+    names = list(names or [])
+    bad = [n for n in names if not isinstance(n, str) or not SECRET_RE.match(n)]
+    if bad:
+        raise ValueError(f"{where}: not valid environment variable names: {', '.join(map(str, bad))}")
+    return list(dict.fromkeys(names))
+
+
+def load_secrets(raw: dict | None) -> Secrets:
+    raw = dict(raw or {})
+    provider = str(raw.get("provider", "") or "").lower()
+    if provider not in SECRET_PROVIDERS:
+        raise ValueError(f"[secrets] provider must be \"doppler\" or unset, not {provider!r}")
+    scope = {k: str(raw.get(k, "") or "") for k in ("project", "config")}
+    for k, v in scope.items():
+        if v and not SCOPE_RE.match(v):
+            raise ValueError(f"[secrets] {k} {v!r} has characters fleet won't pass to a shell")
+    return Secrets(provider=provider, names=check_secret_names(raw.get("names"), "[secrets] names"), **scope)
 
 
 def packages(section: dict) -> list[str]:
@@ -98,4 +131,5 @@ def load(path: Path | None = None) -> Config:
         apps={k: dict(v) for k, v in (raw.get("apps") or {}).items() if isinstance(v, dict)},
         repos=dict(raw.get("repos", {})),
         driver_name=str(fleet.get("driver", "")),
+        secrets=load_secrets(raw.get("secrets")),
     )

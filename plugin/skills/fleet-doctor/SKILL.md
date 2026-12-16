@@ -42,7 +42,9 @@ description: Diagnose mac-fleet problems from checks and locally collected logs,
 |---|---|---|
 | Lane fails in under 20s | Tool missing, bad command, or the agent CLI isn't logged in on that Mac | the `harness auth` / `fast failure` findings, `fleet logs <id>` |
 | Lane `lost` | The Mac slept, rebooted (FileVault waits at the unlock screen) or left the tailnet | the `lost lanes` finding, `probe.jsonl`, that Mac's snapshot |
-| Mac never chosen | On battery, Docker down, no free lanes, missing tool, or a relayed link for heavy jobs | `fleet place <job> --json` → `rejected` |
+| Mac never chosen | On battery, Docker down, no free lanes, missing tool or secret, or a relayed link for heavy jobs | `fleet place <job> --json` → `rejected` |
+| Lane exits 78 at once | The job's `needs.secrets` names a variable the worker can't provide over SSH | the `secret not readable over SSH` finding; the user adds it to `~/.fleet/secrets.env` on that Mac or to Doppler. Never ask for, print or copy the value |
+| Worker gone after a reboot | FileVault waiting at the unlock screen, or Tailscale only as the app | the `unattended reboot` finding; someone must unlock it once, then follow its fix |
 | Mac unreachable | Asleep, Tailscale off, or Remote Login off | `tailscale status` on the driver |
 | cmux not updating | No watcher running, or cmux calls failing | the `watcher` and `cmux calls failing` findings |
 | Lane fails with the wrong tool version, or "uv/node not found" | The worker's SSH or lane shell finds a different binary than the repo pins (for example MacPorts' uv ahead of `~/.local/bin`, or a PATH fix only in `~/.zshrc`) | the `version pins` findings name the binary that wins in each shell and any matching copy further down PATH |

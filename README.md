@@ -109,6 +109,7 @@ docker = false
 arch = "any"           # any | x86_64 | arm64
 data = "light"         # heavy = never over a relayed link
 est_min = 40           # short jobs stay on the driver
+secrets = ["GH_TOKEN"] # env var names the worker must provide over SSH (see Secrets below)
 ```
 
 For work that isn't an agent, drop `[agent]` and set `command = "make check"` (any CLI, run in a login shell in a fresh worktree) and list its binaries in `needs.tools`.
@@ -167,6 +168,40 @@ Exit codes other than the job's own are kept high so they don't overlap common j
 | 130 | interrupted with Ctrl-C; the lane was stopped |
 
 A job that itself exits 120 to 130 can't be told apart from these by code alone. `--json` reports `state` (`done`, `failed`, `local`, `nothing_fits`, `stopped`, `lost`, `timeout`, `dispatch_error`, `interrupted`) for that.
+## How do lanes get secrets?
+
+A job lists the environment variable **names** it needs under `[needs] secrets`. Fleet never sees, copies or logs the values; it only checks which names each worker can provide.
+
+**Why not the Keychain?** The macOS login Keychain unlocks when someone logs in at the Mac. A lane runs over SSH with nobody logged in there, so the Keychain is locked: `security find-generic-password` fails or pops a password dialog on a screen nobody is looking at. Moving Keychain items to a worker means a GUI session on that worker and someone approving there. Lanes don't use the Keychain.
+
+Each worker gets secrets one of two ways, both readable over plain SSH:
+
+1. **`~/.fleet/secrets.env` on the worker.** Lines of `export NAME=value`, mode 600. You write it; fleet never writes it or reads its values, and `fleet up` leaves it alone. `~/.fleet/env` (sourced from `~/.zshenv`) loads it, so lanes and `ssh <mac> cmd` see the same variables. From the driver, without sitting at the worker:
+
+   ```sh
+   ssh fleet-i9b 'umask 077; cat >> ~/.fleet/secrets.env'   # paste: export NAME=value, then Ctrl-D
+   ```
+
+2. **Doppler (recommended for more than a couple of secrets).** Put one Doppler **service token** in each worker's `~/.fleet/secrets.env` as `export DOPPLER_TOKEN=dp.st....`, install the `doppler` CLI on each worker (Homebrew: `brew install dopplerhq/cli/doppler`; elsewhere Doppler's install script, which can put it in `~/.local/bin` with no sudo; `fleet up` doesn't install it yet), and tell fleet:
+
+   ```toml
+   [secrets]
+   provider = "doppler"
+   # project = "prove-land"   # leave both unset with a service token; it's already scoped to one config
+   # config = "ci"
+   names = ["GH_TOKEN"]       # checked on every probe, so doctor warns before a job needs them
+   ```
+
+   A probe asks Doppler for secret names only (`doppler secrets --only-names`). A lane whose secrets aren't already in its environment runs as `doppler run --no-fallback --only-secrets <missing names> -- <command>`, so only the names the job asked for are injected and no fallback copy is written to disk.
+
+What fleet does with the names:
+
+- `fleet place` and `fleet drain` skip a worker that can't provide a needed secret, and say which: `not i9b: can't read secret DB_URL over SSH`.
+- `fleet doctor` warns per job and worker when a named secret can't be read over SSH. It checks `[secrets] names`, every queued job, and any job file you pass with `--job`. It also flags a `secrets.env` other users can read, and a Doppler CLI that is missing or can't list names.
+- A lane started with `--host` on a worker that lacks a secret fails at once with exit code 78, naming the missing variables and nothing else.
+- Container lanes (`[needs] image`) get the named secrets as `docker run -e NAME`: names only, docker reads the values from the lane's environment.
+- `[agent]` lanes: put `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in `~/.fleet/secrets.env` and list it in `secrets`, and the agent signs in without the Keychain.
+- Values never go into `state/`, logs, events or lane payloads. A command that prints a secret will put it in its own lane log, so don't print them.
 
 ## How do I coordinate work across several repos and agent sessions?
 
@@ -301,7 +336,7 @@ Progress appears on `fleet board` and in a panel in `fleet top`. `fleet doctor` 
 ## How does mac-fleet decide which Mac runs a job?
 
 1. **Probe.** `fleet probe` makes one SSH round trip per Mac. It reads memory pressure, load, running lanes, whether the Mac is on the charger, thermal throttling, whether OrbStack is running, installed tools, which repos are already there, and the connection type from `tailscale ping` (local network, direct or relayed). No agent runs on the workers.
-2. **Filter.** A Mac is skipped if it's unprovisioned, unreachable, on battery, the wrong chip type, missing a tool, without a running OrbStack when the job needs Docker, out of free lanes or memory, or on a relayed link for a heavy-data job.
+2. **Filter.** A Mac is skipped if it's unprovisioned, unreachable, on battery, the wrong chip type, missing a tool or a needed secret, without a running OrbStack when the job needs Docker, out of free lanes or memory, or on a relayed link for a heavy-data job.
 3. **Score.** The rest are ranked by free lanes, free memory, whether the repo is already there, connection type, thermal headroom and load.
 4. **Explain.** The pick comes with one line of reasons, and every rejected Mac says why. Interactive jobs and jobs shorter than `local_below_min` (3 minutes by default) stay on the driver.
 
@@ -353,6 +388,20 @@ It catches, among other things:
 - stuck or lost lanes and failing notifiers
 - a repo's pinned tool versions (uv, Node and others) that a worker's SSH or lane shell doesn't match, naming the binary that wins
 - a repo's `.fleet/worker-setup.sh` that failed or wasn't committed
+- secrets a job names that a worker can't read over SSH
+- whether each worker **comes back unattended after a reboot** (below)
+
+### Does each worker come back by itself after a reboot?
+
+`fleet doctor` gives every reachable worker a verdict, **comes back unattended after reboot: yes or no**, with the reasons. It reads, over SSH and without sudo:
+
+- FileVault (`fdesetup status`). With FileVault on, a rebooted Mac waits at the unlock screen with no network and no SSH until someone types a password at it. That makes the verdict **no**.
+- Whether `fdesetup authrestart` is supported. If it is, planned reboots can unlock once on the way back up: `ssh -t <mac> sudo fdesetup authrestart`. Unplanned ones (power cut, crash, a macOS update) still stop at the unlock screen, so on a worker whose disk holds nothing that needs encryption at rest, turning FileVault off is the hands-off choice.
+- Automatic login. SSH and lanes don't need it, but OrbStack is an app and starts only after a login. Doctor notes this on Docker workers. macOS disables automatic login while FileVault is on.
+- `autorestart` from `pmset` (power back on after a power cut). It doesn't affect a reboot, so when it's off on a desktop doctor adds a note rather than a **no**. `fleet up` turns it on for desktops. `[laptop] lid_closed` (`disablesleep`) doesn't affect reboots either.
+- Whether Tailscale runs as the boot-time daemon (a launchd system job such as `org.macports.tailscale` or `homebrew.mxcl.tailscale`) or only as the Tailscale app, which starts after a login and leaves the Mac off the tailnet until then.
+
+There's no `fleet reboot` command yet: `authrestart` needs sudo on the worker, so run the line above yourself.
 
 ## How does mac-fleet compare to other options?
 
@@ -409,7 +458,7 @@ Headless ones, yes; interactive ones, no. A lane with an `[agent]` table runs `c
 No. Code moves between your own Macs over SSH. Tailscale coordinates the connections but doesn't carry your repository.
 
 **What happens if a worker sleeps or reboots mid-job?**
-The lane is marked `lost` once its lease expires. The output saved so far stays on the driver, and any commits stay on the worker. Run it again with `fleet run`, and placement picks a Mac that's up.
+The lane is marked `lost` once its lease expires. The output saved so far stays on the driver, and any commits stay on the worker. Run it again with `fleet run`, and placement picks a Mac that's up. `fleet doctor` tells you whether each worker comes back by itself after a reboot.
 
 **I have agents running in several repos. Will offloading from one starve the others?**
 Not if the work goes through the queue. `fleet drain` gives each repo a fair share of free lanes, weighted by `priority` and capped by `max_lanes`. `fleet board` shows every repo's sessions, lanes and waiting work in one place.
@@ -450,6 +499,7 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 - Every fleet Mac trusts every other fleet Mac over SSH. `fleet rm <name>` followed by `fleet up` revokes a machine.
 - Lane commands run as your user on the worker, with whatever that machine's agent CLI is allowed to do.
 - A repo's `.fleet/worker-setup.sh` runs as your user on every worker, with no sudo and no terminal. Only what's committed at `HEAD` ships, so review it like any other code in the repo.
+- Secrets: fleet handles only their names. Values live in `~/.fleet/secrets.env` (mode 600, written by you) or in Doppler, and never pass through the driver, `state/`, logs or events.
 
 ## Project layout
 

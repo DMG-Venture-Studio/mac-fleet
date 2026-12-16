@@ -109,7 +109,12 @@ cmd_run() { # runs inside tmux
   # Login shell so the command sees the same PATH you get in Terminal.
   local sh=/bin/zsh; [ -x "$sh" ] || sh=/bin/bash
   set +e
-  "$sh" -lc "cd \"\$FLEET_WORKTREE\" && . \"$dir/payload/cmd.sh\"" 2>&1 | tee -a "$dir/log"
+  if [ -f "$dir/payload/secrets" ]; then
+    # The job names secrets: check them (and fetch missing ones from the provider) inside the login shell.
+    "$sh" -lc "exec \"$SELF\" _exec \"$id\" \"$sh\"" 2>&1 | tee -a "$dir/log"
+  else
+    "$sh" -lc "cd \"\$FLEET_WORKTREE\" && . \"$dir/payload/cmd.sh\"" 2>&1 | tee -a "$dir/log"
+  fi
   local rc="${PIPESTATUS[0]}"
   set -e
   trap - INT TERM
@@ -125,6 +130,44 @@ cmd_run() { # runs inside tmux
   else
     put "$id" "state=failed" "rc=$rc" "ended=$(now)"
   fi
+}
+
+cmd_exec() { # runs in the lane's login shell when the job has needs.secrets; prints names, never values
+  local id="$1" sh="$2" dir="$LANES/$1" n missing="" f
+  valid_id "$id"
+  set +eu
+  # The user's own env files, whatever they hold.
+  # shellcheck disable=SC1090
+  for f in "$FLEET_DIR/env" "$FLEET_DIR/secrets.env"; do [ -f "$f" ] && . "$f" >/dev/null 2>&1; done
+  while IFS= read -r n || [ -n "$n" ]; do
+    case "$n" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+    [ -n "${!n:-}" ] || missing="$missing${missing:+,}$n"
+  done < "$dir/payload/secrets"
+  cd "$FLEET_WORKTREE" || exit 1
+  if [ -z "$missing" ]; then
+    # $1 expands in the child shell, not here.
+    # shellcheck disable=SC2016
+    exec "$sh" -lc '. "$1"' lane "$dir/payload/cmd.sh"
+  fi
+  local pf="$dir/payload/secrets-provider" provider="" project="" config=""
+  if [ -f "$pf" ]; then
+    provider="$(sed -n 's/^provider=//p' "$pf" | head -n 1)"
+    project="$(sed -n 's/^project=//p' "$pf" | head -n 1)"
+    config="$(sed -n 's/^config=//p' "$pf" | head -n 1)"
+  fi
+  if [ "$provider" = doppler ] && command -v doppler >/dev/null 2>&1; then
+    echo "lane: reading $missing from Doppler" >&2
+    set -- doppler run --no-fallback --only-secrets "$missing"
+    [ -n "$project" ] && set -- "$@" --project "$project"
+    [ -n "$config" ] && set -- "$@" --config "$config"
+    # $1 expands in the child shell, not here.
+    # shellcheck disable=SC2016
+    exec "$@" -- "$sh" -lc '. "$1"' lane "$dir/payload/cmd.sh"
+  fi
+  echo "lane: this worker can't provide secret(s) $missing over SSH." >&2
+  if [ "$provider" = doppler ]; then echo "lane: the doppler CLI isn't installed here." >&2; fi
+  echo "lane: put them in ~/.fleet/secrets.env (mode 600), or set [secrets] provider in fleet.toml. See the README, Secrets." >&2
+  exit 78
 }
 
 row() {
@@ -204,6 +247,7 @@ case "$sub" in
   receive) cmd_receive "$@" ;;
   start) cmd_start "$@" ;;
   _run) cmd_run "$@" ;;
+  _exec) cmd_exec "$@" ;;
   status) cmd_status "$@" ;;
   stop) cmd_stop "$@" ;;
   log) cmd_log "$@" ;;
