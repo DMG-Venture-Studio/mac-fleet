@@ -216,7 +216,7 @@ def test_roles_user_paragraph(fleet_state):
     md = roles.user_paragraph(cfg)
     assert md.startswith("## Extra compute (fleet)\n\n")
     assert "This Mac (m1) has 2 worker Macs: i9a (14 lanes), i9b." in md
-    assert "`fleet exec -- <command>`" in md and "more than 3 minutes" in md and "one per shard" in md
+    assert "`fleet exec -q -- <command>`" in md and "`fleet test -q -- <pytest args>`" in md and "more than 3 minutes" in md and "one per shard" in md
     assert "Docker and compose builds" in md and "Stay local for quick checks" in md and "`fleet: FLEET-ERROR`" in md
     plain = roles.user_paragraph(cfg, markdown=False)
     assert "`" not in plain and not plain.startswith("##")

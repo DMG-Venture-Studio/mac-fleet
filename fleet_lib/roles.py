@@ -86,14 +86,15 @@ def user_paragraph(cfg: config.Config, markdown: bool = True) -> str:
         who = f"worker Macs (none set up yet; until {c('fleet up')} adds one, {c('fleet exec')} runs commands here)"
     lines = [
         f"This Mac ({driver_name(cfg)}) has {who}. Treat them as extra compute: "
-        f"{c('fleet exec -- <command>')}, run from any git repo, sends the working tree as it is "
+        f"{c('fleet exec -q -- <command>')}, run from any git repo, sends the working tree as it is "
         "(uncommitted and untracked files included), streams the output and exits with the command's status, "
         "like running it here. When no worker can take it, it runs it here instead and says so in one line.",
         f"Reach for it for full test suites and anything likely to take more than {threshold} minutes, "
         f"Docker and compose builds (it sets {c('needs.docker')} itself), and long suites that split: "
-        f"for a pytest suite, {c('fleet test -- <pytest args>')} shards it by test id across every free lane and "
+        f"for a pytest suite, {c('fleet test -q -- <pytest args>')} shards it by test id across every free lane and "
         "gives back one summary and one junit; for other work, start several "
         f"{c('fleet exec')} calls in parallel, one per shard, instead of one long local run. "
+        f"{c('-q')} keeps fleet's own progress lines out of the output (warnings and failures still show). "
         f"Add {c('--pull')} when the command changes files you want back.",
         f"Stay local for quick checks under {threshold} minutes, a single test you are iterating on, interactive "
         "commands, and anything that needs this Mac's screen, Keychain or files outside the repo.",

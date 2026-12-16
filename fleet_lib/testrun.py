@@ -972,7 +972,10 @@ def render(res: dict, lines: int = SUMMARY_LINES) -> str:
             out += [f"  {t[:200]}" for t in tail]
     if res.get("not_run"):
         out.append(f"{len(res['not_run'])} test(s) did not run, e.g. {res['not_run'][0]}")
-    out.append(f"junit: {res['junit']} · logs: {res['dir']}")
+    if Path(res["junit"]).parent == Path(res["dir"]):  # the default: say the folder once
+        out.append(f"junit: {res['junit']} (summary.json and shard logs in the same folder)")
+    else:
+        out.append(f"junit: {res['junit']} · logs: {res['dir']}")
     if res["failures"]:
         out.append("rerun only the failures: fleet test --rerun-failed")
     return "\n".join(out)

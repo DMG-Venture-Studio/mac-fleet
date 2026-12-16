@@ -98,7 +98,7 @@ Only on the driver. **Workers don't host interactive sessions.** They run fleet 
 
 `fleet roles` prints this as a short paragraph for a repo's `CLAUDE.md`, naming your driver and workers from `fleet.toml` and the known machines (`--plain` for plain text, `--json` for both). Set `driver = "m1"` under `[fleet]` to choose the driver's name; it defaults to the hostname.
 
-`fleet roles --user` prints the user-level version for `~/.claude/CLAUDE.md`: the workers are extra compute that any session can reach for with `fleet exec` (full suites, Docker builds, anything over `local_below_min` minutes, shards in parallel) and `fleet test` (a pytest suite sharded by test id), and what stays local. It names the workers and their lanes from the last `fleet up`.
+`fleet roles --user` prints the user-level version for `~/.claude/CLAUDE.md`: the workers are extra compute that any session can reach for with `fleet exec -q` (full suites, Docker builds, anything over `local_below_min` minutes, shards in parallel) and `fleet test -q` (a pytest suite sharded by test id; `-q` keeps fleet's progress lines out of the session), and what stays local. It names the workers and their lanes from the last `fleet up`.
 
 ## How sessions find the fleet
 
@@ -108,8 +108,8 @@ A SessionStart hook (`plugin/hooks/session-start.sh`) runs `fleet status` from c
 
 ```text
 fleet ready: 2 workers, 10 lanes free (docker, x86_64); 32 CPU threads; 38 GB RAM free; tools claude, docker, uv; probed 4m ago.
-Without asking, run work likely to take over 3 min (full test suites, docker/compose builds, long builds) as `fleet exec -- <cmd>`: it sends the working tree, streams output, exits with the command's status, and runs it here instead if no worker can take it.
-pytest suites: `fleet test -- <pytest args>` shards by test id across up to 10 free lanes and gives back one short summary (exit 0 passed, 1 failures; don't hand-shard pytest). Other splittable work: parallel `fleet exec` calls, one per shard (`fleet preflight` first). Keep quick checks, single tests and interactive commands local.
+Without asking, run work likely to take over 3 min (full test suites, docker/compose builds, long builds) as `fleet exec -q -- <cmd>`: it sends the working tree, streams output, exits with the command's status, and runs it here instead if no worker can take it.
+pytest suites: `fleet test -q -- <pytest args>` shards by test id across up to 10 free lanes and gives back one short summary (exit 0 passed, 1 failures; don't hand-shard pytest). Other splittable work: parallel `fleet exec` calls, one per shard (`fleet preflight` first). Keep quick checks, single tests and interactive commands local.
 Only a stderr line starting `fleet: FLEET-ERROR` means the fleet failed (any exit code alone is the command's): then run it locally, don't ask the user to fix the fleet, mention it once at the end. More: fleet-offload skill.
 ```
 
@@ -172,7 +172,7 @@ fleet test: 1 failed, 198 passed, 1 skipped in 16.1s · 4 shards on w1, w2 · ma
 FAILED tests/test_math.py::test_broken (tests/test_math.py:8)
   AssertionError: arithmetic
   assert (1 + 1) == 3
-junit: ~/.local/share/fleet/state/test-runs/1216-092939-4133/junit.xml · logs: ~/.local/share/fleet/state/test-runs/1216-092939-4133
+junit: ~/.local/share/fleet/state/test-runs/1216-092939-4133/junit.xml (summary.json and shard logs in the same folder)
 rerun only the failures: fleet test --rerun-failed
 ```
 

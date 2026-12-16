@@ -307,14 +307,14 @@ def hook_text(s: dict) -> str:
                 "fleet exec probes again before placing, so it may still work.")
     lines = [head]
     if state == "busy":
-        lines.append(f"Every lane is taken; `fleet exec -- <cmd>` still works for jobs over {mins} min "
+        lines.append(f"Every lane is taken; `fleet exec -q -- <cmd>` still works for jobs over {mins} min "
                      "(it runs here when no worker can take it).")
     else:
         lines.append(f"Without asking, run work likely to take over {mins} min (full test suites, docker/compose builds, "
-                     "long builds) as `fleet exec -- <cmd>`: it sends the working tree, streams output, exits with the "
+                     "long builds) as `fleet exec -q -- <cmd>`: it sends the working tree, streams output, exits with the "
                      "command's status, and runs it here instead if no worker can take it.")
         if t.get("lanes_free", 0) > 1:
-            lines.append(f"pytest suites: `fleet test -- <pytest args>` shards by test id across up to {t['lanes_free']} "
+            lines.append(f"pytest suites: `fleet test -q -- <pytest args>` shards by test id across up to {t['lanes_free']} "
                          "free lanes and gives back one short summary (exit 0 passed, 1 failures; don't hand-shard pytest). "
                          "Other splittable work: parallel `fleet exec` calls, one per shard (`fleet preflight` first). "
                          "Keep quick checks, single tests and interactive commands local.")

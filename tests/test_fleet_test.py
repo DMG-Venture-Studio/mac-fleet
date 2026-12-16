@@ -139,6 +139,14 @@ def test_summary_is_short_and_capped():
     assert lines[-1] == "rerun only the failures: fleet test --rerun-failed"
 
 
+def test_summary_names_the_run_folder_once():
+    text = testrun.render(_res(junit="/state/test-runs/r1/junit.xml", dir="/state/test-runs/r1"))
+    assert text.splitlines()[-1] == "junit: /state/test-runs/r1/junit.xml (summary.json and shard logs in the same folder)"
+    assert text.count("/state/test-runs/r1") == 1
+    text = testrun.render(_res(junit="/elsewhere/j.xml", dir="/state/test-runs/r1"))  # --junitxml outside the run
+    assert text.splitlines()[-1] == "junit: /elsewhere/j.xml · logs: /state/test-runs/r1"
+
+
 def test_exit_codes():
     assert testrun.exit_code(_res())[0] == 0
     assert testrun.exit_code(_res(counts={"failed": 1}))[0] == 1

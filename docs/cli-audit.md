@@ -85,7 +85,7 @@ Measured in a throwaway home with two fake workers and three finished lanes, and
 |---|---|---|---|
 | `fleet exec -- <cmd>`, success, fleet's stderr | 5 lines, ~430 bytes (sending tree, lane -> host, done rc=0, log path, cleaned up) | 0 with `-q` | On failure `-q` keeps 2 lines: the log path and where the kept lane is. Without `-q` nothing changes. |
 | `fleet exec --json` | ~2.1 KB for `echo hi` (the whole lane record) | ~90 bytes with `--fields exit,state,log_tail` | |
-| `fleet test` | one summary line, failures capped by `--summary-lines` | same | Already compact. The last line repeats the run directory twice (follow-up 11). |
+| `fleet test` | one summary line, failures capped by `--summary-lines`; the last line named the run directory twice | the run directory once | Otherwise already compact. |
 | `fleet status --brief` | 2 lines | same | The hook text is at most six lines. |
 | `fleet doctor` | one header, ~170 bytes a finding, each with a fix | same | `--json --fields counts,findings` drops `hosts` and timing. |
 | `fleet lanes` | table, 50-character titles, collected lanes hidden | same | `--json` is ~300 bytes a lane; `--fields id,state,rc` ~60. |
@@ -103,10 +103,12 @@ Done in this change:
 6. **Examples and exit codes in `--help`**, `fleet help <command>`, `fleet --version`, and a "start here" block in `fleet --help`.
 7. **`fleet completion zsh|bash`**, generated from the parser.
 8. **`fleet rm`'s error goes to stderr.** Exit code unchanged.
+9. **Sessions are told to use `-q`**: the SessionStart hook, `fleet roles --user` and the fleet-offload skill say `fleet exec -q -- <cmd>` and `fleet test -q -- <pytest args>` (was follow-up 1).
+10. **`fleet test` names its run folder once** on its last line (was follow-up 11).
 
 ## Follow-ups (not done: risky or large), ranked
 
-1. **Point the SessionStart hook and the fleet-offload skill at `fleet exec -q` and `fleet test -q`.** This is where `-q` pays off, because sessions run what the hook tells them. It changes what every session is told, so it should soak first and get its own review.
+1. ~~Point the SessionStart hook and the fleet-offload skill at `fleet exec -q` and `fleet test -q`.~~ Done: the hook text, `fleet roles --user`, the fleet-offload skill and its references now say `fleet exec -q -- <cmd>` and `fleet test -q -- <pytest args>`.
 2. **Lane `rc` is a string (`"0"`) in lane records and exec's JSON while `exit` is a number.** Add a numeric field next to it rather than change it; the hook and skills read `rc`.
 3. **Semantic exit codes** (3 not found, 75 transient, 78 config) for errors that exit 1 today. That breaks callers that test for 1, so it needs a major version. Until then `error.code` in the JSON carries the same information.
 4. **`--json` and `--dry-run` for `approve`, `reject`, `stop`, `rm` and `logs`** (`logs --json` as a list of lines). Additive, but each needs its own result shape.
@@ -116,5 +118,5 @@ Done in this change:
 8. **`--debug`**: show a traceback for unexpected exceptions only when asked, and say "this is a bug, run with --debug" otherwise.
 9. **`fleet up` on first contact** asks for a password through an interactive ssh. Add `--no-input` to fail fast with "run `fleet up` in a terminal" when a password would be needed.
 10. **NDJSON for `fleet watch` and `drain --watch`** with `--json`.
-11. **`fleet test`'s last line repeats the run directory** (`junit: <dir>/junit.xml · logs: <dir>`). Print the directory once.
+11. ~~`fleet test`'s last line repeats the run directory.~~ Done: `junit: <run>/junit.xml (summary.json and shard logs in the same folder)`; both paths only when `--junitxml` points elsewhere.
 12. **The envelope as the default `--json`** in a future major version, retiring the per-command shapes.
