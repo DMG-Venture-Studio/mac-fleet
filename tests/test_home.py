@@ -87,7 +87,7 @@ def _checkout(path: Path) -> Path:
     (path / "fleet_lib").mkdir(parents=True)
     (path / "fleet").write_text(f'#!/bin/sh\necho "checkout {path.name} args=$*"\n')
     (path / "fleet").chmod(0o755)
-    return path
+    return path.resolve()
 
 
 def _shim(tmp_path, shim, hostname="studio", **extra):
@@ -301,3 +301,43 @@ def test_migrate_refuses_while_a_watcher_runs(old_checkout):
     with pytest.raises(home.MigrateError, match="fleet watch"):
         home.migrate(old_checkout)
     assert (old_checkout / "state").is_dir()
+
+
+# ---------- ./fleet recording its checkout ----------
+
+def _script_checkout(path):
+    """A stand-in checkout: the real ./fleet script, a .git marker and a fleet_lib folder."""
+    path.mkdir(parents=True)
+    shutil.copy(ROOT / "fleet", path / "fleet")
+    (path / ".git").mkdir()
+    (path / "fleet_lib").mkdir()
+    return path.resolve()
+
+
+def _run_fleet(checkout, home, **env):
+    stub = home.parent / "stub-bin"
+    stub.mkdir(exist_ok=True)
+    (stub / "uv").write_text("#!/bin/sh\nexit 0\n")  # never actually starts fleet
+    (stub / "uv").chmod(0o755)
+    e = {"PATH": f"{stub}:/usr/bin:/bin", "HOME": str(home), **env}
+    return subprocess.run(["bash", str(checkout / "fleet"), "status"], env=e, capture_output=True, text=True)
+
+
+def test_checkout_records_itself_only_when_nothing_valid_is_recorded(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    rec = home / ".config" / "fleet" / "home"
+    mine = _script_checkout(tmp_path / "mine")
+    other = _script_checkout(tmp_path / "other")
+    assert _run_fleet(mine, home).returncode == 0
+    assert rec.read_text().strip() == str(mine)  # nothing recorded: record it
+    _run_fleet(other, home)
+    assert rec.read_text().strip() == str(mine)  # a valid one is kept: no hijack
+    agent = _script_checkout(tmp_path / "proj" / ".claude" / "worktrees" / "agent-1")
+    rec.write_text("/no/such/checkout\n")
+    _run_fleet(agent, home)
+    assert rec.read_text().strip() == "/no/such/checkout"  # never from an agent worktree
+    _run_fleet(other, home, FLEET_NO_RECORD="1")
+    assert rec.read_text().strip() == "/no/such/checkout"  # opted out
+    _run_fleet(other, home)
+    assert rec.read_text().strip() == str(other)  # the recorded one is gone: replace it

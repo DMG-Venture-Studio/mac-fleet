@@ -307,17 +307,18 @@ def hook_text(s: dict) -> str:
                 "fleet exec probes again before placing, so it may still work.")
     lines = [head]
     if state == "busy":
-        lines.append(f"Every lane is taken; `fleet exec --local-ok -- <cmd>` still works for jobs over {mins} min "
-                     "(it runs here when nothing fits).")
+        lines.append(f"Every lane is taken; `fleet exec -- <cmd>` still works for jobs over {mins} min "
+                     "(it runs here when no worker can take it).")
     else:
         lines.append(f"Without asking, run work likely to take over {mins} min (full test suites, docker/compose builds, "
-                     "long builds) as `fleet exec --local-ok -- <cmd>`: it sends the working tree, streams output and "
-                     "exits with the command's status.")
+                     "long builds) as `fleet exec -- <cmd>`: it sends the working tree, streams output, exits with the "
+                     "command's status, and runs it here instead if no worker can take it.")
         if t.get("lanes_free", 0) > 1:
             lines.append(f"Splittable suites: up to {t['lanes_free']} `fleet exec` calls in parallel, one per shard "
                          "(`fleet preflight` first, ~3 s). Keep quick checks, single tests and interactive commands local.")
-    lines.append("Exit 120-125 or a fleet error means the fleet failed, not your command: run it locally, don't ask "
-                 "the user to fix the fleet, mention it once at the end. More: fleet-offload skill.")
+    lines.append("Only a stderr line starting `fleet: FLEET-ERROR` means the fleet failed (any exit code alone is the "
+                 "command's): then run it locally, don't ask the user to fix the fleet, mention it once at the end. "
+                 "More: fleet-offload skill.")
     repo = s.get("repo") or {}
     if repo.get("lanes_running"):
         ids = ", ".join(x["id"] for x in repo["lanes_running"][:4])

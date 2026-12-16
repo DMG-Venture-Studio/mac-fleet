@@ -28,6 +28,10 @@ TIMEOUT = 124  # --timeout passed; the lane keeps running
 DISPATCH_ERROR = 125  # bad job file, unknown host, hand-off or start failed
 INTERRUPTED = 130  # Ctrl-C; the lane was stopped on the worker
 
+# States whose exit code is the fleet's, not the command's. `fleet exec` and `run --wait` print
+# `fleet: FLEET-ERROR <code> <state>: <why>` on stderr for these (a command can exit 124 itself).
+FLEET_FAILURES = ("nothing_fits", "stopped", "lost", "timeout", "dispatch_error")
+
 EXIT = {
     "nothing_fits": NOTHING_FITS,
     "stopped": STOPPED,

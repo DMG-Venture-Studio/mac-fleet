@@ -82,20 +82,20 @@ def user_paragraph(cfg: config.Config, markdown: bool = True) -> str:
     if names:
         who = f"{len(names)} worker Mac{'s' if len(names) != 1 else ''}: {', '.join(names)}"
     else:
-        who = f"worker Macs (none set up yet; until {c('fleet up')} adds one, {c('fleet exec')} exits 120)"
+        who = f"worker Macs (none set up yet; until {c('fleet up')} adds one, {c('fleet exec')} runs commands here)"
     lines = [
         f"This Mac ({driver_name(cfg)}) has {who}. Treat them as extra compute: "
         f"{c('fleet exec -- <command>')}, run from any git repo, sends the working tree as it is "
         "(uncommitted and untracked files included), streams the output and exits with the command's status, "
-        "like running it here.",
+        "like running it here. When no worker can take it, it runs it here instead and says so in one line.",
         f"Reach for it for full test suites and anything likely to take more than {threshold} minutes, "
         f"Docker and compose builds (it sets {c('needs.docker')} itself), and long suites that split: "
         f"start several {c('fleet exec')} calls in parallel, one per shard, instead of one long local run. "
         f"Add {c('--pull')} when the command changes files you want back.",
         f"Stay local for quick checks under {threshold} minutes, a single test you are iterating on, interactive "
         "commands, and anything that needs this Mac's screen, Keychain or files outside the repo.",
-        f"Secrets go by name ({c('--secret NAME')}), never by value. If it exits 120 (no worker fits), "
-        f"run the command here or pass {c('--local-ok')}.",
+        f"Secrets go by name ({c('--secret NAME')}), never by value. Only a stderr line starting "
+        f"{c('fleet: FLEET-ERROR')} means the fleet failed (an exit code alone is the command's): then run it here.",
         "Never open a session on a worker or SSH there by hand; this Mac is the only seat.",
     ]
     text = " ".join(lines)

@@ -420,6 +420,15 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
     remote_only = getattr(args, "remote_only", False)
 
     def done(result: dict) -> int:
+        if result["state"] in wait.FLEET_FAILURES:
+            # One fixed line, so a caller can tell the fleet failing from the command exiting 120-125 itself.
+            why = result.get("why") or result.get("error") or result.get("reason") or result["state"]
+            lane = result.get("lane")
+            if isinstance(lane, dict) and result["state"] in ("timeout", "stopped", "lost"):
+                why = f"lane {lane['id']} {result['state']} on {lane['host']}"
+            first = str(why).strip().splitlines()[0] if str(why).strip() else result["state"]
+            print(f"fleet: FLEET-ERROR {result['exit']} {result['state']}: {first}", file=sys.stderr, flush=True)
+            result["fleet_error"] = True
         if args.json:
             _json(result)
         return result["exit"]
@@ -439,7 +448,8 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
             if d is not None:
                 for h, r in d.rejected.items():
                     note(f"  not {h}: {r}")
-            return done({"dispatched": False, "state": state, "exit": code, **extra, **(d.to_dict() if d else {})})
+            return done({"dispatched": False, "state": state, "exit": code, "why": why, **extra,
+                         **(d.to_dict() if d else {})})
         note(f"{why}; running here instead")
         return here(job, d, why)
 

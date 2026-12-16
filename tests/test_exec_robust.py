@@ -67,7 +67,13 @@ def test_remote_only_keeps_exit_120(provisioned, monkeypatch, capsys):
     monkeypatch.chdir(worker)
     monkeypatch.setattr(remote, "run_script", lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired("ssh", 1)))
     assert _exec("--remote-only", "--", "echo ran > ran.txt") == wait.NOTHING_FITS
-    assert "no worker reachable" in capsys.readouterr().err and not (worker / "ran.txt").exists()
+    err = capsys.readouterr().err
+    assert "fleet: FLEET-ERROR 120 nothing_fits: no worker reachable\n" in err and not (worker / "ran.txt").exists()
+    # A command's own 124 (as from `timeout`) has no FLEET-ERROR line: only that line marks a fleet failure.
+    assert _exec("--", "exit 124") == 124
+    assert "FLEET-ERROR" not in capsys.readouterr().err
+    assert _exec("--remote-only", "--json", "--", "true") == wait.NOTHING_FITS
+    assert json.loads(capsys.readouterr().out)["fleet_error"] is True
 
 
 def test_failed_hand_off_runs_here_and_marks_the_worker_unreachable(provisioned, monkeypatch, capsys):

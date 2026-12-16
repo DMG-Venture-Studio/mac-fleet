@@ -69,6 +69,7 @@ def test_wait_timeout_leaves_lane_running(worker, tmp_path, capsys):
     assert _run("--host", "w1", "--id", "wt", "--timeout", "1s", _job(tmp_path, worker, "sleep 60")) == wait.TIMEOUT
     _, err = capsys.readouterr()
     assert "timed out" in err and "fleet stop wt" in err
+    assert "fleet: FLEET-ERROR 124 timeout: lane wt timeout on w1" in err
     assert lanes.get("wt")["state"] in lanes.ACTIVE
     lanes.stop(cli.config.load(), "wt")
 

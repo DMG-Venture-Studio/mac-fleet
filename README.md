@@ -106,14 +106,14 @@ A SessionStart hook (`plugin/hooks/session-start.sh`) runs `fleet status` from c
 
 ```text
 fleet ready: 2 workers, 10 lanes free (docker, x86_64); 32 CPU threads; 38 GB RAM free; tools claude, docker, uv; probed 4m ago.
-Without asking, run work likely to take over 3 min (full test suites, docker/compose builds, long builds) as `fleet exec --local-ok -- <cmd>`: it sends the working tree, streams output and exits with the command's status.
+Without asking, run work likely to take over 3 min (full test suites, docker/compose builds, long builds) as `fleet exec -- <cmd>`: it sends the working tree, streams output, exits with the command's status, and runs it here instead if no worker can take it.
 Splittable suites: up to 10 `fleet exec` calls in parallel, one per shard (`fleet preflight` first, ~3 s). Keep quick checks, single tests and interactive commands local.
-Exit 120-125 or a fleet error means the fleet failed, not your command: run it locally, don't ask the user to fix the fleet, mention it once at the end. More: fleet-offload skill.
+Only a stderr line starting `fleet: FLEET-ERROR` means the fleet failed (any exit code alone is the command's): then run it locally, don't ask the user to fix the fleet, mention it once at the end. More: fleet-offload skill.
 ```
 
-`fleet busy` and `fleet stale (last probe 3h ago)` get the same short block, adjusted. When no worker answered the last probe the session gets one line, `fleet offline: run locally (...)`. When fleet isn't set up, on a worker Mac, inside a lane, or with `FLEET_HOOK=0` in the environment, it gets nothing. The hook runs on `startup`, `clear` and `compact`.
+`fleet busy` and `fleet stale (last probe 3h ago)` get the same short block, adjusted. When no worker answered the last probe the session gets one line, `fleet offline: run locally (...)`. When fleet isn't set up, on a worker Mac, inside a lane, or with `FLEET_HOOK=0` in the environment, it gets nothing. The hook runs on `startup`, `resume`, `clear` and `compact`.
 
-The hook can't slow a session down or break it. It reads only files on this Mac (no SSH), gives up after 1.5 s (`FLEET_HOOK_TIMEOUT`) and kills what it started, never prints an error, and always exits 0. A warm `fleet status` takes about 0.1 s; the very first one after installing the plugin may be cut off while uv sets up fleet's Python, and then the hook says nothing that once.
+The hook can't slow a session down or break it. It reads only files on this Mac (no SSH), gives up after 1.5 s (`FLEET_HOOK_TIMEOUT`) and kills what it started, never prints an error, and always exits 0. A warm `fleet status` takes about 0.1 s; the very first one after installing the plugin may be cut off while uv sets up fleet's Python. Then the hook says nothing that once and finishes the setup in the background (one at a time, detached), so the next session gets its lines. `FLEET_HOOK_REFRESH=0` turns off that warm-up and the background probe `fleet status` would start.
 
 **`fleet status [--brief] [--json]`** is the same view for you: the verdict (`fleet ready: ...`, `fleet busy: ...`, `fleet stale (last probe 3h ago)`, `fleet offline: run locally` or `not set up`), then online workers, free lanes, CPU threads, RAM, Docker, architectures, tools, lanes running for the repo you're in, and a row per worker with when it was last seen. It reads known machines, the last probe, the probe history and the lane records, and never connects to a worker. When the last probe is older than `[status] refresh_after_min` (default 10), it starts one `fleet probe` in the background, detached, single-flight through `state/probe.refresh.lock`, at most every 2 minutes and cut off after 90 s, so the next call is fresh. `[status] stale_after_min` (default 60) sets when the verdict says stale. `--no-refresh` skips the background probe.
 
@@ -134,12 +134,16 @@ fleet exec -- 'docker compose run --rm tests && echo "ran on $(hostname)"'
 No job file and no commit needed. `fleet exec` sends your working tree as it is now (uncommitted changes and untracked files included, ignored files left out), runs the command on a worker in the same subfolder you ran it from, streams its output, and exits with its exit code. A Makefile target can wrap it as `check-remote: ; fleet exec -- make check`.
 
 - **Nothing in your repo changes.** The snapshot is a commit built from a copy of your index (`GIT_INDEX_FILE`), so your refs, index, stash and files stay as they were. Its objects are written to your repo's object store with nothing pointing at them, and `git gc` prunes them after two weeks.
-- **Placement is automatic.** An `exec` always goes to a worker (there's no `est_min` to keep it local), and it needs Docker on the worker if the command mentions `docker`, `compose` or `buildx`. If no worker fits it exits 120; `--local-ok` runs it here instead. `--host <mac>` skips placement.
+- **Placement is automatic.** An `exec` always goes to a worker (there's no `est_min` to keep it local), and it needs Docker on the worker if the command mentions `docker`, `compose` or `buildx`. `--host <mac>` skips placement.
+- **Never a hard dependency.** When no worker fits, no worker answers, or the hand-off fails before the command starts, `exec` runs the command here instead, in the directory you ran it from, streams its output and exits with its status. One stderr line says why: `fleet: no worker reachable; running here instead`. The placement probe gives up on a worker after 3 s to connect and 5 s in all, so an offline fleet or a Mac with no network costs a few seconds; a worker a hand-off couldn't reach is marked unreachable in the cached probe, so the next `exec` doesn't wait on it again. Once the command may have started on a worker (the start was sent but its answer was lost), it is never run here as well: fleet tracks it as a lane and exits 125. `--remote-only` turns the fallback off (exit 120 when nothing fits, 125 when the hand-off fails). `--local-ok`, the old opt-in, is still accepted and changes nothing.
+- **Parallel execs spread out.** Placement and a `reserved` lane record happen under one lock, before the slow hand-off, so execs started at the same moment each see the others and land on different workers. Ties go to the worker with fewer lanes running or starting.
+- **CPU threads.** An exec holds 4 CPU threads on its worker (`--cpus N` to change it; `needs.cpus` in a job file, default 1). Placement counts them against each worker's hardware threads, alongside its RAM-based lanes, and the command sees the number as `$FLEET_CPUS`: `fleet exec --cpus 8 -- 'pytest -n $FLEET_CPUS'`. A local run sets it too, capped at this Mac's threads.
 - **Results.** Without `--pull`, only the output and the exit code come back. With `--pull`, if the command succeeded, its changes are applied to your working tree (not staged). If you edited the same lines in the meantime, they're left on branch `lane/<id>` instead, and fleet says so.
 - **Cleanup.** When the lane ends, its worktree on the worker is removed, unless the command failed (kept so you can `fleet attach` or `fleet collect` it) or `--pull` fell back to a branch. fleet says which lanes it kept. `--keep` always keeps it.
 - **Secrets.** `--secret NAME` (repeatable) sets `needs.secrets`: placement only picks a worker that can provide `NAME` over SSH, and the command sees it as `$NAME` (see [How do lanes get secrets?](#how-do-lanes-get-secrets)).
 - **Big untracked files.** If untracked, not-ignored files add more than 50 MB to the snapshot, fleet warns and names the biggest. It still sends them; add them to `.gitignore` if the command doesn't need them.
-- **Quoting.** The command runs as-is in the worker's login shell (zsh on macOS). One argument is a shell line: in `fleet exec -- 'echo $HOME'`, `$HOME` expands on the worker. Several arguments are passed as exactly those words (`fleet exec -- pytest -k "a and b"`), after your own shell has expanded them. Put fleet's options before `--`.
+- **Quoting.** The command runs as-is in the worker's login shell (zsh on macOS), under sh rules (`emulate sh`): an unquoted `$var` splits into words and a glob that matches nothing stays as written, as in bash. `~/.local/bin` comes first on `PATH`, ahead of MacPorts and Homebrew, so tools installed with `uv tool` or `pipx` win. Lanes from job files and local runs get the same. One argument is a shell line: in `fleet exec -- 'echo $HOME'`, `$HOME` expands on the worker. Several arguments are passed as exactly those words (`fleet exec -- pytest -k "a and b"`), after your own shell has expanded them. Put fleet's options before `--`.
+- **One SSH connection per worker.** The SSH config `fleet up` writes (`~/.ssh/config.d/fleet`, and the peer config on each worker) sets `ControlMaster auto`, `ControlPath ~/.ssh/fleet-%C` (a 40-character hash, so the socket path stays under macOS's 104-byte limit) and `ControlPersist 10m`: the hand-off, the polls and `--pull` share one connection instead of a handshake each. While it waits, each poll is one SSH call (the lane's status and its new output together) and reconciles only that lane; polls start after 0.3 s and back off to 3 s, so a quick command returns in about a second.
 - `--timeout 30m`, `--json`, Ctrl-C and the exit codes work as in [`fleet run --wait`](#waiting-for-a-job-fleet-run---wait).
 
 Reach for it for full test suites, Docker builds and anything that takes minutes. Quick commands are faster here.
@@ -189,6 +193,7 @@ max_turns = 60
 
 [needs]
 ram_gb = 6
+cpus = 2               # CPU threads it uses; counted against the worker's, exported as $FLEET_CPUS
 docker = false
 arch = "any"           # any | x86_64 | arm64
 data = "light"         # heavy = never over a relayed link
@@ -237,21 +242,22 @@ check-remote:
 
 Fleet's own messages (where the lane went, how it ended, the path of the saved log) go to stderr, prefixed `fleet:`. `--host <mac>` skips placement, `--json` prints one result object instead of streaming (with the last 50 log lines), and `--timeout 30m` stops waiting while leaving the lane running. Ctrl-C stops the lane on the worker. The result branch `lane/<id>` is still there for `fleet collect`.
 
-If placement says the job should stay on the driver (short `est_min`, or `interactive = true`), `--wait` runs the command here instead, in the repo root, in a login shell, with `FLEET_LOCAL=1` set, and exits with its status. That keeps `make check-remote` blocking with a real result, but note that a local run sees your working tree, uncommitted changes included. Use `--host` to always send it to a worker.
+If placement says the job should stay on the driver (short `est_min`, or `interactive = true`), or no worker fits or answers, or the hand-off fails before the job starts, `--wait` runs the command here instead, in the repo root, in a login shell, with `FLEET_LOCAL=1` set, and exits with its status (one stderr line says why). `--remote-only` exits 120 or 125 instead. `[agent]` jobs and container jobs (`needs.image`) never run here: they'd edit your checkout or need the image. That keeps `make check-remote` blocking with a real result, but note that a local run sees your working tree, uncommitted changes included. Use `--host` to always send it to a worker.
 
-Exit codes other than the job's own are kept high so they don't overlap common job codes:
+When fleet itself fails, it prints one stderr line starting `fleet: FLEET-ERROR` (`fleet: FLEET-ERROR 122 lost: lane 1216-ab12 lost on i9a`) and exits with one of these codes, kept high so they don't overlap common job codes:
 
 | Code | Meaning |
 |---|---|
-| job's code | the lane finished (`done` or `failed`), or a stay-local job ran here |
-| 120 | nothing fits: no worker has room, nothing was started |
+| job's code | the lane finished (`done` or `failed`), or the job ran here (stay-local, or the fallback) |
+| 120 | nothing fits and `--remote-only` (or a job that can't run here): nothing was started |
 | 121 | the lane was stopped by someone else (`fleet stop`, the board) |
 | 122 | the lane was lost: the worker stopped answering past the lease, or rebooted |
 | 124 | `--timeout` passed; the lane is still running |
-| 125 | dispatch error: bad job file, unknown host, hand-off or start failed |
+| 125 | dispatch error: bad job file, unknown host, or the hand-off failed with `--remote-only`, or the start may have reached the worker |
 | 130 | interrupted with Ctrl-C; the lane was stopped |
 
-A job that itself exits 120 to 130 can't be told apart from these by code alone. `--json` reports `state` (`done`, `failed`, `local`, `nothing_fits`, `stopped`, `lost`, `timeout`, `dispatch_error`, `interrupted`) for that.
+A job that itself exits 120 to 130 (`timeout` exits 124, say) can't be told apart from these by code alone: the `FLEET-ERROR` line is what does. `--json` also reports `state` (`done`, `failed`, `local`, `nothing_fits`, `stopped`, `lost`, `timeout`, `dispatch_error`, `interrupted`), `fleet_error: true` for fleet failures, and `fallback` (why) when the job ran here.
+
 ## How do lanes get secrets?
 
 A job lists the environment variable **names** it needs under `[needs] secrets`. Fleet never sees, copies or logs the values; it only checks which names each worker can provide.

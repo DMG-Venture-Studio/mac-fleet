@@ -21,7 +21,7 @@ Your configuration and state live outside the plugin, so `/plugin update` never 
 Which `fleet` runs:
 
 1. `FLEET_HOME` set to a mac-fleet checkout: that checkout (the old setup).
-2. A checkout that ran `./fleet` (it records itself in `~/.config/fleet/home`): that checkout, so contributors run their own code.
+2. A checkout that ran `./fleet` (it records itself in `~/.config/fleet/home`): that checkout, so contributors run their own code. It records itself only when nothing is recorded or the recorded checkout is gone, never from a `.claude/worktrees/` worktree, and not with `FLEET_NO_RECORD=1`; to switch, delete the file and run `./fleet` in the checkout you want.
 3. On a worker Mac: nothing. `fleet` says which worker it is and to run it from the driver; workers never drive.
 4. Otherwise the plugin's own copy.
 
