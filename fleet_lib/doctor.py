@@ -266,10 +266,93 @@ def check_engines(cfg: config.Config, views: list[dict]) -> list[Finding]:
     return out
 
 
+# Is Claude Code signed in on a worker, as a lane sees it (same login shell, over plain SSH)?
+# Only one word per fact comes back: `claude auth status` output stays on the worker, and no
+# token or credential file is ever read or printed. Env vars are tested for being set, not echoed.
+AGENT_AUTH_SCRIPT = r"""
+sh=/bin/zsh; [ -x "$sh" ] || sh=/bin/bash
+"$sh" -lc '
+if ! command -v claude >/dev/null 2>&1; then echo claude=missing; exit 0; fi
+echo claude=present
+out=$(claude auth status --json </dev/null 2>/dev/null); echo "status_rc=$?"
+case "$out" in
+  *\"loggedIn\":\ true*|*\"loggedIn\":true*) echo logged_in=true ;;
+  *\"loggedIn\":\ false*|*\"loggedIn\":false*) echo logged_in=false ;;
+  *) echo logged_in=unknown ;;
+esac
+[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && echo env_oauth_token=1
+[ -n "${ANTHROPIC_API_KEY:-}" ] && echo env_api_key=1
+[ -e "$HOME/.claude/.credentials.json" ] && echo cred_file=1
+true'
+"""
+
+AGENT_AUTH_FIX = (
+    "From the driver, without anyone at the worker: `ssh -t {h} claude` and type /login, then open the link it prints "
+    "in your browser here. If it still says signed out over SSH (the login Keychain is locked in SSH sessions), "
+    "run `ssh -t {h} claude setup-token` and give lanes the token as CLAUDE_CODE_OAUTH_TOKEN in ~/.zshenv on {h}"
+)
+
+
+def parse_agent_auth(text: str) -> dict:
+    from .specs import parse_kv
+    d = parse_kv(text)
+    return {
+        "claude": d.get("claude", "unknown"),
+        "logged_in": d.get("logged_in", "unknown"),
+        "status_rc": d.get("status_rc"),
+        "env_token": d.get("env_oauth_token") == "1" or d.get("env_api_key") == "1",
+        "cred_file": d.get("cred_file") == "1",
+    }
+
+
+def agent_auth_finding(host: str, a: dict) -> Finding | None:
+    """One finding (or none) from parse_agent_auth's result."""
+    if a["claude"] == "missing":
+        return None  # the tools check already says so, and jobs needing claude won't be placed here
+    if a["logged_in"] == "true":
+        return None
+    fix = AGENT_AUTH_FIX.format(h=host)
+    if a["logged_in"] == "false":
+        return Finding("warn", "host", "claude signed in", "Claude Code isn't signed in for lanes here (`claude auth status`, "
+                       "in the lane's login shell over SSH); [agent] lanes will fail", fix, host)
+    if a["env_token"] or a["cred_file"]:
+        return Finding("info", "host", "claude signed in", "`claude auth status` gave no answer; a token variable or "
+                       "~/.claude/.credentials.json is present, so lanes probably can sign in (presence only, not checked)",
+                       "Update Claude Code on that Mac so `claude auth status` works: `ssh " + host + " claude update`", host)
+    return Finding("warn", "host", "claude signed in", "Couldn't tell whether Claude Code is signed in: `claude auth status` "
+                   "gave no answer and there's no token variable or credentials file", fix, host)
+
+
+def check_agent_auth(cfg: config.Config, views: list[dict]) -> list[Finding]:
+    """Claude Code sign-in on every reachable worker that has it, the way a lane would see it."""
+    if remote._local():
+        return []  # simulated workers are this Mac; its own sign-in says nothing about a worker
+    hosts = [v["name"] for v in views if v.get("reachable") and (v.get("tools") or {}).get("claude", True)]
+
+    def one(n: str):
+        try:
+            res = remote.run_script(n, AGENT_AUTH_SCRIPT, timeout=30)
+        except (subprocess.TimeoutExpired, OSError):
+            return n, None
+        return n, parse_agent_auth(res.stdout.decode(errors="replace")) if res.returncode == 0 else None
+
+    out = []
+    for n, a in remote.parallel(one, hosts):
+        if a is None:
+            out.append(Finding("info", "host", "claude signed in", "Couldn't run the sign-in check over SSH (timed out or failed)",
+                               f"fleet doctor again, or `ssh {n} claude auth status --text` to look yourself", n))
+            continue
+        f = agent_auth_finding(n, a)
+        if f:
+            out.append(f)
+    return out
+
+
 def run(cfg: config.Config, hours: float = 24 * 7, fresh: bool = True, engines_check: bool = True) -> dict:
     since = time.time() - hours * 3600
     views = probe.probe_all(cfg) if fresh else (probe.cached(cfg, 10**9) or [])
     findings = check_driver(cfg) + check_notify(cfg, since) + check_hosts(cfg, views, since) + check_lanes(cfg, since)
+    findings += check_agent_auth(cfg, views)
     if engines_check:
         findings += check_engines(cfg, views)
     findings.sort(key=lambda f: (SEVERITY[f.severity], f.host or "", f.check))

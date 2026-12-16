@@ -30,16 +30,23 @@ Dispatch them one at a time, each with its own `fleet place`, so each decision s
 
 ```toml
 title = "Stream CSV export"                 # shown in fleet lanes and cmux
-command = 'claude -p "$(cat "$FLEET_BRIEF")" --permission-mode acceptEdits'
-brief = "brief.md"                             # optional; relative to this file; exposed as $FLEET_BRIEF
+brief = "brief.md"                             # relative to this file; exposed as $FLEET_BRIEF; required with [agent]
 # repo = "/path/to/repo"                       # default: the git repo you run fleet from
 # ref = "main"                                 # default: HEAD
 # branch = "lane/stream-export"                # default: lane/<id>
 touches = ["src/export/**"]                    # paths it edits; drain won't overlap two lanes in one repo
 
+[agent]                                        # a headless Claude lane; fleet builds the command
+permission_mode = "acceptEdits"                # acceptEdits | auto | dontAsk | plan | manual
+allowed_tools = ["Edit", "Write", "Bash(uv run pytest*)"]
+disallowed_tools = ["WebFetch"]
+max_turns = 60
+# max_budget_usd = 5
+# model = "sonnet"
+
 [needs]
 ram_gb = 6            # free memory required on the worker
-tools = ["claude"]    # binaries that must exist there; always list the command's binary
+tools = []            # binaries that must exist there; [agent] adds claude, otherwise list the command's binary
 docker = false        # true if the job needs a running Docker engine
 arch = "any"          # any | x86_64 | arm64
 data = "light"        # heavy = big transfers; never placed on a relayed link
@@ -47,9 +54,11 @@ est_min = 40          # under the configured threshold (3 min default), placemen
 interactive = false   # true always stays local
 ```
 
-The command runs in a login shell inside the lane's worktree, with `$FLEET_LANE` (the ID), `$FLEET_WORKTREE` and `$FLEET_BRIEF` set. It can be any CLI, such as `codex exec ...`, `uv run pytest -x` or `make build`.
+**Agent work on a worker is always a headless lane.** Workers don't host interactive sessions: never ask the user to open a session on a worker, and never relay requests to one. Put the agent's permissions in `[agent]` so they're reviewed and committed with the job. With `[agent]` and no `command`, fleet runs `claude -p "$(cat "$FLEET_BRIEF")"` with `--permission-mode`, `--allowedTools`, `--disallowedTools`, `--max-turns`, `--max-budget-usd` and `--model` from the table. Allow only the tools the job needs. fleet refuses `bypassPermissions` and `--dangerously-skip-permissions` unless the job sets `allow_bypass = true` under `[agent]`; add that only if the user asks.
 
-For a headless `claude -p`, allow the tools the job needs, for example `--allowedTools "Bash(uv run pytest:*)" Edit Write`. Add flags that skip permission checks only if the user asks. The harness must already be logged in on the worker. If a lane fails at once with an auth error, tell the user to log in on that machine.
+For anything else, drop `[agent]` and set `command`. It runs in a login shell inside the lane's worktree, with `$FLEET_LANE` (the ID), `$FLEET_WORKTREE` and `$FLEET_BRIEF` set. It can be any CLI, such as `codex exec ...`, `uv run pytest -x` or `make build`.
+
+The agent CLI must already be signed in on the worker; `fleet doctor` checks that over SSH and says how to sign in from the driver. If a lane fails at once with an auth error, use the `fleet-doctor` skill.
 
 Anything the command leaves uncommitted is committed automatically when it exits, so nothing is lost.
 

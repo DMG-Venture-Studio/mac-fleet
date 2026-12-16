@@ -298,13 +298,13 @@ def test_plugin_layout():
         for cmd in set(re.findall(r"`fleet ([a-z]+)", text)):
             assert cmd in {"init", "audit", "doctor", "ls", "probe", "events", "up", "rm", "place", "run", "lanes", "logs",
                            "collect", "stop", "attach", "board", "top", "propose", "queue", "approve", "reject", "drain",
-                           "insights", "engines"}, cmd
+                           "insights", "engines", "roles"}, cmd
 
 
 def test_cli_help_lists_every_skill_command():
     out = subprocess.run([sys.executable, "-m", "fleet_lib", "--help"], cwd=ROOT, capture_output=True, text=True).stdout
     for cmd in ("init", "audit", "doctor", "up", "ls", "rm", "probe", "place", "run", "lanes", "watch", "collect", "stop",
-                "attach", "logs", "events", "board", "top", "propose", "queue", "approve", "reject", "drain", "insights", "engines"):
+                "attach", "logs", "events", "board", "top", "propose", "queue", "approve", "reject", "drain", "insights", "engines", "roles"):
         assert cmd in out
 
 

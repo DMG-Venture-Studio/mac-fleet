@@ -168,6 +168,7 @@ def test_init_links_cli_and_reports(tmp_path, monkeypatch):
     assert Path(r["linked"]["path"]).resolve() == (ROOT / "fleet").resolve()
     assert r["on_tailnet"] == ["i9a", "i9b"]
     assert any(init.BOOTSTRAP_URL in s for s in r["next"])
+    assert any("fleet roles" in s for s in r["next"])
     assert config.ADMIN_KEY.exists()
     assert {c["name"] for c in r["checks"]} >= {"git", "uv", "tailscale", "fleet.toml"}
 

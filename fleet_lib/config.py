@@ -58,6 +58,7 @@ class Config:
     package_manager: str = "auto"  # auto: MacPorts on Intel, Homebrew on Apple Silicon
     port_names: dict[str, str] = field(default_factory=dict)  # Homebrew name -> MacPorts name where they differ
     apps: dict[str, dict] = field(default_factory=dict)  # pinned app downloads for MacPorts Macs
+    driver_name: str = ""  # what `fleet roles` calls the driver; default: this Mac's hostname
 
 
 def packages(section: dict) -> list[str]:
@@ -94,4 +95,5 @@ def load(path: Path | None = None) -> Config:
         port_names={str(k): str(v) for k, v in (raw.get("macports", {}).get("names") or {}).items()},
         apps={k: dict(v) for k, v in (raw.get("apps") or {}).items() if isinstance(v, dict)},
         repos=dict(raw.get("repos", {})),
+        driver_name=str(fleet.get("driver", "")),
     )
