@@ -1,0 +1,358 @@
+"""`fleet status` (cached state only), the background refresh, `fleet preflight`, and the plugin's SessionStart hook."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from fleet_lib import config, preflight, status
+
+ROOT = Path(__file__).resolve().parent.parent
+HOOK = ROOT / "plugin" / "hooks" / "session-start.sh"
+
+
+def up(name, running=1, **kw):
+    v = {"name": name, "reachable": True, "arch": "x86_64", "cpus": 16, "mem_total_gb": 32, "mem_free_pct": 50,
+         "lanes_capacity": 6, "lanes_running": running, "docker": True, "lane_runner": True, "on_ac": True,
+         "disk_free_gb": 200, "tools": {"claude": True, "docker": True, "uv": True, "codex": False}}
+    v.update(kw)
+    return v
+
+
+def down(name):
+    return {"name": name, "reachable": False, "error": "ssh: connect to host timed out"}
+
+
+def write_state(state: Path, hosts=None, age=120, known=("a", "b"), history=None, leases=()):
+    """A driver's state folder: known machines, their profiles, a probe `age` seconds old."""
+    (state / "hosts").mkdir(parents=True, exist_ok=True)
+    (state / "known.json").write_text(json.dumps({n: {"hostname": f"fleet-{n}", "ip": "100.64.0.1", "user": "me"} for n in known}))
+    for n in known:
+        (state / "hosts" / f"{n}.json").write_text(json.dumps(
+            {"name": n, "specs": {"arch": "x86_64", "threads": 16, "ram_gb": 32}, "profile": {"role": "worker", "lanes": 6}}))
+    if hosts is not None:
+        (state / "probe.json").write_text(json.dumps({"ts": time.time() - age, "hosts": hosts}))
+    if history:
+        (state / "logs").mkdir(exist_ok=True)
+        (state / "logs" / "probe.jsonl").write_text("".join(json.dumps(r) + "\n" for r in history))
+    if leases:
+        (state / "lanes").mkdir(exist_ok=True)
+        for lease in leases:
+            (state / "lanes" / f"{lease['id']}.json").write_text(json.dumps(lease))
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """Point every path status reads at a fresh driver home, and make this Mac not look like a worker."""
+    state = tmp_path / "state"
+    for attr, val in (("STATE", state), ("KNOWN", state / "known.json"), ("HOSTS", state / "hosts"),
+                      ("PROBE", state / "probe.json"), ("PROBE_HISTORY", state / "logs" / "probe.jsonl"),
+                      ("LANES", state / "lanes"), ("CONFIG", tmp_path / "fleet.toml")):
+        monkeypatch.setattr(config, attr, val)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("FLEET_HOSTNAME_OVERRIDE", "driver-mac")
+    monkeypatch.setenv("FLEET_STATUS_REFRESH", "0")
+    return tmp_path
+
+
+# ---------- verdicts ----------
+
+def test_not_set_up_says_so_and_writes_nothing(home):
+    s = status.summary()
+    assert s["state"] == "not_set_up" and s["verdict"] == "not set up"
+    assert status.hook_text(s) == ""
+    assert not (home / "state").exists() and not (home / "fleet.toml").exists()
+
+
+def test_ready_counts_lanes_threads_ram_and_tools(home):
+    write_state(home / "state", [up("a", 1), up("b", 2, arch="arm64", docker=False)])
+    s = status.summary()
+    assert s["state"] == "ready"
+    assert s["verdict"] == "fleet ready: 2 workers, 9 lanes free (docker, arm64, x86_64)"
+    t = s["totals"]
+    assert (t["lanes_free"], t["cpu_threads"], t["ram_gb"], t["ram_free_gb"]) == (9, 32, 64, 32)
+    assert t["tools"] == ["claude", "docker", "uv"] and t["docker"]
+    assert [w["last_seen_age_s"] < 200 for w in s["workers"]] == [True, True]
+
+
+def test_lanes_started_since_the_probe_count_as_taken(home):
+    leases = [{"id": f"x{i}", "host": "a", "state": "running", "created_ts": time.time()} for i in range(5)]
+    write_state(home / "state", [up("a", 1), down("b")], leases=leases)
+    s = status.summary()
+    assert s["state"] == "busy" and s["totals"]["lanes_free"] == 0
+    assert s["verdict"] == "fleet busy: 1 worker, 0 lanes free (docker, x86_64)"
+
+
+def test_offline_and_last_seen_from_history(home):
+    seen = int(time.time()) - 7200
+    write_state(home / "state", [down("a"), down("b")],
+                history=[{"ts": seen, "hosts": [{"name": "a", "reachable": True}]}, {"ts": seen + 60, "hosts": [{"name": "a", "reachable": False}]}])
+    s = status.summary()
+    assert s["state"] == "offline" and s["verdict"] == "fleet offline: run locally"
+    a, b = s["workers"]
+    assert a["last_seen_ts"] == seen and b["last_seen_ts"] is None
+    assert "a 2h ago" in status.brief(s) and "b never" in status.brief(s)
+    assert status.hook_text(s).count("\n") == 1
+
+
+def test_stale_after_an_hour_and_never_probed(home):
+    write_state(home / "state", [up("a"), up("b")], age=3 * 3600)
+    s = status.summary()
+    assert s["state"] == "stale" and s["verdict"] == "fleet stale (last probe 3h ago)"
+    (home / "state" / "probe.json").unlink()
+    assert status.summary()["verdict"] == "fleet stale (never probed)"
+
+
+def test_stale_threshold_comes_from_fleet_toml(home):
+    (home / "fleet.toml").write_text("[status]\nstale_after_min = 1\n\n[offload]\nlocal_below_min = 5\n")
+    write_state(home / "state", [up("a"), up("b")], age=300)
+    s = status.summary()
+    assert s["state"] == "stale" and s["local_below_min"] == 5
+    assert "over 5 min" in status.hook_text(s)
+
+
+def test_on_a_worker_mac_status_stays_quiet(home, monkeypatch):
+    write_state(home / "state", [up("a"), up("b")])
+    monkeypatch.setenv("FLEET_HOSTNAME_OVERRIDE", "fleet-i9a")
+    s = status.summary()
+    assert s["state"] == "worker" and status.hook_text(s) == ""
+
+
+def test_lanes_for_this_repo(home, tmp_path):
+    repo = tmp_path / "web"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "src").mkdir()
+    leases = [{"id": "1216-aaaa", "host": "a", "state": "running", "created_ts": 1, "repo_path": str(repo.resolve()), "title": "t"},
+              {"id": "1216-bbbb", "host": "a", "state": "done", "created_ts": 1, "repo_path": str(repo.resolve())},
+              {"id": "1216-cccc", "host": "b", "state": "running", "created_ts": 1, "repo_path": "/elsewhere"}]
+    write_state(home / "state", [up("a"), up("b")], leases=leases)
+    s = status.summary(cwd=str(repo / "src"))
+    assert [x["id"] for x in s["repo"]["lanes_running"]] == ["1216-aaaa"]
+    assert "1216-aaaa" in status.hook_text(s)
+
+
+def test_hook_text_is_at_most_six_lines_and_says_when_to_fall_back(home):
+    write_state(home / "state", [up("a"), up("b")])
+    text = status.hook_text(status.summary())
+    lines = text.strip().splitlines()
+    assert 1 < len(lines) <= 6
+    assert lines[0].startswith("fleet ready: 2 workers, 10 lanes free")
+    assert "fleet exec --local-ok" in text and "run it locally" in text and "don't ask" in text
+
+
+def test_status_never_contacts_workers(home, monkeypatch):
+    write_state(home / "state", [up("a"), up("b")], age=99999)
+
+    def boom(*a, **k):
+        raise AssertionError("status must not run anything")
+    monkeypatch.setattr(subprocess, "run", boom)
+    started = time.monotonic()
+    status.summary()
+    assert time.monotonic() - started < 0.5
+
+
+# ---------- background refresh ----------
+
+def test_refresh_starts_once_detached_and_respects_the_lock(home, monkeypatch, tmp_path):
+    write_state(home / "state", [up("a"), up("b")], age=3600)
+    marker = tmp_path / "refreshed"
+    monkeypatch.setenv("FLEET_STATUS_REFRESH", "1")
+    monkeypatch.setenv("FLEET_STATUS_REFRESH_CMD", f"sleep 1; touch {marker}")
+    s = status.summary()
+    started = time.monotonic()
+    assert status.maybe_refresh(s) is True
+    assert time.monotonic() - started < 0.5  # doesn't wait for the probe
+    assert status.maybe_refresh(s) is False  # cooldown
+    lock = home / "state" / status.REFRESH_LOCK
+    old = time.time() - 3600
+    os.utime(lock, (old, old))
+    assert status.maybe_refresh(s) is False  # past the cooldown, but the first refresh still holds the lock
+    for _ in range(50):
+        if marker.exists():
+            break
+        time.sleep(0.1)
+    assert marker.exists()
+
+
+def test_no_refresh_when_fresh_or_disabled(home, monkeypatch):
+    write_state(home / "state", [up("a"), up("b")], age=30)
+    monkeypatch.setenv("FLEET_STATUS_REFRESH", "1")
+    assert status.maybe_refresh(status.summary()) is False
+    write_state(home / "state", [up("a"), up("b")], age=3600)
+    monkeypatch.setenv("FLEET_STATUS_REFRESH", "0")
+    assert status.maybe_refresh(status.summary()) is False
+    monkeypatch.setenv("FLEET_STATUS_REFRESH", "1")
+    monkeypatch.setenv("FLEET_LANE", "1216-aaaa")
+    assert status.maybe_refresh(status.summary()) is False
+
+
+# ---------- the CLI ----------
+
+def _env(home: Path, **extra) -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in ("FLEET_CONFIG", "FLEET_LANE")}
+    env.update(FLEET_HOME=str(home), FLEET_STATE=str(home / "state"), HOME=str(home / "home"),
+               FLEET_HOSTNAME_OVERRIDE="driver-mac", FLEET_STATUS_REFRESH="0", PYTHONPATH=str(ROOT))
+    env.update(extra)
+    return env
+
+
+def test_cli_brief_json_and_fast(home):
+    write_state(home / "state", [up("a"), up("b")])
+    started = time.monotonic()
+    res = subprocess.run([sys.executable, "-m", "fleet_lib", "status", "--brief", "--json"], capture_output=True,
+                         text=True, env=_env(home), cwd=ROOT)
+    assert time.monotonic() - started < 1.0
+    assert res.returncode == 0 and res.stderr == ""
+    assert json.loads(res.stdout)["state"] == "ready"
+    res = subprocess.run([sys.executable, "-m", "fleet_lib", "status", "--brief"], capture_output=True, text=True,
+                         env=_env(home), cwd=ROOT)
+    assert res.stdout.splitlines()[0] == "fleet ready: 2 workers, 10 lanes free (docker, x86_64)"
+
+
+def test_cli_status_goes_through_main_too(home, capsys):
+    from fleet_lib import cli
+    write_state(home / "state", [up("a"), up("b")])
+    assert cli.main(["status", "--brief"]) == 0
+    assert capsys.readouterr().out.startswith("fleet ready")
+
+
+# ---------- the SessionStart hook ----------
+
+def _fake_fleet(tmp_path: Path, body: str) -> Path:
+    p = tmp_path / "fleet-stub"
+    p.write_text("#!/bin/bash\n" + body + "\n")
+    p.chmod(0o755)
+    return p
+
+
+def _real_fleet(tmp_path: Path) -> Path:
+    return _fake_fleet(tmp_path, f'exec {sys.executable} -m fleet_lib "$@"')
+
+
+def run_hook(home: Path, fleet: Path, **extra):
+    started = time.monotonic()
+    res = subprocess.run(["bash", str(HOOK)], input='{"hook_event_name":"SessionStart","source":"startup"}',
+                         capture_output=True, text=True, env=_env(home, FLEET_HOOK_FLEET=str(fleet), **extra), cwd=ROOT)
+    return res, time.monotonic() - started
+
+
+def test_hook_ready_injects_a_short_block_quickly(home, tmp_path):
+    write_state(home / "state", [up("a"), up("b")])
+    res, secs = run_hook(home, _real_fleet(tmp_path))
+    assert res.returncode == 0 and res.stderr == ""
+    lines = res.stdout.strip().splitlines()
+    assert 2 <= len(lines) <= 6 and lines[0].startswith("fleet ready")
+    assert secs < 1.5
+
+
+@pytest.mark.parametrize("case", ["not_set_up", "offline", "worker_name", "worker_lane_runner", "opt_out", "in_lane"])
+def test_hook_says_at_most_one_line_otherwise(home, tmp_path, case):
+    extra = {}
+    if case != "not_set_up":
+        write_state(home / "state", [down("a"), down("b")] if case == "offline" else [up("a"), up("b")])
+    if case == "worker_name":
+        extra["FLEET_HOSTNAME_OVERRIDE"] = "fleet-i9a"
+    if case == "worker_lane_runner":
+        lane = home / "home" / ".fleet" / "bin" / "lane"
+        lane.parent.mkdir(parents=True)
+        lane.write_text("#!/bin/sh\n")
+        lane.chmod(0o755)
+    if case == "opt_out":
+        extra["FLEET_HOOK"] = "0"
+    if case == "in_lane":
+        extra["FLEET_LANE"] = "1216-aaaa"
+    res, secs = run_hook(home, _real_fleet(tmp_path), **extra)
+    assert res.returncode == 0 and res.stderr == ""
+    assert len(res.stdout.strip().splitlines()) == (1 if case == "offline" else 0)
+    assert secs < 1.5
+
+
+@pytest.mark.parametrize("body", ["sleep 10; echo late", "echo boom >&2; exit 3", "echo partial; kill -9 $$",
+                                  "(sleep 10; echo orphan) & echo hi; exit 7"])
+def test_hook_never_fails_never_hangs_never_prints_errors(home, tmp_path, body):
+    res, secs = run_hook(home, _fake_fleet(tmp_path, body))
+    assert res.returncode == 0 and res.stderr == "" and res.stdout == ""
+    assert secs < 2.5
+
+
+def test_hook_missing_fleet_is_silent(home, tmp_path):
+    res, _ = run_hook(home, tmp_path / "nope")
+    assert (res.returncode, res.stdout, res.stderr) == (0, "", "")
+
+
+def test_hooks_json_is_valid_and_points_at_the_script():
+    hooks = json.loads((ROOT / "plugin" / "hooks" / "hooks.json").read_text())
+    entry = hooks["hooks"]["SessionStart"][0]
+    cmd = entry["hooks"][0]
+    assert cmd["type"] == "command" and "${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh" in cmd["command"]
+    assert cmd["timeout"] <= 10 and os.access(HOOK, os.X_OK)
+
+
+# ---------- preflight ----------
+
+@pytest.fixture
+def fake_workers(home, tmp_path, monkeypatch):
+    fake = tmp_path / "fake"
+    monkeypatch.setenv("FLEET_TRANSPORT", "local")
+    monkeypatch.setenv("FLEET_FAKE_HOME", str(fake))
+    bin_dir = fake / "a" / ".fleet" / "bin"
+    bin_dir.mkdir(parents=True)
+    shutil.copy(ROOT / "worker" / "lane", bin_dir / "lane")
+    (fake / "b").mkdir(parents=True)  # reachable, but never provisioned
+    write_state(home / "state", [up("a"), up("b")])
+    repo = tmp_path / "web"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for k, v in (("user.email", "t@t"), ("user.name", "t")):
+        subprocess.run(["git", "-C", str(repo), "config", k, v], check=True)
+    return fake, repo
+
+
+def test_preflight_checks_each_worker_in_parallel(fake_workers):
+    _, repo = fake_workers
+    r = preflight.run(cwd=str(repo))
+    assert r["ok"] == ["a"] and r["state"] == "ready"
+    a, b = r["workers"]
+    assert a["reachable"] and a["lane_runner"] and a["lanes_running"] == 0 and "setup" not in a
+    assert not b["ok"] and "no lane runner" in b["why"]
+    assert r["secs"] < 3
+    assert "1/2 workers can take a job: a" in preflight.render(r)
+
+
+def test_preflight_wants_the_repo_setup_and_docker_when_asked(fake_workers):
+    fake, repo = fake_workers
+    (repo / ".fleet").mkdir()
+    (repo / ".fleet" / "worker-setup.sh").write_text("#!/bin/sh\ntrue\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "setup"], check=True)
+    r = preflight.run(["a"], cwd=str(repo))
+    assert r["ok"] == [] and "web worker setup missing" in r["workers"][0]["why"]
+    d = fake / "a" / ".fleet" / "setup" / "web"
+    d.mkdir(parents=True)
+    (d / "last.rc").write_text("0 abc 2026-12-16T00:00:00Z\n")
+    assert preflight.run(["a"], cwd=str(repo))["ok"] == ["a"]
+    (d / "last.rc").write_text("2 abc 2026-12-16T00:00:00Z\n")
+    assert "failed (exit 2)" in preflight.run(["a"], cwd=str(repo))["workers"][0]["why"]
+    (d / "last.rc").write_text("0 abc 2026-12-16T00:00:00Z\n")
+    r = preflight.run(["a"], need_docker=True, cwd=str(repo))
+    assert r["workers"][0]["docker"] or "Docker isn't answering" in r["workers"][0]["why"]
+
+
+def test_preflight_unknown_host_and_not_set_up(home):
+    assert preflight.run()["state"] == "not_set_up"
+    write_state(home / "state", [up("a")], known=("a",))
+    with pytest.raises(ValueError):
+        preflight.run(["zz"])
+
+
+def test_preflight_times_out_a_stuck_worker(fake_workers, monkeypatch):
+    def stuck(host, script, timeout):
+        raise subprocess.TimeoutExpired("ssh", timeout)
+    monkeypatch.setattr(preflight, "_ssh", stuck)
+    r = preflight.run(timeout=0.5)
+    assert r["ok"] == [] and all("no answer within 0.5s" in w["why"] for w in r["workers"])

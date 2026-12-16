@@ -15,6 +15,7 @@ fleet collect 1215-a3f9         # fetch branch lane/1215-a3f9 into your repo
 fleet insights                  # where parallelism is being lost
 fleet doctor                    # what's wrong, and how to fix it
 fleet roles                     # a paragraph for each repo's CLAUDE.md: this Mac is the only seat
+fleet status --brief            # what the fleet can take now, from cached state (what sessions see at start)
 ```
 
 ## What does mac-fleet do?
@@ -49,7 +50,7 @@ Older Intel Macs are still useful as workers. As of December 2026, a 16-inch 201
    curl -fsSL https://raw.githubusercontent.com/DMG-Venture-Studio/mac-fleet/main/bootstrap.sh | bash -s -- i9a
    ```
 3. **Back on the driver:** run `fleet update` in a terminal. It provisions every worker (`fleet up`; on first contact it asks for each new Mac's password once), then walks you through the one-time steps doctor would otherwise list, such as signing Claude in for agent lanes. See [Keeping the fleet current](#how-do-i-keep-the-fleet-current).
-4. **Tell your sessions:** run `fleet roles --user` and paste the paragraph into `~/.claude/CLAUDE.md`, so every session, in any repo, knows when to reach for `fleet exec` and when to stay local. Run `fleet roles` for a repo's own `CLAUDE.md`, so its sessions know the driver is the only seat. Both only print; they never write a file.
+4. **Tell your sessions:** with the plugin installed, every session already learns at start whether the fleet is ready and when to use it (see [How sessions find the fleet](#how-sessions-find-the-fleet)). For a standing rule as well, run `fleet roles --user` and paste the paragraph into `~/.claude/CLAUDE.md`, so every session, in any repo, knows when to reach for `fleet exec` and when to stay local. Run `fleet roles` for a repo's own `CLAUDE.md`, so its sessions know the driver is the only seat. Both only print; they never write a file.
 
 **Where fleet keeps your things.** Your configuration is `~/.config/fleet/fleet.toml`, created from the defaults the first time `fleet` runs. Everything else (SSH keys for the fleet, known machines, lanes, logs, the queue) is in `~/.local/share/fleet/state`. `XDG_CONFIG_HOME` and `XDG_DATA_HOME` move them; `FLEET_HOME=<dir>` puts both in one folder (`<dir>/fleet.toml`, `<dir>/state`). Updating the plugin never touches them.
 
@@ -96,6 +97,29 @@ Only on the driver. **Workers don't host interactive sessions.** They run fleet 
 `fleet roles` prints this as a short paragraph for a repo's `CLAUDE.md`, naming your driver and workers from `fleet.toml` and the known machines (`--plain` for plain text, `--json` for both). Set `driver = "m1"` under `[fleet]` to choose the driver's name; it defaults to the hostname.
 
 `fleet roles --user` prints the user-level version for `~/.claude/CLAUDE.md`: the workers are extra compute that any session can reach for with `fleet exec` (full suites, Docker builds, anything over `local_below_min` minutes, shards in parallel), and what stays local. It names the workers and their lanes from the last `fleet up`.
+
+## How sessions find the fleet
+
+With the plugin installed, every Claude Code session on the driver learns, before your first prompt, whether it has extra capacity and how to use it. Nobody has to say "use the fleet". Sessions never depend on it either: no fleet, no workers or a broken fleet only means the work runs here.
+
+A SessionStart hook (`plugin/hooks/session-start.sh`) runs `fleet status` from cached state and adds a few lines to the session's context. When the fleet is ready:
+
+```text
+fleet ready: 2 workers, 10 lanes free (docker, x86_64); 32 CPU threads; 38 GB RAM free; tools claude, docker, uv; probed 4m ago.
+Without asking, run work likely to take over 3 min (full test suites, docker/compose builds, long builds) as `fleet exec --local-ok -- <cmd>`: it sends the working tree, streams output and exits with the command's status.
+Splittable suites: up to 10 `fleet exec` calls in parallel, one per shard (`fleet preflight` first, ~3 s). Keep quick checks, single tests and interactive commands local.
+Exit 120-125 or a fleet error means the fleet failed, not your command: run it locally, don't ask the user to fix the fleet, mention it once at the end. More: fleet-offload skill.
+```
+
+`fleet busy` and `fleet stale (last probe 3h ago)` get the same short block, adjusted. When no worker answered the last probe the session gets one line, `fleet offline: run locally (...)`. When fleet isn't set up, on a worker Mac, inside a lane, or with `FLEET_HOOK=0` in the environment, it gets nothing. The hook runs on `startup`, `clear` and `compact`.
+
+The hook can't slow a session down or break it. It reads only files on this Mac (no SSH), gives up after 1.5 s (`FLEET_HOOK_TIMEOUT`) and kills what it started, never prints an error, and always exits 0. A warm `fleet status` takes about 0.1 s; the very first one after installing the plugin may be cut off while uv sets up fleet's Python, and then the hook says nothing that once.
+
+**`fleet status [--brief] [--json]`** is the same view for you: the verdict (`fleet ready: ...`, `fleet busy: ...`, `fleet stale (last probe 3h ago)`, `fleet offline: run locally` or `not set up`), then online workers, free lanes, CPU threads, RAM, Docker, architectures, tools, lanes running for the repo you're in, and a row per worker with when it was last seen. It reads known machines, the last probe, the probe history and the lane records, and never connects to a worker. When the last probe is older than `[status] refresh_after_min` (default 10), it starts one `fleet probe` in the background, detached, single-flight through `state/probe.refresh.lock`, at most every 2 minutes and cut off after 90 s, so the next call is fresh. `[status] stale_after_min` (default 60) sets when the verdict says stale. `--no-refresh` skips the background probe.
+
+**`fleet preflight [--docker] [--json] [--timeout S] [WORKER...]`** answers "can each worker take a job right now?" in about 3 seconds, before a big fan-out: one SSH call per worker, all in parallel, each with a short timeout, reusing an open SSH ControlMaster connection if there is one. It checks the lane runner, free disk (at least 10 GB), whether Docker answers (`--docker` makes it required), the lanes running, and, when the repo commits `.fleet/worker-setup.sh`, that the setup ran on that worker and succeeded. Exit 0 if at least one worker can take a job, 1 if none can, 2 if fleet isn't set up. It writes no state.
+
+The skills carry the rest. `fleet-offload` and `fleet-audit` are written to trigger on intent (a slow suite, a Docker build, "this will take a while", work that shards) and to act on their own when the hook said the fleet is ready: audit, plan, `fleet exec` in parallel, and on any fleet failure run the work here and mention it once at the end, never asking you to fix the fleet mid-task. Proposals to the shared queue and agent lanes still wait for you. `fleet-capacity` shows what's there (`scripts/capacity.sh`), and `fleet-offload/scripts/preflight.sh` wraps `fleet preflight`. Details sit in files the skills point to, so a session loads them only when it needs them.
 
 ## Run a command on the fleet
 
@@ -484,6 +508,8 @@ Yes. The contract is the CLI, which outputs JSON, plus an event stream.
 | Command | Output | Exit codes |
 |---|---|---|
 | `fleet audit --json` | candidates with needs, blockers, durations (with `est_source`, `est_guess`), verdicts, and the CI jobs left out (`skipped`) | |
+| `fleet status --json [--brief]` | cached view: `state`, `verdict`, `totals`, `workers`, `repo.lanes_running`, `probe` (no SSH, under a second) | |
+| `fleet preflight --json [--docker]` | per worker `ok`, `why`, disk, Docker, setup; `ok` names the workers that can take a job | 0 some can, 1 none, 2 not set up |
 | `fleet probe --json` | live state per machine | |
 | `fleet place job.toml --json` | `{host, reason, ranked, rejected}`; host is a name, `"local"` or `null` | 0 placed, 2 nothing fits |
 | `fleet run job.toml --json` | `{dispatched, lane}` | 0 started, 3 stay local, 2 nothing fits, 1 error |
@@ -569,12 +595,12 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 bootstrap.sh            run once on each worker Mac
 fleet                   CLI entry point (uv); runs from a checkout or from the plugin's copy
 fleet.toml              defaults: packages, roles, lanes, offload thresholds, notifiers (copied to ~/.config/fleet)
-fleet_lib/              init, roles, audit, probe, place, lanes, wait, exec_, queue, drain, board, top, insights,
-                        engines, doctor, update, worker_setup, pins, logs, events
+fleet_lib/              init, roles, audit, probe, status, preflight, place, lanes, wait, exec_, queue, drain, board,
+                        top, insights, engines, doctor, update, worker_setup, pins, logs, events
 inventory.py, deploy.py pyinfra provisioning
 worker/lane             lane runner installed on workers (bash 3.2)
 adapters/cmux/          cmux notifier
-plugin/                 Claude Code plugin: six skills, bin/fleet, and cli/ (links to the CLI's files; the
+plugin/                 Claude Code plugin: seven skills (with their scripts), a SessionStart hook, bin/fleet, and cli/ (links to the CLI's files; the
                         plugin cache replaces them with the files, so the installed plugin carries the CLI)
 .claude-plugin/         marketplace entry
 examples/               job.toml ([agent] lane) + brief.md

@@ -241,6 +241,21 @@ def _table(rows: list[tuple]) -> None:
         print("  ".join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip())
 
 
+def cmd_status(args: argparse.Namespace) -> int:
+    from . import status
+    return status.run(args.brief, args.json, args.hook, not args.no_refresh)
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    from . import preflight
+    r = preflight.run(args.hosts or None, args.docker, args.timeout)
+    if args.json:
+        _json(r)
+    else:
+        print(r["verdict"] if not r["workers"] else preflight.render(r))
+    return 0 if r["ok"] else (2 if r["state"] in ("not_set_up", "worker") else 1)
+
+
 def cmd_ls(args: argparse.Namespace) -> int:
     if args.json:
         fleet_json = STATE / "fleet.json"
@@ -1013,6 +1028,14 @@ def main(argv: list[str] | None = None) -> int:
                      help="accept the safe prompts (git pull in a checkout); never the password, token or FileVault steps")
     upd.add_argument("--no-pull", action="store_true", help=argparse.SUPPRESS)
     add("ls", cmd_ls, "specs, roles and lane capacity from the last `up`", True)
+    from .status import add_arguments as status_args
+    st = add("status", cmd_status, "what the fleet can take now, from cached state only (no SSH; under a second)", True)
+    status_args(st)
+    pf = add("preflight", cmd_preflight, "quick check (a few seconds) that each worker can take a job: reachable, "
+             "disk, Docker, this repo's worker setup", True)
+    pf.add_argument("hosts", nargs="*")
+    pf.add_argument("--docker", action="store_true", help="require a running Docker engine")
+    pf.add_argument("--timeout", type=float, default=2.5, help="seconds per worker (default 2.5)")
     rm = add("rm", cmd_rm, "retire a machine; the next `up` revokes its key everywhere")
     rm.add_argument("name")
 
@@ -1064,6 +1087,8 @@ def main(argv: list[str] | None = None) -> int:
     ev.add_argument("-n", type=int, default=20)
 
     args = ap.parse_args(argv)
+    if args.cmd == "status":  # read-only and quiet: no state folder, no migrate hint, no command log
+        return args.fn(args)
     if args.cmd != "migrate-home":
         STATE.mkdir(parents=True, exist_ok=True)
         _migrate_hint(args.cmd)

@@ -1,18 +1,31 @@
 ---
 name: fleet-audit
-description: Figure out what work in a repo, backlog or session could run on another Mac, weigh it against what every other repo is already doing, and propose the best candidates to the shared queue. Use when the user asks what can be offloaded, how to use their spare Macs, what is slowing them down, or wants a parallel plan before running anything.
+description: Plan what work in a repo, backlog or session could run on the user's other Macs, and in what shape (which jobs, how many shards). Use on your own when the session start said the fleet is ready and you face several long or parallelizable jobs - a slow suite to shard, many builds, independent tasks - and when the user asks what can be offloaded, how to use their spare Macs, or for a parallel plan.
 ---
 
 # fleet-audit: decide what to offload
 
-This skill produces a **plan**, not running work. Execution belongs to `fleet-offload`, after the user approves.
+## On your own, for your own work
+
+When the session start said `fleet ready` (or `fleet stale`) and you are about to run long work yourself, plan and run it without asking the user. It is the work you were going to run anyway, only on another Mac:
+
+1. **Audit, quickly.** `fleet audit --json --no-gh` (seconds) names the repo's real suites and targets with estimates. Skip it if you already know the command.
+2. **Plan, silently.** Pick what goes out: over the threshold from the session start (3 min by default), headless, finishes by itself. Split splittable suites into at most the free lanes (`fleet status --brief`). Keep the rest local. Don't present a table or wait for approval.
+3. **Run** with the `fleet-offload` skill: preflight, then `fleet exec --local-ok` per job, in parallel.
+4. **On any fleet failure,** run that work locally and carry on. Never stop to ask the user to fix the fleet; mention it once at the end.
+
+Everything below (proposing to the shared queue, agent tasks, work that comes back as branches) changes what other sessions see or spends agent time, so it still waits for the user.
+
+## Planning for the user
+
+This part produces a **plan**, not running work. Execution belongs to `fleet-offload`, after the user approves.
 
 The split:
 
 - `fleet audit` finds candidates mechanically: scripts, Makefile and justfile targets (in subfolders too, as `make -C <dir> <target>`), pytest, ruff and mypy, GitHub Actions jobs (one per matrix combination), Dockerfiles, and open issues if asked. It guesses each candidate's needs and blockers and adds durations where there's history.
 - **You decide what's worth offloading,** given what the user is trying to get done.
 
-## Steps
+### Steps
 
 1. **Inventory.** From the repo, run `fleet audit --json`. Add `--issues` (or `--issues <label>`) when the user wants agent work from the backlog.
 2. **See the whole machine.** Run `fleet board --json`:
@@ -35,7 +48,7 @@ The split:
    - The job format is in the `fleet-offload` skill. Use `fleet audit --write .fleet/jobs` only if the user wants files to edit first.
 6. **Hand off to `fleet-board`** for approval and draining. Nothing starts until the user approves.
 
-## Notes
+### Notes
 
 - If `dirty` is true, lanes only get the last commit. Say so before planning.
 - Estimates come from this repo's earlier fleet lanes first, then GitHub Actions per-job timings, then whole-workflow medians. `est_source` says which. When `est_guess` is true the number came from a CI runner: say it's a guess, and prefer a project's own `make check` (or similar) over CI jobs when both cover the same suite.

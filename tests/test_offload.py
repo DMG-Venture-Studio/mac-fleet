@@ -304,24 +304,32 @@ def test_plugin_layout():
     manifest = json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())
     assert manifest["name"] == entry["name"] == "fleet"
     assert os.access(plugin / "bin" / "fleet", os.X_OK)
-    assert sorted(d.name for d in (plugin / "skills").iterdir()) == ["fleet-audit", "fleet-board", "fleet-doctor", "fleet-init",
-                                                                    "fleet-offload", "fleet-orbstack"]
-    for skill in ("fleet-init", "fleet-audit", "fleet-board", "fleet-offload", "fleet-doctor", "fleet-orbstack"):
+    skills = ["fleet-audit", "fleet-board", "fleet-capacity", "fleet-doctor", "fleet-init", "fleet-offload", "fleet-orbstack"]
+    assert sorted(d.name for d in (plugin / "skills").iterdir()) == skills
+    for skill in skills:
         text = (plugin / "skills" / skill / "SKILL.md").read_text()
+        # files a skill points to exist, and its scripts can run
+        for rel in re.findall(r"\]\(((?:reference|scripts)/[^)]+)\)", text) + re.findall(r"CLAUDE_SKILL_DIR}/([^\"` ]+)", text):
+            assert (plugin / "skills" / skill / rel).exists(), (skill, rel)
+        for rel in re.findall(r"CLAUDE_PLUGIN_ROOT}/([^\"` ]+)", text):
+            assert (plugin / rel).exists(), (skill, rel)
+        for script in (plugin / "skills" / skill).glob("scripts/*"):
+            assert os.access(script, os.X_OK), script
         front = re.match(r"---\n(.*?)\n---\n", text, re.S).group(1)
         assert f"name: {skill}" in front and "description: " in front
         # every fleet subcommand a skill mentions must exist
-        for cmd in set(re.findall(r"`fleet ([a-z]+)", text)):
+        verdicts = {"ready", "busy", "stale", "offline"}  # `fleet ready: ...` is what fleet status says, not a command
+        for cmd in set(re.findall(r"`fleet ([a-z]+)", text)) - verdicts:
             assert cmd in {"init", "audit", "doctor", "ls", "probe", "events", "up", "rm", "place", "run", "lanes", "logs",
                            "collect", "stop", "attach", "board", "top", "propose", "queue", "approve", "reject", "drain",
-                           "insights", "engines", "roles", "exec", "migrate", "update"}, cmd
+                           "insights", "engines", "roles", "exec", "migrate", "update", "status", "preflight"}, cmd
 
 
 def test_cli_help_lists_every_skill_command():
     out = subprocess.run([sys.executable, "-m", "fleet_lib", "--help"], cwd=ROOT, capture_output=True, text=True).stdout
     for cmd in ("init", "audit", "doctor", "up", "ls", "rm", "probe", "place", "run", "lanes", "watch", "collect", "stop",
                 "attach", "logs", "events", "board", "top", "propose", "queue", "approve", "reject", "drain", "insights", "engines", "roles", "exec",
-                "migrate-home", "update"):
+                "migrate-home", "update", "status", "preflight"):
         assert cmd in out
 
 
