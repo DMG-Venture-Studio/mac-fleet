@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Hand-off is a git bundle, not a push** (#10). `fleet run` used to `git push` the commit to the worker, which ran the repo's pre-push hook on every hand-off. That blocked any ref but the checked-out HEAD in repos whose hook checks it, and ran minutes of pre-push checks before each lane. The driver now builds a bundle in a throwaway repo that borrows the source repo's objects (nothing is written into your repo), leaves out commits the worker already has, and the worker's new `lane receive` fetches it. Run `fleet up` once so workers get the new lane runner. An older runner gets a clear error saying so.
+
 ## 0.6.0 (2026-12-15)
 
 - **MacPorts on Intel Macs.** Homebrew moved Intel to Tier 3 in September 2026 (no CI, no new bottles) and stops running there in September 2027. `package_manager = "auto"` now uses MacPorts on Intel and Homebrew on Apple Silicon; it can be set for the whole fleet or per machine.

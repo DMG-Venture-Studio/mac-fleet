@@ -306,3 +306,30 @@ def test_cli_help_lists_every_skill_command():
     for cmd in ("init", "audit", "doctor", "up", "ls", "rm", "probe", "place", "run", "lanes", "watch", "collect", "stop",
                 "attach", "logs", "events", "board", "top", "propose", "queue", "approve", "reject", "drain", "insights", "engines"):
         assert cmd in out
+
+
+@needs_tmux
+def test_hand_off_runs_no_push_hooks_and_any_ref(worker):
+    """A hand-off is a bundle, not a push: a pre-push hook that refuses everything doesn't block it,
+    and a ref other than HEAD can be sent. Nothing is written into the user's repo."""
+    hook = worker / ".git" / "hooks" / "pre-push"
+    hook.write_text("#!/bin/sh\necho 'pre-push ran' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    base = subprocess.run(["git", "-C", str(worker), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    (worker / "b.txt").write_text("later\n")
+    subprocess.run(["git", "-C", str(worker), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(worker), "commit", "-qm", "later"], check=True)
+    refs_before = subprocess.run(["git", "-C", str(worker), "for-each-ref"], capture_output=True, text=True).stdout
+    cfg = config.load()
+    lanes.dispatch(cfg, {"repo": str(worker), "ref": base, "command": "test ! -e b.txt && cat a.txt"}, "w1", "", "h1")
+    done = _wait(cfg, "h1", {"done", "failed"})
+    assert done["rc"] == "0", lanes.lane_log("h1")
+    assert "base" in lanes.lane_log("h1")
+    # A second hand-off of a newer commit only sends what the worker lacks, and still works.
+    lanes.dispatch(cfg, {"repo": str(worker), "command": "cat b.txt"}, "w1", "", "h2")
+    assert _wait(cfg, "h2", {"done", "failed"})["rc"] == "0"
+    # The same commit again (empty incremental bundle) is fine too.
+    lanes.dispatch(cfg, {"repo": str(worker), "command": "cat b.txt"}, "w1", "", "h3")
+    assert _wait(cfg, "h3", {"done", "failed"})["rc"] == "0"
+    refs_after = subprocess.run(["git", "-C", str(worker), "for-each-ref"], capture_output=True, text=True).stdout
+    assert refs_after == refs_before

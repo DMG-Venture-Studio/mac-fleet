@@ -188,7 +188,7 @@ Lane capacity per Mac is `(RAM − 8 GB) / 4 GB`, so a 64 GB machine gets 14 lan
 
 ## How do results come back?
 
-1. **Hand off:** the driver pushes your commit to a bare repo on the worker over SSH, then sends the command and brief.
+1. **Hand off:** the driver sends your commit to a bare repo on the worker as a git bundle over SSH, then sends the command and brief. It isn't a `git push`, so your repo's push hooks don't run, and any ref can be sent, not only the one checked out.
 2. **Run:** the worker creates a worktree, runs the command in tmux in a login shell, and commits anything left uncommitted when the command exits.
 3. **Collect:** `fleet collect` fetches branch `lane/<id>` into your repo. Nothing merges automatically, and workers never need GitHub credentials.
 
