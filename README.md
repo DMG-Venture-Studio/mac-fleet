@@ -655,6 +655,15 @@ Yes. The contract is the CLI, which outputs JSON, plus an event stream.
 | `fleet doctor --json` | findings with severity, evidence and fix | 1 if any error |
 | `fleet roles --json` | driver, workers, and the paragraph as Markdown and plain text | |
 
+Every command with `--json` also takes:
+
+- `--fields a,b,lane.id`: keep only those keys, of the object or of each item of a list (dotted for nested keys). It implies `--json`. `fleet exec --json --fields exit,state,log_tail -- make lint` is about 90 bytes instead of the whole lane record.
+- `--envelope`: the same shape for every command, `{"schema_version": 1, "command", "ok", "exit", "data"}`. A fleet failure in `exec`, `run --wait` or `test` adds `"error": {"code": "FLEET_NOTHING_FITS", "message", "fix", "transient"}`. Plain `--json` keeps the shapes above.
+
+When a command fails with an error instead of a result, `--json` prints `{"schema_version": 1, "command", "ok": false, "exit", "error": {"code", "message", "fix", "transient"}}` on stdout (`code` is `NOT_FOUND`, `INVALID_INPUT`, `USAGE` and so on), and stderr gets `fleet: <message>` and a `fix:` line. Exit codes are as listed above.
+
+Progress lines go to stderr. `-q` (or `FLEET_QUIET=1`) on `exec`, `run --wait` and `test` drops them and keeps warnings, fallbacks, kept-lane lines and `FLEET-ERROR`, so a successful `fleet exec -q -- <cmd>` prints only the command's own output. Off a terminal, `fleet board` and `fleet top` print plain text: no boxes, bars or key legend. `NO_COLOR` is honoured. `fleet help <command>` shows a command's flags, examples and exit codes; `fleet --version`; `fleet completion zsh|bash` prints shell completion (`eval "$(fleet completion zsh)"` in `~/.zshrc`). [docs/cli-audit.md](docs/cli-audit.md) rates the CLI against [better-cli](vendor/better-cli/SKILL.md) and lists what's left.
+
 Each lane event is appended to `state/events.jsonl` and sent as JSON to every command listed under `[notify]`:
 
 ```json
@@ -729,7 +738,8 @@ fleet                   CLI entry point (uv); runs from a checkout or from the p
 fleet.toml              defaults: packages, roles, lanes, offload thresholds, notifiers (copied to ~/.config/fleet)
 fleet_lib/              init, roles, agents (agent policy), audit, probe, status, preflight, place, lanes, slots, wait, exec_, testrun
                         (+ fleet_test_plugin, the pytest plugin each `fleet test` run loads), gc, queue, drain,
-                        board, top, insights, engines, doctor, update, worker_setup, pins, logs, events
+                        board, top, insights, engines, doctor, update, worker_setup, pins, logs, events, out (--json, --fields,
+                        --envelope, -q, plain text off a terminal)
 inventory.py, deploy.py pyinfra provisioning
 worker/lane             lane runner installed on workers (bash 3.2)
 adapters/cmux/          cmux notifier
@@ -739,6 +749,7 @@ plugin/                 Claude Code plugin: seven skills (with their scripts), a
 examples/               job.toml ([agent] lane) + brief.md; agents.toml (a repo's agent policy);
                         warm-slots/ (lane hooks and a path-hashed compose stack)
 llms.txt                short overview for AI tools
+docs/cli-audit.md       the CLI rated against better-cli, with follow-ups
 vendor/better-cli/      contributor guide for CLI changes (Apache-2.0, not shipped in the plugin)
 ```
 

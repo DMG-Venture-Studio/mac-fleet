@@ -411,7 +411,8 @@ def run(brief_only: bool = False, as_json: bool = False, hook: bool = False, ref
         sys.stdout.write(hook_text(s))
         return 0
     if as_json:
-        print(json.dumps(s, indent=2))
+        from . import out
+        out.emit_json(s)
         return 0
     print(brief(s))
     if not brief_only and s["workers"]:
@@ -432,17 +433,23 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["--refresh"]:
         return refresh_main()
+    from . import out
     ap = argparse.ArgumentParser(prog="fleet status", description=__doc__.split("\n\n")[0])
-    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    out.add_json_args(ap)
     add_arguments(ap)
     a = ap.parse_args(argv)
+    out.setup_from_args(a, "status")
     try:
-        return run(a.brief, a.json, a.hook, not a.no_refresh)
+        rc = run(a.brief, a.json, a.hook, not a.no_refresh)
     except Exception as e:  # noqa: BLE001 - status must never crash a session start
         if a.hook:
             return 0
         print(f"fleet status: {e}", file=sys.stderr)
+        if a.json:
+            out.error_json(1, "STATUS_ERROR", str(e), "fleet doctor")
         return 1
+    out.finish(rc)
+    return rc
 
 
 if __name__ == "__main__":

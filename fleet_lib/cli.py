@@ -16,6 +16,7 @@ from . import audit as audit_mod
 from . import board as board_mod
 from . import config, discover, doctor, drain, engines, events, insights, lanes, logs, mesh, probe, queue, wait
 from . import init as init_mod
+from . import out
 from . import roles as roles_mod
 from . import worker_setup as ws
 from .config import ADMIN_KEY, HOSTS, KEYS, RETIRED, ROOT, STATE, TARGETS
@@ -70,9 +71,9 @@ def sync_driver(known: dict[str, dict]) -> list[str]:
     notes: list[str] = []
     ssh_dir = _ssh_dir()
     mesh.ensure_include_local(ssh_dir)
-    out = ssh_dir / "config.d" / "fleet"
-    out.write_text(mesh.render_config(known, str(ADMIN_KEY)))
-    out.chmod(0o600)
+    ssh_cfg = ssh_dir / "config.d" / "fleet"
+    ssh_cfg.write_text(mesh.render_config(known, str(ADMIN_KEY)))
+    ssh_cfg.chmod(0o600)
 
     hosts = _load_hosts()
     docker = shutil.which("docker")
@@ -233,7 +234,7 @@ def cmd_up(args: argparse.Namespace) -> int:
 
 
 def _json(obj) -> None:
-    print(json.dumps(obj, indent=2, default=str))
+    out.emit_json(obj)
 
 
 def _table(rows: list[tuple]) -> None:
@@ -518,7 +519,7 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
         lanes.save(lease)
     lanes.ensure_watcher()  # keeps lane events flowing if this process dies
     lid = lease["id"]
-    note(f"lane {lid} → {host} ({reason}); waiting" + (f" up to {args.timeout}" if timeout else ""))
+    out.info(f"lane {lid} → {host} ({reason}); waiting" + (f" up to {args.timeout}" if timeout else ""))
     if lease["dirty_at_dispatch"] and not job.get("exec"):
         note("you have uncommitted changes; the lane got the last commit only")
     sink = None if args.json else (lambda text: (sys.stdout.write(text), sys.stdout.flush()))
@@ -529,7 +530,7 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
              f"fleet logs {lid} · fleet attach {lid} · fleet stop {lid}")
     elif r["state"] in ("done", "failed") and job.get("exec"):
         # exec says what became of the lane (cleaned up, or kept and why) once after() has run
-        note(f"lane {lid} {r['state']} on {lane['host']} rc={lane.get('rc')}")
+        out.info(f"lane {lid} {r['state']} on {lane['host']} rc={lane.get('rc')}")
     elif r["state"] in ("done", "failed"):
         note(f"lane {lid} {r['state']} on {lane['host']} rc={lane.get('rc')}; result on branch {lane['branch']} "
              f"(fleet collect {lid})")
@@ -538,7 +539,7 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
     elif r["state"] == "stopped":
         note(f"lane {lid} was stopped on {lane['host']}")
     if r["log"]:
-        note(f"log: {r['log']}")
+        (out.info if r["state"] == "done" else note)(f"log: {r['log']}")
     result = {"dispatched": True, "state": r["state"], "exit": r["exit"], "rc": lane.get("rc"), "lane": lane,
               "log": r["log"]}
     if args.json and r["log"]:
@@ -567,7 +568,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
         job["exec"] = {"command": job["exec_command"], "snapshot": sha, "head": exec_.head_sha(job["repo"]),
                        "uncommitted": changed}
         if changed:
-            _note(f"sending your working tree as {sha[:12]} (uncommitted and untracked files included; "
+            out.info(f"sending your working tree as {sha[:12]} (uncommitted and untracked files included; "
                   "nothing in your repo changes)")
 
     def pull(cfg: config.Config, result: dict) -> None:
@@ -612,7 +613,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
         try:
             exec_.clean(cfg, lid)
             result["cleaned"] = True
-            _note(f"cleaned up lane {lid} on {result['lane']['host']}; nothing left there to collect")
+            out.info(f"cleaned up lane {lid} on {result['lane']['host']}; nothing left there to collect")
         except (lanes.LaneError, subprocess.SubprocessError, OSError) as e:
             _note(f"couldn't clean up lane {lid} on the worker: {e}. Later: fleet collect {lid} --clean")
             result["cleaned"] = False
@@ -901,7 +902,8 @@ def cmd_queue(args: argparse.Namespace) -> int:
 
 def cmd_approve(args: argparse.Namespace) -> int:
     if not args.ids and not args.all and not args.repo:
-        print("Name proposals, or use --all or --repo.", file=sys.stderr)
+        print("fleet approve: name proposals, or use --all or --repo\n  fix: `fleet queue` lists the proposal ids",
+              file=sys.stderr)
         return 1
     done = queue.approve_ids(config.load(), args.ids or None, args.repo)
     print(f"approved {len(done)}: {', '.join(p['id'] for p in done) or '-'}")
@@ -946,8 +948,11 @@ def cmd_board(args: argparse.Namespace) -> int:
         _json(snap)
         return 0
     from . import top
+    if out.plain():
+        print(top.plain(snap))
+        return 0
     from rich.console import Console
-    Console().print(top.render(snap, auto=snap["auto_drain"]))
+    Console(no_color=out.no_color() or None).print(top.render(snap, auto=snap["auto_drain"]))
     return 0
 
 
@@ -997,26 +1002,27 @@ def cmd_engines(args: argparse.Namespace) -> int:
                           + (f"  {st['working_dir']}" if st["working_dir"] else ""))
         return 0
     if act in ("handoff", "resume") and not args.target:
-        print(f"fleet engines {act} needs a repo or compose project name", file=sys.stderr)
+        print(f"fleet engines {act} needs a repo or compose project name\n  fix: `fleet engines plan` lists them",
+              file=sys.stderr)
         return 1
     if act == "plan":
-        out = engines.plan(cfg, host)
+        res = engines.plan(cfg, host)
     elif act == "handoff":
-        out = {"stopped": engines.handoff(cfg, host, args.target, args.by), "state": engines.load(host)}
+        res = {"stopped": engines.handoff(cfg, host, args.target, args.by), "state": engines.load(host)}
     elif act == "migrate":
-        out = engines.migrate(cfg, host, force=args.force)
+        res = engines.migrate(cfg, host, force=args.force)
     elif act == "resume":
-        out = {"resumed": engines.resume(cfg, host, args.target), "state": engines.load(host)}
+        res = {"resumed": engines.resume(cfg, host, args.target), "state": engines.load(host)}
     else:
-        out = engines.retire(cfg, host, force=args.force)
+        res = engines.retire(cfg, host, force=args.force)
     if args.json:
-        _json(out)
+        _json(res)
         return 0
-    state = out.get("state", out)
+    state = res.get("state", res)
     print(f"{host}: migration phase {state.get('phase')}")
     for k, v in (state.get("stacks") or {}).items():
         print(f"  {k:<28} {v.get('repo') or '-':<18} {v['status']}" + (f" (by {v['by']})" if v.get("by") else ""))
-    for m in out.get("manual", []):
+    for m in res.get("manual", []):
         print(f"  manual: {m}")
     return 0
 
@@ -1025,7 +1031,7 @@ def cmd_rm(args: argparse.Namespace) -> int:
     name = args.name
     known = mesh.load_known()
     if name not in known:
-        print(f"{name} is not in the fleet.")
+        print(f"fleet: {name} is not in the fleet\n  fix: `fleet ls` lists the machines", file=sys.stderr)
         return 1
     RETIRED.mkdir(parents=True, exist_ok=True)
     for suffix in ("", ".pub"):
@@ -1059,16 +1065,236 @@ def _migrate_hint(cmd: str) -> None:
         pass
 
 
+# ---------- help: examples, exit codes, `fleet help`, completion ----------
+
+# What `fleet <cmd> --help` and `fleet help <cmd>` show under the flags. Keep each example runnable.
+EXAMPLES: dict[str, list[tuple[str, str]]] = {
+    "init": [("fleet init", "check this Mac and print the next steps"),
+             ("fleet init --json", "the same as data (ready, checks, next)")],
+    "status": [("fleet status --brief", "verdict and one line of capacity, from cached state (no SSH)"),
+               ("fleet status --json --fields state,verdict,totals.lanes_free", "just what a script needs")],
+    "preflight": [("fleet preflight", "can each worker take a job now (a few seconds)"),
+                  ("fleet preflight --docker --json", "only workers with a running Docker engine count")],
+    "exec": [("fleet exec -- make test", "run it on a free worker against your working tree; exit with its status"),
+             ("fleet exec -q -- uv run pytest -x", "the same without fleet's progress lines on stderr"),
+             ("fleet exec --docker -- make check", "a worker with a Docker engine"),
+             ("fleet exec --pull -- ./scripts/codegen.sh", "bring what the command changed back into your working tree"),
+             ("fleet exec --json --fields exit,state,log_tail -- make lint", "a short result for a script")],
+    "test": [("fleet test -- -x tests/", "shard the suite by test id across every free lane; one summary back"),
+             ("fleet test --rerun-failed", "only what failed in this repo's last run"),
+             ("fleet test --docker --secret DATABASE_URL -- tests/integration", "workers with Docker and that secret"),
+             ("fleet test --json --fields exit,counts,failures -- -q", "counts and failures only")],
+    "run": [("fleet run job.toml", "start the job as a lane and return (see examples/job.toml)"),
+            ("fleet run --wait --timeout 30m job.toml", "follow it, stream its log, exit with its status")],
+    "place": [("fleet place job.toml", "which Mac would take it, and why the others wouldn't"),
+              ("fleet place --needs '{\"ram_gb\": 6, \"docker\": true}'", "without a job file")],
+    "lanes": [("fleet lanes", "running and finished lanes"),
+              ("fleet lanes --json --fields id,host,state,rc", "a compact list for a script"),
+              ("fleet lanes --all", "collected ones too")],
+    "collect": [("fleet collect <id>", "fetch the lane's branch into your repo and show its commits"),
+                ("fleet collect <id> --clean", "and release its slot on the worker")],
+    "logs": [("fleet logs <id> -n 50", "the last 50 lines of a lane's output")],
+    "stop": [("fleet stop <id>", "stop a running lane (`fleet lanes` lists ids)")],
+    "attach": [("fleet attach <id>", "the lane's live terminal (needs a terminal)")],
+    "board": [("fleet board", "one view across repos; plain text when piped"),
+              ("fleet board --json --fields totals,workers", "capacity only")],
+    "top": [("fleet top", "the live board (needs a terminal)"), ("fleet top --once", "one frame and exit")],
+    "doctor": [("fleet doctor", "what's wrong and how to fix it"),
+               ("fleet doctor --no-probe --json --fields counts,findings", "from the last probe, as data"),
+               ("fleet doctor --bundle", "a tarball of logs and state to share (no keys)")],
+    "audit": [("fleet audit", "what in this repo could run on another Mac"),
+              ("fleet audit --propose", "queue the good candidates")],
+    "propose": [("fleet propose job.toml", "add a job to the shared queue")],
+    "queue": [("fleet queue", "open proposals across repos"), ("fleet queue --json --fields id,repo_name,state", "compact")],
+    "approve": [("fleet approve <id>", "approve one proposal"), ("fleet approve --repo web-app", "everything queued for a repo")],
+    "reject": [("fleet reject <id> --reason 'covered by CI'", "drop a proposal")],
+    "drain": [("fleet drain --dry", "what would start and why the rest waits"), ("fleet drain", "start approved work")],
+    "gc": [("fleet gc", "list what lanes left on workers (dry run)"), ("fleet gc --yes", "remove what the list marks safe")],
+    "update": [("fleet update --check", "report only: version, rollout, pending steps"), ("fleet update", "roll out and walk through")],
+    "up": [("fleet up --plan", "discover workers, connect to nothing"), ("fleet up --only i9a", "provision one Mac")],
+    "roles": [("fleet roles", "a paragraph for this repo's CLAUDE.md"), ("fleet roles --user", "for ~/.claude/CLAUDE.md"),
+              ("fleet roles --policy", "this repo's agent policy")],
+    "engines": [("fleet engines status --all", "Docker Desktop vs OrbStack on every Mac"),
+                ("fleet engines plan", "what the move would do here")],
+    "events": [("fleet events -n 5 --json", "the last five lane events")],
+    "completion": [("eval \"$(fleet completion zsh)\"", "in ~/.zshrc"),
+                   ("fleet completion bash > ~/.local/share/bash-completion/completions/fleet", "bash")],
+}
+
+_FLEET_CODES = ("fleet's own failures also print one stderr line `fleet: FLEET-ERROR <code> <state>: <why>`: "
+                "120 nothing fits (--remote-only), 121 stopped, 122 lost, 124 --timeout, 125 hand-off failed; "
+                "130 Ctrl-C. Without that line, the code is the command's.")
+EXIT_CODES: dict[str, str] = {
+    "exec": "the command's own status; " + _FLEET_CODES,
+    "run": "without --wait: 0 started, 1 error, 2 nothing fits, 3 it should stay on this Mac. "
+           "With --wait: the job's own status; " + _FLEET_CODES,
+    "test": "0 all passed, 1 test failures, pytest's own 2-5 when a shard's pytest couldn't run; "
+            "121, 122, 124, 125 with a `fleet: FLEET-ERROR` line; 130 Ctrl-C.",
+    "place": "0 placed, 2 nothing fits.",
+    "preflight": "0 some worker can take a job, 1 none can, 2 not set up (or this Mac is a worker).",
+    "doctor": "0 no errors (warnings are fine), 1 at least one error.",
+    "init": "0 ready, 1 something required is missing.",
+    "gc": "0 fine, 1 a removal failed.",
+}
+
+TOP_EPILOG = """\
+start here:
+  fleet status --brief            is the fleet there, and how much room it has (cached, no SSH)
+  fleet exec -- make test         run a long command on a free worker; exit with its status
+  fleet test -- -x tests/         a pytest suite sharded across every free lane
+  fleet doctor                    what's wrong and how to fix it
+
+  fleet help <command>            a command's flags, examples and exit codes
+  fleet completion zsh|bash       shell completion
+
+output: commands with --json also take --fields a,b (keep only those keys) and --envelope ({schema_version,
+command, ok, exit, data}). Progress goes to stderr; -q / FLEET_QUIET=1 drops it on exec, run and test.
+Off a terminal (pipes, agents) output is plain text; NO_COLOR is honoured.
+exit codes: 0 ok, 1 error, 2 bad usage; exec, run --wait and test exit with the command's own status
+(`fleet help exec`)."""
+
+
+def _epilog(name: str) -> str | None:
+    parts = []
+    if name in EXAMPLES:
+        w = max(len(c) for c, _ in EXAMPLES[name])
+        parts.append("examples:\n" + "\n".join(
+            f"  {c}" + (f"\n      {d}" if w > 46 else f"{' ' * (w - len(c) + 2)}{d}") for c, d in EXAMPLES[name]))
+    if name in EXIT_CODES:
+        import textwrap
+        parts.append("exit codes:\n" + textwrap.fill(EXIT_CODES[name], 96, initial_indent="  ", subsequent_indent="  "))
+    return "\n\n".join(parts) or None
+
+
+class _Version(argparse.Action):
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, help=None):
+        super().__init__(option_strings, dest=dest, default=default, nargs=0, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from . import update
+        print(f"fleet {update.running_version() or 'unknown'}")
+        parser.exit()
+
+
+class _Parser(argparse.ArgumentParser):
+    """argparse, with short errors: what went wrong and the command that fixes it, not a 600-character usage line."""
+
+    commands: list[str] = []
+
+    def error(self, message: str):
+        import difflib
+        import re
+        cmd = out.command()
+        if self.prog != "fleet":
+            fix = f"`{self.prog} --help`"
+        elif cmd in self.commands:
+            fix = f"`fleet {cmd} --help`"
+        else:
+            fix = "`fleet --help` lists commands"
+        m = re.match(r"argument (?:cmd|<command>): invalid choice: '([^']*)'", message)
+        if self.prog == "fleet" and m:
+            close = difflib.get_close_matches(m.group(1), self.commands, n=3, cutoff=0.5)
+            message = f"unknown command '{m.group(1)}'" + (f"; did you mean {' or '.join(close)}?" if close else "")
+        elif self.prog == "fleet" and ("required: cmd" in message or "required: <command>" in message):
+            message = "a command is needed"
+            fix = "`fleet --help` lists commands; `fleet help <command>` shows one with examples"
+        if self.prog != "fleet":
+            self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}\n  fix: {fix}", file=sys.stderr)
+        if out.wants_json():
+            out.error_json(2, "USAGE", message, fix.replace("`", ""))
+        self.exit(2)
+
+
+def completion_script(parsers: dict[str, argparse.ArgumentParser], shell: str) -> str:
+    """A bash completion function for every subcommand and flag; zsh loads it through bashcompinit."""
+    cases = []
+    for name, p in sorted(parsers.items()):
+        opts = sorted({o for a in p._actions for o in a.option_strings if a.help != argparse.SUPPRESS})
+        choices = sorted(parsers) if name == "help" else sorted(
+            {str(c) for a in p._actions if not a.option_strings and a.choices for c in a.choices})
+        cases.append(f'    {name}) opts="{" ".join(opts)}"; words="{" ".join(choices)}" ;;')
+    body = f"""_fleet() {{
+  local cur="${{COMP_WORDS[COMP_CWORD]}}" opts="" words="" w i
+  COMPREPLY=()
+  if [ "$COMP_CWORD" -le 1 ]; then
+    opts="--help --version"; words="{" ".join(sorted(parsers))}"
+  else
+    for ((i = 2; i < COMP_CWORD; i++)); do
+      [ "${{COMP_WORDS[i]}}" = "--" ] && return 0  # the command after -- completes as files
+    done
+    case "${{COMP_WORDS[1]}}" in
+{chr(10).join(cases)}
+    esac
+  fi
+  case "$cur" in -*) words="$opts" ;; esac
+  while IFS= read -r w; do [ -n "$w" ] && COMPREPLY+=("$w"); done < <(compgen -W "$words" -- "$cur")
+  return 0
+}}
+complete -o default -o bashdefault -F _fleet fleet
+"""
+    if shell == "zsh":
+        return ("# fleet completion for zsh: add `eval \"$(fleet completion zsh)\"` to ~/.zshrc\n"
+                "(( $+functions[compdef] )) || { autoload -U +X compinit && compinit -u; }\n"
+                "autoload -U +X bashcompinit && bashcompinit\n" + body)
+    return ("# fleet completion for bash: save as ~/.local/share/bash-completion/completions/fleet,\n"
+            "# or add `eval \"$(fleet completion bash)\"` to ~/.bashrc\n" + body)
+
+
+def _explain(cmd: str, e: BaseException) -> tuple[str, str, str | None]:
+    """(code, message, fix) for an error that stopped a command."""
+    msg = str(e)
+    if isinstance(e, FileNotFoundError):
+        msg = f"{e.filename}: no such file" if e.filename else msg
+        fix = ("check the path; examples/job.toml shows a job file" if cmd in ("run", "place", "propose", "doctor")
+               else "check the path")
+        return "NOT_FOUND", msg, fix
+    if isinstance(e, PermissionError):
+        return "PERMISSION_DENIED", msg, "check the file's owner and mode"
+    if isinstance(e, OSError):
+        return "IO_ERROR", msg, f"fleet doctor; or `fleet help {cmd}`"
+    if msg.startswith("no lane ") or msg.startswith("bad lane id"):
+        return "NOT_FOUND", msg, "`fleet lanes --all` lists lane ids"
+    if msg.startswith("no proposal "):
+        return "NOT_FOUND", msg, "`fleet queue --all` lists proposal ids"
+    if msg.endswith(" is not in the fleet"):
+        return "NOT_FOUND", msg, "`fleet ls` lists the machines"
+    code = "INVALID_INPUT" if isinstance(e, ValueError) else "LANE_ERROR"
+    says_how = "`fleet " in msg or "run `" in msg.lower() or "fleet up" in msg
+    return code, msg, None if says_how else f"`fleet help {cmd}` shows its flags and examples"
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="fleet", description=__doc__)
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    own = argv[:argv.index("--")] if "--" in argv else argv  # not the words of a command after --
+    out.configure(next((a for a in own if not a.startswith("-")), None), wants_json=any(
+        a in ("--json", "--envelope") or a.startswith("--fields") for a in own))
+    ap = _Parser(prog="fleet", description=__doc__, epilog=TOP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action=_Version, help="print fleet's version and exit")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="<command>")
+    parsers: dict[str, argparse.ArgumentParser] = {}
 
     def add(name: str, fn, help: str, json_flag: bool = False) -> argparse.ArgumentParser:
-        p = sub.add_parser(name, help=help)
+        p = sub.add_parser(name, help=help, description=help[:1].upper() + help[1:] + ".", epilog=_epilog(name),
+                           formatter_class=argparse.RawDescriptionHelpFormatter)
         if json_flag:
-            p.add_argument("--json", action="store_true", help="machine-readable output")
+            out.add_json_args(p)
         p.set_defaults(fn=fn)
+        parsers[name] = p
         return p
+
+    def cmd_help(args: argparse.Namespace) -> int:
+        if not args.command:
+            ap.print_help()
+            return 0
+        if args.command not in parsers:
+            ap.error(f"argument <command>: invalid choice: '{args.command}'")
+        parsers[args.command].print_help()
+        return 0
+
+    def cmd_completion(args: argparse.Namespace) -> int:
+        sys.stdout.write(completion_script(parsers, args.shell))
+        return 0
 
     it = add("init", cmd_init, "check this Mac, create the admin key, print next steps", True)
     it.add_argument("--link", action="store_true", help="symlink fleet into ~/.local/bin")
@@ -1185,6 +1411,8 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--remote-only", action="store_true",
                            help="with --wait: exit 120/125 instead of running here when no worker can take it")
             p.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)
+            p.add_argument("-q", "--quiet", action="store_true",
+                           help="with --wait: drop fleet's progress lines on stderr (FLEET_QUIET=1 too)")
     ex = add("exec", cmd_exec, "run a command on a worker against your working tree; exit with its status", True)
     ex.add_argument("--host", help="skip placement and use this machine")
     ex.add_argument("--pull", action="store_true",
@@ -1203,6 +1431,9 @@ def main(argv: list[str] | None = None) -> int:
     ex.add_argument("--keep", action="store_true",
                     help="keep the lane's checkout on the worker (by default it's released unless the command failed)")
     ex.add_argument("--fresh", action="store_true", help="probe now instead of using a recent probe")
+    ex.add_argument("-q", "--quiet", action="store_true",
+                    help="drop fleet's progress lines on stderr (FLEET_QUIET=1 too); warnings, fallbacks and "
+                    "FLEET-ERROR lines stay")
     ex.add_argument("--id", help=argparse.SUPPRESS)
     ex.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)
     ex.add_argument("command", nargs=argparse.REMAINDER, help="-- then the command, e.g. -- make test")
@@ -1232,6 +1463,9 @@ def main(argv: list[str] | None = None) -> int:
                     "[repos.<repo>] test_needs secrets)")
     te.add_argument("--keep", action="store_true", help="keep each shard's checkout on its worker")
     te.add_argument("--fresh", action="store_true", help="probe now instead of using a recent probe")
+    te.add_argument("-q", "--quiet", action="store_true",
+                    help="drop fleet's progress lines on stderr (FLEET_QUIET=1 too); warnings, fallbacks and "
+                    "FLEET-ERROR lines stay")
     te.add_argument("--interval", type=float, default=2.0, help=argparse.SUPPRESS)
     te.add_argument("pytest_args", nargs=argparse.REMAINDER, help="-- then pytest arguments, e.g. -- -x -m 'not slow' tests/")
     ln = add("lanes", cmd_lanes, "refresh and list lanes", True)
@@ -1251,20 +1485,41 @@ def main(argv: list[str] | None = None) -> int:
     ev = add("events", cmd_events, "recent lane events", True)
     ev.add_argument("-n", type=int, default=20)
 
+    hp = add("help", cmd_help, "a command's flags, examples and exit codes (fleet help exec)")
+    hp.add_argument("command", nargs="?", metavar="<command>")
+    co = add("completion", cmd_completion, "print shell completion for zsh or bash")
+    co.add_argument("shell", choices=["zsh", "bash"])
+    _Parser.commands = sorted(parsers)
+
     args = ap.parse_args(argv)
-    if args.cmd == "status":  # read-only and quiet: no state folder, no migrate hint, no command log
-        return args.fn(args)
+    out.setup_from_args(args, args.cmd)
+    if args.cmd in ("status", "help", "completion"):  # read-only and quiet: no state folder, no migrate hint, no command log
+        rc = args.fn(args)
+        out.finish(rc)
+        return rc
     if args.cmd != "migrate-home":
         STATE.mkdir(parents=True, exist_ok=True)
         _migrate_hint(args.cmd)
     started, error, rc = time.time(), None, 1
     try:
         rc = args.fn(args)
+        out.finish(rc)
         return rc
-    except (lanes.LaneError, ValueError) as e:
-        error = str(e)
-        print(f"fleet: {e}", file=sys.stderr)
-        return 1
+    except KeyboardInterrupt:
+        error, rc = "interrupted", wait.INTERRUPTED
+        print("fleet: interrupted", file=sys.stderr)
+        return rc
+    except BrokenPipeError:  # the reader went away (| head): not an error worth a word
+        error, rc = "broken pipe", 141
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return rc
+    except (lanes.LaneError, ValueError, OSError) as e:
+        code, msg, fix = _explain(args.cmd, e)
+        error, rc = msg, 1
+        print(f"fleet: {msg}" + (f"\n  fix: {fix}" if fix else ""), file=sys.stderr)
+        if getattr(args, "json", False):
+            out.error_json(rc, code, msg, fix.replace("`", "") if fix else None)
+        return rc
     finally:
         if args.cmd not in ("watch", "attach", "top", "migrate-home"):
-            logs.command(sys.argv[1:] if argv is None else argv, rc, time.time() - started, error)
+            logs.command(argv, rc, time.time() - started, error)
