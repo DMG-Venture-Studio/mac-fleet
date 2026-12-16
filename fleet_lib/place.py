@@ -28,6 +28,7 @@ class Needs:
     repo: str | None = None  # repo name, used to prefer hosts that already have it
     image: str | None = None  # run the lane command inside this Docker image; implies docker = true
     secrets: list[str] = field(default_factory=list)  # env var names the worker must provide over plain SSH
+    scoped_secrets: bool = False  # set by fleet for agent lanes: the runner must give the lane only `secrets`
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "Needs":
@@ -74,6 +75,7 @@ class Agent:
     max_budget_usd: float | None = None
     model: str | None = None
     allow_bypass: bool = False
+    role: str | None = None  # a role in the repo's .fleet/agents.toml (fleet_lib/agents.py)
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "Agent":
@@ -101,9 +103,9 @@ class Agent:
             raise ValueError("agent.max_budget_usd must be a positive number")
         if a.model is not None and (not isinstance(a.model, str) or not _MODEL_RE.match(a.model)):
             raise ValueError(f"agent.model must be a model alias or name, not {a.model!r}")
-        if a.permission_mode == "bypassPermissions" and not a.allow_bypass:
-            raise ValueError("agent.permission_mode = \"bypassPermissions\" skips every permission check; "
-                             "set allow_bypass = true in [agent] if this job really needs it")
+        if a.role is not None and (not isinstance(a.role, str) or not _NAME_RE.match(a.role)):
+            raise ValueError(f"agent.role must be a role name, e.g. \"implement\", not {a.role!r}")
+        # bypassPermissions is decided with the repo's policy and fleet.toml: agents.apply.
         return a
 
 
@@ -135,6 +137,8 @@ def _reject(view: dict, needs: Needs, pending: int, cpu_used: int = 0) -> str | 
     missing = [] if needs.image else [t for t in needs.tools if not view.get("tools", {}).get(t)]
     if missing:
         return f"missing {', '.join(missing)}"
+    if needs.scoped_secrets and view.get("lane_features") is not None and "scoped-secrets" not in view["lane_features"]:
+        return "lane runner predates scoped secrets for agent lanes; run `fleet up`"
     if needs.secrets:
         why = secrets_gap(view, needs.secrets)
         if why:

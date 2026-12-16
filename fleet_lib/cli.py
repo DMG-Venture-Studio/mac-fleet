@@ -308,6 +308,7 @@ def _decide(cfg: config.Config, job: dict, fresh: bool, reserve: str | None = No
     """Place the job. With `reserve` (a lane id), a chosen worker is held for it before this returns:
     placement and the reservation happen under one lock, so parallel execs see each other."""
     needs = Needs.from_dict(job.get("needs"))
+    needs.scoped_secrets = lanes.scoped(job)
     if needs.repo is None:
         try:
             needs.repo = lanes.repo_info(job.get("repo"))[1]
@@ -714,11 +715,20 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_roles(args: argparse.Namespace) -> int:
-    r = roles_mod.report(config.load(), user=args.user)
+    cfg = config.load()
+    r = roles_mod.report(cfg, user=args.user)
+    pol = None if args.user else roles_mod.policy_report(cfg)
     if args.json:
-        _json(r)
-    else:
+        _json({**r, "policy": pol["policy"] if pol else None, "policy_status": pol})
+        return 0
+    if not args.policy:
         print(r["plain" if args.plain else "markdown"], end="")
+    if pol is not None and not args.user:
+        text = roles_mod.policy_text(pol)
+        if args.policy or args.plain:
+            print(("\n" if not args.policy else "") + text, end="")
+        else:
+            print(f"\n## Agent lanes in this repo\n\n```text\n{text}```\n", end="")
     return 0
 
 
@@ -793,6 +803,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
             print(f"\n{c['title']}:")
             for b in c["blockers"]:
                 print(f"  - {b}")
+    pol = r.get("agent_policy") or {}
+    if pol.get("error"):
+        print(f"\n.fleet/agents.toml: {pol['error']}")
+    elif pol.get("draft"):
+        print("\nNo .fleet/agents.toml in this repo: headless agent lanes here have no model, budget or permission policy. "
+              f"Proposed policy (offer it; write it to {pol['path']} and commit it only with the user's OK, in this repo):\n")
+        print(pol["draft"], end="")
     if r.get("written"):
         print(f"\nWrote {len(r['written'])} job file(s) to {args.write}. Review them, then `fleet run <file>`.")
     if r.get("proposed") is not None:
@@ -1058,6 +1075,9 @@ def main(argv: list[str] | None = None) -> int:
     ro = add("roles", cmd_roles, "print a roles paragraph for a repo's CLAUDE.md: the driver is the only seat", True)
     ro.add_argument("--plain", action="store_true", help="plain text instead of Markdown")
     ro.add_argument("--markdown", action="store_true", help="Markdown with a heading (the default)")
+    ro.add_argument("--policy", action="store_true",
+                    help="only the agent policy in effect for this repo (.fleet/agents.toml): model, permissions, "
+                    "budget and secrets per role")
     ro.add_argument("--user", action="store_true",
                     help="for ~/.claude/CLAUDE.md: when any session should reach for `fleet exec` and when to stay local")
     mh = add("migrate-home", cmd_migrate_home,

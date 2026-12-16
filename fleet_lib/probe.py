@@ -31,6 +31,7 @@ set -- $(df -k / | tail -n 1); echo "disk_free_kb=$4"
 if [ -S "$HOME/.orbstack/run/docker.sock" ] || [ -S /var/run/docker.sock ]; then echo docker=1; else echo docker=0; fi
 if [ -x "$L" ]; then echo "lane_runner=1"; echo "lanes_running=$($L count)"; echo "repos=$($L repos)"
   H=$( (shasum -a 256 "$L" 2>/dev/null || sha256sum "$L" 2>/dev/null) | cut -d' ' -f1); echo "lane_sha=$H"
+  F=$("$L" features 2>/dev/null) || F=; echo "lane_features=$F"
 else echo lane_runner=0; echo lanes_running=0; echo repos=; fi
 for t in __TOOLS__; do if command -v "$t" >/dev/null 2>&1; then echo "tool_$t=1"; else echo "tool_$t=0"; fi; done
 """
@@ -116,6 +117,8 @@ def parse_probe(text: str, tools: list[str], cfg: config.Config | None = None) -
         "lanes_running": int(_f(d.get("lanes_running"))),
         "repos": [r for r in (d.get("repos") or "").split(",") if r],
         "lane_sha": d.get("lane_sha", ""),
+        # None: an older probe that didn't ask; []: a runner from before `lane features`
+        "lane_features": d["lane_features"].split() if "lane_features" in d else None,
         "tools": {t: d.get(f"tool_{t}") == "1" for t in tools},
     }
 

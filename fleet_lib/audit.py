@@ -610,13 +610,55 @@ def audit(path: str | None = None, issues: str | bool | None = None, use_gh: boo
             continue
         seen.add(c.command)
         unique.append(c)
+    policy = agent_policy(root, name, unique)
     dirty = bool(subprocess.run(["git", "-C", str(root), "status", "--porcelain"], capture_output=True, text=True).stdout.strip())
     head = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     return {"repo": name, "root": str(root), "head": head, "dirty": dirty,
             "candidates": [asdict(c) for c in unique],
             "skipped": skipped,
+            "agent_policy": policy,
             "summary": {**{v: sum(c.verdict == v for c in unique) for v in ("good", "maybe", "no")},
                         "skipped_unexpanded": len(skipped)}}
+
+
+COMPOSE_FILES = ("compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml")
+
+
+def agent_policy(root: Path, name: str, cands: list[Candidate]) -> dict:
+    """Whether the repo has a committed .fleet/agents.toml, and if not, a drafted one to offer.
+
+    The draft is only text: the audit never writes it. tests -> `fleet test` with the detected runner and
+    needs, implement -> claude-sonnet-5-5 with a budget, plan and review -> the chair."""
+    from . import agents, config, testrun
+    out = {"present": False, "path": str(root / agents.POLICY_FILE), "draft": None, "error": None}
+    try:
+        cfg = config.load()
+        known = agents.known_models(cfg)
+    except (ValueError, OSError):
+        cfg, known = None, list(agents.DEFAULT_MODELS)
+    try:
+        if agents.load(str(root), "HEAD", known) is not None:
+            out["present"] = True
+            return out
+    except agents.PolicyError as e:
+        out["present"], out["error"] = True, str(e)
+        return out
+    tests = [c for c in cands if c.kind in ("test", "e2e", "ci-job") and c.verdict != "no"]
+    pytest = next((c for c in cands if c.id == "pytest"), None)
+    runner = None
+    if pytest is not None:
+        runner = " ".join(testrun.default_runner(cfg, str(root), name)) if cfg else "uv run pytest"
+        command = "fleet test -- <pytest args>"
+    elif tests:
+        command = f"fleet exec -- {tests[0].command.splitlines()[0]}"
+    else:
+        command = None
+    docker = any(c.docker for c in tests) or any((root / f).exists() for f in COMPOSE_FILES)
+    env = sorted({n.strip() for c in tests for note in c.notes if note.startswith("CI sets env ")
+                  for n in note[len("CI sets env "):].split(";")[0].split(",") if re.fullmatch(r"\s*[A-Z_][A-Z0-9_]*\s*", n)})
+    out["draft"] = agents.draft(name, {"command": command, "runner": runner, "needs": {"docker": True} if docker else {},
+                                       "env": env}, known)
+    return out
 
 
 def job_toml(c: dict) -> str:
