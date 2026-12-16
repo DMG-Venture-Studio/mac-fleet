@@ -245,6 +245,8 @@ Durations come from, in order of trust:
 
 Each estimate names its source in `est_source`. The CI-derived ones are marked `est_guess: true` and shown as `~12m`, because a CI runner isn't a fleet worker and a workflow's median includes runs where the job was skipped. `fleet audit --write .fleet/jobs` writes a job file for each good candidate.
 
+**An agent policy, proposed.** When the repo has no committed `.fleet/agents.toml`, the audit drafts one (in the text output, and as `agent_policy.draft` in `--json`): tests go to `fleet test` with the runner and needs it detected (Docker when a test candidate or a compose file needs it), implement lanes run `claude-sonnet-5-5` with `acceptEdits`, a $5 budget and 80 turns, and plan and review stay on the chair. The audit never writes it; the fleet-audit skill offers it, and writes and commits it in that repo only when you say so. See [Agent policy](#agent-policy-the-right-model-and-permissions-per-kind-of-work).
+
 The `fleet-audit` skill does the judgment part. It weighs the candidates against free capacity and what you're working on, then proposes a plan. Nothing runs until you approve it.
 
 ## How do I offload a job to another Mac?
@@ -280,12 +282,13 @@ For work that isn't an agent, drop `[agent]` and set `command = "make check"` (a
 | `permission_mode` | `--permission-mode` | `"acceptEdits"`; one of `acceptEdits`, `auto`, `dontAsk`, `plan`, `manual`, `bypassPermissions` |
 | `allowed_tools` | `--allowedTools` | none, e.g. `["Edit", "Bash(make check)"]` |
 | `disallowed_tools` | `--disallowedTools` | none |
-| `max_turns` | `--max-turns` | none; this flag works but is hidden from `claude --help` (2.1.348), so a future Claude Code could drop it |
-| `max_budget_usd` | `--max-budget-usd` | none |
-| `model` | `--model` | the worker's default |
+| `max_turns` | `--max-turns` | the role's cap (80 with no policy); this flag works but is hidden from `claude --help` (2.1.348), so a future Claude Code could drop it |
+| `max_budget_usd` | `--max-budget-usd` | the role's cap ($5 with no policy) |
+| `model` | `--model` | the worker's default; must be in fleet.toml `[agent] models` |
 | `allow_bypass` | | `false` |
+| `role` | | the repo policy's `default_role`; see [Agent policy](#agent-policy-the-right-model-and-permissions-per-kind-of-work) |
 
-A job with `[agent]` needs a `brief`. fleet refuses `bypassPermissions`, and any command containing `--dangerously-skip-permissions`, unless the job sets `allow_bypass = true` under `[agent]`. You can keep a hand-written `command` next to `[agent]` (for `cli` and `allow_bypass`), but not the flag keys, which would be ignored. The CLI must be signed in on the worker; `fleet doctor` checks that over SSH.
+A job with `[agent]` needs a `brief`. fleet refuses `bypassPermissions`, and any command containing `--dangerously-skip-permissions`, unless the job sets `allow_bypass = true` under `[agent]` or fleet.toml sets `[agent] allow_bypass = true`, and never when the repo's policy forbids it. `[agent]` jobs with no role in a repo with no agent policy get the built-in implement limits ($5, 80 turns, `acceptEdits`). In such a repo you can keep a hand-written `command` next to `[agent]` (for `cli` and `allow_bypass`), but not the flag keys, which would be ignored. The CLI must be signed in on the worker; `fleet doctor` checks that over SSH.
 
 Then:
 
@@ -299,6 +302,56 @@ fleet collect <id>       # fetch the branch, show commits and diffstat
 ```
 
 Commit first: a lane started from a job file gets your last commit, not uncommitted changes. (`fleet exec` sends the working tree.)
+
+### Agent policy: the right model and permissions per kind of work
+
+A repo can commit `.fleet/agents.toml` to decide how headless Claude lanes run there, by kind of work. The shape is "plan big, execute small, token efficient": planning and review stay in the driver session (the chair) with the big model and the person; implementation goes out as small, bounded lanes on a cheaper model with a budget; tests cost no tokens at all. [examples/agents.toml](examples/agents.toml) is a full one:
+
+```toml
+version = 1
+default_role = "implement"
+
+[roles.test]
+run = "fleet-test"                  # no Claude: `fleet test` / `fleet exec`
+runner = "uv run --group dev pytest"
+needs = { docker = true }           # what every `fleet test` lane needs
+
+[roles.implement]
+run = "lane"
+model = "claude-sonnet-5-5"
+models = ["claude-sonnet-5-5", "claude-haiku-5-5"]
+permission_mode = "acceptEdits"
+max_budget_usd = 5
+max_turns = 80
+disallowed_tools = ["Bash(git push:*)"]
+secrets = ["GH_TOKEN"]
+
+[roles.review]
+run = "chair"
+
+[roles.plan]
+run = "chair"
+```
+
+A job then names a role and only what differs:
+
+```toml
+brief = "briefs/export.md"
+[agent]
+role = "implement"
+max_budget_usd = 2
+```
+
+- **`run`** is where the work happens: `lane` (a headless lane), `chair` (refused as a lane, with a pointer: do it in the driver session and send the resulting steps out as `implement` lanes) or `fleet-test` (no Claude; an agent job with that role is refused with a pointer to `fleet test` / `fleet exec`). In a repo with a `fleet-test` role, an agent job whose brief only asks to run the tests ("Run the tests.") is refused the same way; "run the tests and fix what fails" is work and goes through.
+- **A job overrides only within its role's limits.** `model` must be one of the role's `models` (default: just its `model`), so a job can't pick Fable or Opus for an implement lane unless the policy lists it. `max_budget_usd` and `max_turns` are caps: lower is fine, higher is refused. `permission_mode` may be the role's or a stricter one (`plan` < `manual`/`dontAsk` < `acceptEdits` < `auto` < `bypassPermissions`). `allowed_tools` must come from the role's `allowed_tools`; `disallowed_tools` add to the role's. `[needs] secrets` must be in the role's `secrets`. A role with no budget and a job with none is refused: a headless lane always has a cap.
+- **Model ids** are checked against `[agent] models` in fleet.toml (default: the current Claude ids and the CLI's aliases `sonnet`, `haiku`, `opus`, `fable`), in the policy and in every job, with a clear error for a typo or an id fleet doesn't know. Add a new id there.
+- **Only the committed file counts.** fleet reads `.fleet/agents.toml` from the commit the lane starts from (`git show <ref>:.fleet/agents.toml`), so an uncommitted edit, or a lane editing it on its branch, changes nothing until someone commits it. `fleet roles` shows the policy in effect for the repo you are in; `fleet audit` drafts one for a repo that has none.
+- **No policy file.** A job that names a role gets the built-in policy (the one above without `secrets`, implement capped at $5 and 80 turns). An `[agent]` job with no role in a repo with no policy may use any known model, but gets the built-in implement limits: at most $5 and 80 turns (the defaults when it sets none) and a permission mode no looser than `acceptEdits` (`bypassPermissions` still works with the opt-in below). A hand-written `command` next to `[agent]` gets no added flags.
+- With a policy, fleet builds the agent's command itself (a hand-written `command` is refused), checks it again at dispatch (queued jobs too, and a command that doesn't match its `[agent]` table is refused), and refuses a plain `command` that starts a headless `claude -p` in that repo: use `[agent]`.
+
+**Bypassing permissions.** `bypassPermissions` (and `--dangerously-skip-permissions` in a hand-written command) lets the agent run any tool, any shell command, without asking. On a worker that means anything your user account there can do: delete files outside the checkout, push to remotes with your Git credentials, reach anything on your tailnet, and read whatever secrets its environment has. fleet allows it only when the job says `allow_bypass = true` under `[agent]`, or the driver opts in for every job with `[agent] allow_bypass = true` in fleet.toml (default false), and never when the repo's policy says `allow_bypass = false` (at the top, or on the role). Bypass lanes always get scoped secrets (below). Prefer `acceptEdits` with an `allowed_tools` list.
+
+**Scoped secrets for agent lanes.** A plain lane's shell loads all of `~/.fleet/secrets.env` (through `~/.fleet/env`). An agent lane, and any lane whose command bypasses permissions, gets only the names its job lists in `[needs] secrets` plus `CLAUDE_CODE_OAUTH_TOKEN`: the lane runner drops every other exported variable it inherited, loads `secrets.env` and keeps only those names, and its login shells don't load the file again (`FLEET_SECRETS_SCOPED=1`, which the `~/.fleet/env` that `fleet up` writes honours). The repo's lane hooks run in the same scoped environment. This needs the current lane runner and `~/.fleet/env` (`fleet up`): placement skips a worker whose runner predates it, an older runner given such a lane exits 78 without running it, and the runner refuses (exit 78) when `~/.fleet/env`, `~/.zshenv`, `~/.zprofile`, `~/.zlogin`, `~/.profile` or `~/.bash_profile` there would load `secrets.env` behind its back. Non-agent lanes are unchanged.
 
 ### Waiting for a job: `fleet run --wait`
 
@@ -335,7 +388,7 @@ A job lists the environment variable **names** it needs under `[needs] secrets`.
 
 Each worker gets secrets one of two ways, both readable over plain SSH:
 
-1. **`~/.fleet/secrets.env` on the worker.** Lines of `export NAME=value`, mode 600. You write it; fleet never reads its values, and `fleet up` leaves it alone. The one exception is `fleet update`, which adds `CLAUDE_CODE_OAUTH_TOKEN` when you paste one into its hidden prompt. `~/.fleet/env` (sourced from `~/.zshenv`) loads it, so lanes and `ssh <mac> cmd` see the same variables. From the driver, without sitting at the worker:
+1. **`~/.fleet/secrets.env` on the worker.** Lines of `export NAME=value`, mode 600. You write it; fleet never reads its values, and `fleet up` leaves it alone. The one exception is `fleet update`, which adds `CLAUDE_CODE_OAUTH_TOKEN` when you paste one into its hidden prompt. `~/.fleet/env` (sourced from `~/.zshenv`) loads it, so plain lanes and `ssh <mac> cmd` see the same variables; agent lanes get only the names their job lists. Don't source `secrets.env` from your own `~/.zshenv` or `~/.zprofile` on a worker: agent lanes refuse to run there. From the driver, without sitting at the worker:
 
    ```sh
    ssh fleet-i9b 'umask 077; cat >> ~/.fleet/secrets.env'   # paste: export NAME=value, then Ctrl-D
@@ -359,7 +412,7 @@ What fleet does with the names:
 - `fleet doctor` warns per job and worker when a named secret can't be read over SSH. It checks `[secrets] names`, every queued job, and any job file you pass with `--job`. It also flags a `secrets.env` other users can read, and a Doppler CLI that is missing or can't list names.
 - A lane started with `--host` on a worker that lacks a secret fails at once with exit code 78, naming the missing variables and nothing else.
 - Container lanes (`[needs] image`) get the named secrets as `docker run -e NAME`: names only, docker reads the values from the lane's environment.
-- `[agent]` lanes: put `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in `~/.fleet/secrets.env` and list it in `secrets`, and the agent signs in without the Keychain. `fleet update` does this for you, per worker.
+- `[agent]` lanes: put `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in `~/.fleet/secrets.env`, and the agent signs in without the Keychain. `fleet update` does this for you, per worker. Agent lanes always get that name, and otherwise only the names their job lists: see [scoped secrets](#agent-policy-the-right-model-and-permissions-per-kind-of-work).
 - Values never go into `state/`, logs, events or lane payloads. A command that prints a secret will put it in its own lane log, so don't print them.
 
 ## How do I coordinate work across several repos and agent sessions?
@@ -662,7 +715,7 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 - Workers allow passwordless sudo for `/usr/bin/pmset` only. On Intel Macs, installing MacPorts packages still asks for your password.
 - On MacPorts Macs, app downloads are checked against the SHA-256 in their Homebrew cask (or the one you pin) before anything is copied. `bootstrap.sh` installs the MacPorts package only after it passes Gatekeeper.
 - Every fleet Mac trusts every other fleet Mac over SSH. `fleet rm <name>` followed by `fleet up` revokes a machine.
-- Lane commands run as your user on the worker, with whatever that machine's agent CLI is allowed to do.
+- Lane commands run as your user on the worker, with whatever that machine's agent CLI is allowed to do. A repo's committed `.fleet/agents.toml` bounds what headless agent lanes there may use (model, permission mode, budget, turns, tools, secrets); agent lanes see only the secrets their job names. `bypassPermissions` needs the job's or the driver's opt-in and lets the agent do anything your account on that worker can: see [Agent policy](#agent-policy-the-right-model-and-permissions-per-kind-of-work).
 - A repo's `.fleet/worker-setup.sh` runs as your user on every worker, with no sudo and no terminal. Only what's committed at `HEAD` ships, so review it like any other code in the repo.
 - Secrets: fleet handles only their names. Values live in `~/.fleet/secrets.env` (mode 600, written by you) or in Doppler, and never pass through the driver, `state/`, logs or events.
 
@@ -672,7 +725,7 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 bootstrap.sh            run once on each worker Mac
 fleet                   CLI entry point (uv); runs from a checkout or from the plugin's copy
 fleet.toml              defaults: packages, roles, lanes, offload thresholds, notifiers (copied to ~/.config/fleet)
-fleet_lib/              init, roles, audit, probe, status, preflight, place, lanes, slots, wait, exec_, testrun
+fleet_lib/              init, roles, agents (agent policy), audit, probe, status, preflight, place, lanes, slots, wait, exec_, testrun
                         (+ fleet_test_plugin, the pytest plugin each `fleet test` run loads), gc, queue, drain,
                         board, top, insights, engines, doctor, update, worker_setup, pins, logs, events
 inventory.py, deploy.py pyinfra provisioning
@@ -681,7 +734,8 @@ adapters/cmux/          cmux notifier
 plugin/                 Claude Code plugin: seven skills (with their scripts), a SessionStart hook, bin/fleet, and cli/ (links to the CLI's files; the
                         plugin cache replaces them with the files, so the installed plugin carries the CLI)
 .claude-plugin/         marketplace entry
-examples/               job.toml ([agent] lane) + brief.md; warm-slots/ (lane hooks and a path-hashed compose stack)
+examples/               job.toml ([agent] lane) + brief.md; agents.toml (a repo's agent policy);
+                        warm-slots/ (lane hooks and a path-hashed compose stack)
 llms.txt                short overview for AI tools
 ```
 

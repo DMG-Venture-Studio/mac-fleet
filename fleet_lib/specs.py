@@ -38,7 +38,8 @@ done
 export PATH
 # Secrets for lanes: `export NAME=value` lines (for example DOPPLER_TOKEN) in ~/.fleet/secrets.env, mode 600.
 # You write that file; fleet never writes it or reads its values, it only checks which names are set.
-if [ -f "$HOME/.fleet/secrets.env" ]; then . "$HOME/.fleet/secrets.env"; fi
+# Agent lanes set FLEET_SECRETS_SCOPED: the lane runner gives them only the names their job lists.
+if [ -z "${FLEET_SECRETS_SCOPED:-}" ] && [ -f "$HOME/.fleet/secrets.env" ]; then . "$HOME/.fleet/secrets.env"; fi
 """
 
 # If Docker isn't answering, nudge OrbStack to start (works once it has been opened by hand).

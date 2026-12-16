@@ -34,11 +34,12 @@ brief = "brief.md"                             # relative to this file; exposed 
 touches = ["src/export/**"]                    # paths it edits; drain won't overlap two lanes in one repo
 
 [agent]                                        # a headless Claude lane; fleet builds the command
+role = "implement"                             # the repo's .fleet/agents.toml fills in model, budget, permissions
 permission_mode = "acceptEdits"                # acceptEdits | auto | dontAsk | plan | manual
 allowed_tools = ["Edit", "Write", "Bash(uv run pytest*)"]
 disallowed_tools = ["WebFetch"]
 max_turns = 60
-# max_budget_usd = 5
+# max_budget_usd = 2                          # caps: the role's, or $5 and 80 turns with no policy
 # model = "sonnet"
 
 [needs]
@@ -52,7 +53,9 @@ est_min = 40          # under the configured threshold (3 min default), placemen
 interactive = false   # true always stays local
 ```
 
-**Agent work on a worker is always a headless lane.** Workers don't host interactive sessions: never ask the user to open a session on a worker, and never relay requests to one. Put the agent's permissions in `[agent]` so they're reviewed and committed with the job. With `[agent]` and no `command`, fleet runs `claude -p "$(cat "$FLEET_BRIEF")"` with `--permission-mode`, `--allowedTools`, `--disallowedTools`, `--max-turns`, `--max-budget-usd` and `--model` from the table. Allow only the tools the job needs. fleet refuses `bypassPermissions` and `--dangerously-skip-permissions` unless the job sets `allow_bypass = true` under `[agent]`; add that only if the user asks.
+**Agent work on a worker is always a headless lane.** Workers don't host interactive sessions: never ask the user to open a session on a worker, and never relay requests to one. Put the agent's permissions in `[agent]` so they're reviewed and committed with the job. With `[agent]` and no `command`, fleet runs `claude -p "$(cat "$FLEET_BRIEF")"` with `--permission-mode`, `--allowedTools`, `--disallowedTools`, `--max-turns`, `--max-budget-usd` and `--model` from the table. Allow only the tools the job needs. fleet refuses `bypassPermissions` and `--dangerously-skip-permissions` unless the job sets `allow_bypass = true` under `[agent]` (or the user set `[agent] allow_bypass = true` in fleet.toml), and never where the repo's policy forbids it; add `allow_bypass` only if the user asks.
+
+**The repo's agent policy.** A committed `.fleet/agents.toml` names roles (`fleet roles --policy` shows them). Set `role` and only what differs: the role gives the model, permission mode, budget and turn caps, tools and the secrets a job may name, and a job may only go stricter or cheaper. fleet refuses, with a pointer, a model the role doesn't list, a budget or turn count above its cap, a looser permission mode, tools or secrets it doesn't allow, a role that runs on the chair (`plan`, usually `review`: do that in this session and send the steps out as `implement` lanes), and an agent job whose brief only asks to run the tests (that is `fleet test`). With a policy, don't write `command` for an agent: fleet builds it. Agent lanes see only the secrets their job lists in `[needs] secrets` plus `CLAUDE_CODE_OAUTH_TOKEN`; name every secret the work needs. A repo with no policy: `fleet audit` drafts one; offer it to the user, don't write it yourself.
 
 For anything else, drop `[agent]` and set `command`. It runs in a login shell inside the lane's worktree, with `$FLEET_LANE` (the ID), `$FLEET_WORKTREE` and `$FLEET_BRIEF` set. It can be any CLI, such as `codex exec ...`, `uv run pytest -x` or `make build`. With `[needs] image`, the command (yours, or the one `[agent]` builds) runs as `sh -c` inside that image instead, with the worktree mounted at `/work` (the working directory and `$FLEET_WORKTREE`) and the brief at `/fleet/BRIEF.md`; the worker needs only OrbStack, and the image must run on its architecture (and contain the agent CLI, for `[agent]` jobs).
 

@@ -135,6 +135,8 @@ class Config:
     slots: bool = True  # [lanes] slots: warm per-repo slots on workers instead of a fresh worktree per lane
     max_slots: int = 8  # [lanes] max_slots: at most this many slots per repo per worker
     test: dict = field(default_factory=dict)  # [test]: `fleet test` (runner, serial_markers, max_shards, min_shard_s)
+    agent_allow_bypass: bool = False  # [agent] allow_bypass: agent roles may use bypassPermissions without each job saying so
+    agent_models: list[str] = field(default_factory=list)  # [agent] models: model ids lanes may use (empty: agents.DEFAULT_MODELS)
 
 
 def check_secret_names(names, where: str = "secrets") -> list[str]:
@@ -157,6 +159,21 @@ def load_secrets(raw: dict | None) -> Secrets:
     return Secrets(provider=provider, names=check_secret_names(raw.get("names"), "[secrets] names"), **scope)
 
 
+def load_agent(raw: dict | None) -> tuple[bool, list[str]]:
+    """[agent] in fleet.toml: the driver-wide bypass opt-in and the model ids lanes may use."""
+    raw = dict(raw or {})
+    unknown = sorted(set(raw) - {"allow_bypass", "models"})
+    if unknown:
+        raise ValueError(f"[agent] in fleet.toml: unknown keys {', '.join(unknown)} (it takes allow_bypass, models)")
+    allow = raw.get("allow_bypass", False)
+    if not isinstance(allow, bool):
+        raise ValueError("[agent] allow_bypass must be true or false")
+    models = raw.get("models", [])
+    if not isinstance(models, list) or not all(isinstance(m, str) and re.match(r"^[A-Za-z0-9._\[\]:@/-]+$", m) for m in models):
+        raise ValueError("[agent] models must be a list of model ids, e.g. [\"claude-sonnet-5-5\", \"sonnet\"]")
+    return allow, list(dict.fromkeys(models))
+
+
 def packages(section: dict) -> list[str]:
     """Package names from a [base], [roles.x] or [machines] entry. `brew` is the old key for `packages`."""
     return list(dict.fromkeys(list(section.get("packages", [])) + list(section.get("brew", []))))
@@ -173,6 +190,7 @@ def ensure_config() -> Path:
 
 def load(path: Path | None = None) -> Config:
     raw = tomllib.loads(Path(path or os.environ.get("FLEET_CONFIG") or ensure_config()).read_text())
+    agent_allow_bypass, agent_models = load_agent(raw.get("agent"))
     fleet = raw.get("fleet", {})
     lanes = raw.get("lanes", {})
     off = raw.get("offload", {})
@@ -206,4 +224,6 @@ def load(path: Path | None = None) -> Config:
         slots=bool(lanes.get("slots", True)),
         max_slots=max(0, int(lanes.get("max_slots", 8))),
         test=dict(raw.get("test", {})),
+        agent_allow_bypass=agent_allow_bypass,
+        agent_models=agent_models,
     )

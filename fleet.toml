@@ -66,6 +66,19 @@ tools = ["claude", "codex", "docker", "uv", "git"]
 # project = "my-app"     # leave project and config unset with a service token
 # config = "ci"
 # names = ["GH_TOKEN"]   # checked on every probe, so `fleet doctor` warns early
+# Agent lanes (and any lane that bypasses permissions) get only the names their job lists, plus
+# CLAUDE_CODE_OAUTH_TOKEN; other lanes get the whole file.
+
+# [agent]
+# Headless Claude lanes. Each repo's committed .fleet/agents.toml says which model, permission mode,
+# budget and secrets each kind of work gets (`fleet roles --policy`; `fleet audit` drafts one).
+# allow_bypass = true lets roles use permission_mode = "bypassPermissions" without each job saying
+# allow_bypass = true. Such an agent can do anything your account on the worker can: delete files,
+# push, read ~/.ssh. A repo's policy can still forbid it (allow_bypass = false). Default: false.
+# allow_bypass = false
+# Model ids a lane may ask for; a job or policy naming anything else is refused. Default: the current
+# Claude models and the aliases sonnet, haiku, opus, fable.
+# models = ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5", "sonnet", "haiku"]
 
 [test]
 # `fleet test -- <pytest args>`: one pytest suite sharded across every free lane.
