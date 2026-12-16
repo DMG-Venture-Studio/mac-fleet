@@ -426,3 +426,22 @@ def test_ci_commands_run_as_github_would(tmp_path):
     assert not (tmp_path / "sub" / "x").exists()
     assert audit._run_cmd([("a", "x"), ("a", "y")]) == "cd a && x && y"
     assert audit._run_cmd([("a", "x"), ("", "y"), ("b", "z")]) == "(cd a && x) && y && (cd b && z)"
+
+
+def test_audit_job_files_load_under_the_job_parser(mono_repo, tmp_path):
+    """Job files the audit writes, multi-line CI scripts included, load as real jobs and can be placed."""
+    from fleet_lib import lanes
+    r = audit.audit(str(mono_repo), use_gh=False)
+    written = audit.write_jobs(r, tmp_path / "jobs")
+    by_cmd = {c["command"]: c for c in r["candidates"]}
+    assert {p.name for p in written} >= {"make-pipeline-check.toml", "ci-pipeline-tests-3.toml"}
+    for p in written:
+        job = lanes.load_job(p)
+        assert job["command"] in by_cmd, p.name
+        assert "agent" not in job
+    shard = lanes.load_job(tmp_path / "jobs" / "ci-pipeline-tests-3.toml")
+    assert shard["command"] == by_cmd[shard["command"]]["command"] and "\n" in shard["command"]
+    out = subprocess.run([sys.executable, "-m", "fleet_lib", "place", str(tmp_path / "jobs" / "make-pipeline-check.toml"), "--json"],
+                         cwd=ROOT, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(ROOT)})
+    assert out.stdout.strip(), out.stderr
+    json.loads(out.stdout)  # placement may find no Mac in tests; it must still parse the job and answer in JSON
