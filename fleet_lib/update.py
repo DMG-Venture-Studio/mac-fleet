@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
 import os
 import re
@@ -222,30 +221,65 @@ def step_screen_lock(host: str) -> str:
           "(it goes to the worker, not to fleet).")
     if not ask("  Turn the lock screen off?"):
         return "skipped"
-    rc = remote.interactive(host, ["sysadminctl", "-screenLock", "off", "-password", "-"])
-    return "done" if rc == 0 else f"failed (exit {rc})"
+    for attempt in range(1, 4):
+        rc = remote.interactive(host, ["sysadminctl", "-screenLock", "off", "-password", "-"])
+        if rc == 0:
+            return "done"
+        print(f"  That didn't work (exit {rc}); usually a mistyped password.")
+        if attempt == 3 or not ask("  Try again?"):
+            break
+    return (f"failed (exit {rc}). If the password was right, do it at the Mac or over Screen Sharing: "
+            "System Settings > Lock Screen > Require password after screen saver begins > Never")
+
+
+PASTE_JUNK_RE = re.compile(r"\x1b\[20[01]~|\x1b\[[0-9;]*[A-Za-z]|\s+")
+
+
+def clean_token(raw: str) -> str:
+    """A pasted token minus bracketed-paste markers, escape codes, and the newlines and indents a
+    terminal adds when the token wrapped across lines where it was copied from."""
+    return PASTE_JUNK_RE.sub("", raw)
+
+
+def read_token() -> str:
+    """Read a pasted token visibly (it is already on screen above) across as many lines as the paste
+    spans: a wrapped token arrives as several lines, so read until an empty line."""
+    print("  Paste the token, then press Enter on an empty line (just Enter to skip):")
+    lines: list[str] = []
+    while True:
+        try:
+            line = input("  > ")
+        except EOFError:
+            break
+        if not line.strip():
+            break
+        lines.append(line)
+    return clean_token("".join(lines))
 
 
 def step_claude_token(host: str) -> str:
     print(f"  Claude Code isn't signed in for lanes on {host}. This runs `claude setup-token` there: open the link "
           "it prints in your browser here, sign in, and paste the code back into its prompt. It then shows a "
           "long-lived token (sk-ant-oat01-...).")
-    print(f"  You paste that token once into a hidden prompt; fleet writes it to ~/.fleet/secrets.env on {host} "
+    print(f"  You paste that token once (it may wrap across lines; that is fine); fleet writes it to ~/.fleet/secrets.env on {host} "
           "(mode 600) over SSH and never prints, logs or stores it anywhere else.")
     if not ask("  Sign Claude in for lanes on this worker now?"):
         return "skipped"
     rc = remote.interactive(host, ["claude", "setup-token"])
     if rc != 0:
         return f"failed (claude setup-token exit {rc})"
-    try:
-        token = getpass.getpass("  Paste the token (hidden; Enter to skip): ").strip()
-    except EOFError:
+    token = ""
+    for _ in range(3):
+        token = read_token()
+        if not token:
+            return "skipped (no token pasted)"
+        if TOKEN_RE.fullmatch(token) and token.startswith("sk-ant-"):
+            break
+        print(f"  That doesn't look like a token (got {len(token)} characters starting {token[:7]!r}); "
+              "it should start sk-ant-oat01-. Paste it again.")
         token = ""
     if not token:
-        return "skipped (no token pasted)"
-    if not TOKEN_RE.fullmatch(token):
-        token = ""
-        return "failed (that doesn't look like a token: letters, digits, - _ . only; nothing saved)"
+        return "failed (no valid token after 3 tries; nothing saved)"
     ok, why = save_token(host, token)
     token = ""
     if not ok:

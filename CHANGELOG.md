@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`fleet update` fixes from the first real run.** The token prompt failed when a pasted token arrived wrapped across lines or wrapped in bracketed-paste markers, and gave no second try. It now reads the paste visibly (the token is already on screen), joins wrapped lines, strips paste markers and escape codes, checks for `sk-ant-`, and allows 3 tries. The lock-screen step gives up to 3 tries after a wrong password, then points at System Settings > Lock Screen.
+
 ## 0.8.0 (2026-12-16)
 
 - **Agent policy per repo: `.fleet/agents.toml`.** A committed file in a repo names roles for headless Claude work: `test` (no Claude: `fleet test` / `fleet exec`), `implement` (a lane, `claude-sonnet-5-5`, `acceptEdits`, a budget), `review` and `plan` (on the chair by default), each with model, allowed models, permission mode, budget and turn caps, allowed and disallowed tools and a secrets allowlist. A job says `[agent] role = "implement"` and gets the role's defaults; its own fields may only go stricter or cheaper. fleet refuses, with a pointer: a model the role doesn't list or fleet doesn't know (`[agent] models` in fleet.toml), a budget or turn count above the cap, a looser permission mode, tools or secrets outside the role, a role that runs on the chair, an agent job whose brief only asks to run the tests (use `fleet test`), and in a repo with a policy, a plain `claude -p` command. Only the committed policy counts, read at the commit the lane starts from, and dispatch checks again. Jobs that name no role in a repo with no policy run as before. `examples/agents.toml` is a full example.

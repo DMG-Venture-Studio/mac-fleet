@@ -230,7 +230,7 @@ def test_claude_token_goes_to_secrets_env_over_stdin_only(env, monkeypatch, tmp_
         return real_run(cmd, *a, **kw)
 
     monkeypatch.setattr(remote.subprocess, "run", spy)
-    monkeypatch.setattr(update.getpass, "getpass", lambda prompt="": TOKEN)
+    feed(monkeypatch, [TOKEN, ""])
     env.reports = [report(finding("i9a", "claude signed in", "claude_token"))]
     assert update.run(args(), up=env.up_fn) == 0
     assert env.interactive == [("i9a", ["claude", "setup-token"])]
@@ -245,14 +245,45 @@ def test_claude_token_goes_to_secrets_env_over_stdin_only(env, monkeypatch, tmp_
             assert TOKEN not in p.read_text(errors="replace")
 
 
+def feed(monkeypatch, lines):
+    """Answer every y/N with yes and feed these lines to the token prompt."""
+    monkeypatch.setattr(update, "ask", lambda q: True)
+    it = iter(lines)
+
+    def fake_input(prompt=""):
+        try:
+            return next(it)
+        except StopIteration:
+            raise EOFError
+    monkeypatch.setattr("builtins.input", fake_input)
+
+
 def test_bad_or_empty_token_is_not_saved(env, monkeypatch, tmp_path):
     saved = []
     monkeypatch.setattr(update, "save_token", lambda h, t: saved.append(t) or (True, ""))
-    monkeypatch.setattr(update.getpass, "getpass", lambda prompt="": "not a token; rm -rf ~")
+    feed(monkeypatch, ["not a token; rm -rf ~", "", "nope", "", "still; no", ""])
     assert update.step_claude_token("i9a").startswith("failed")
-    monkeypatch.setattr(update.getpass, "getpass", lambda prompt="": "")
+    feed(monkeypatch, [""])
     assert update.step_claude_token("i9a").startswith("skipped")
     assert saved == []
+
+
+def test_wrapped_bracketed_paste_token_is_cleaned_and_retry_works(env, monkeypatch):
+    saved = []
+    monkeypatch.setattr(update, "save_token", lambda h, t: saved.append(t) or (True, ""))
+    half = len(TOKEN) // 2
+    # first try is junk, second is the token as a terminal pastes it: bracketed-paste markers,
+    # wrapped over two lines with an indent
+    feed(monkeypatch, ["oops", "", "\x1b[200~ " + TOKEN[:half], "   " + TOKEN[half:] + "\x1b[201~", ""])
+    assert update.step_claude_token("i9a") == "done"
+    assert saved == [TOKEN]
+
+
+def test_screen_lock_retries_after_a_wrong_password(env, monkeypatch):
+    rcs = iter([242, 0])
+    monkeypatch.setattr(update.remote, "interactive", lambda h, cmd: next(rcs))
+    monkeypatch.setattr(update, "ask", lambda q: True)
+    assert update.step_screen_lock("i9a") == "done"
 
 
 # ---------- doctor checks ----------
