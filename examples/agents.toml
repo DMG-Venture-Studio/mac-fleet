@@ -1,0 +1,54 @@
+# .fleet/agents.toml: how headless Claude lanes run in this repo, by kind of work.
+# Commit it; only the committed file counts. `fleet roles` shows the policy in effect,
+# `fleet audit` drafts one for a repo that has none.
+#
+# The shape: plan big, execute small. Planning and review stay in the driver session (the chair),
+# where the expensive model and the person are. Implementation goes out as small, bounded lanes on a
+# cheaper model with a budget. Tests never cost tokens: they run with `fleet test` / `fleet exec`.
+version = 1
+default_role = "implement"   # an [agent] job with no role gets this one
+# allow_bypass = false       # forbid bypassPermissions here, whatever a job or fleet.toml says
+
+[roles.test]
+run = "fleet-test"   # no Claude. Agent jobs with this role, or whose brief only says "run the tests", are refused
+description = "fleet test -- -m 'not slow'"
+runner = "uv run --group dev pytest"            # how pytest starts in a checkout (`fleet test` uses it)
+needs = { docker = true, secrets = ["DATABASE_URL"] }   # every `fleet test` lane needs these
+
+[roles.implement]
+run = "lane"
+description = "A bounded change from a plan written on the chair: one brief, one branch."
+model = "claude-sonnet-5-5"                      # the default for the role
+models = ["claude-sonnet-5-5", "claude-haiku-5-5"]   # what a job may pick; anything else is refused
+permission_mode = "acceptEdits"                  # a job may pick a stricter mode (plan, dontAsk), never a looser one
+max_budget_usd = 5                               # a cap: a job may lower it, never raise it
+max_turns = 80
+allowed_tools = ["Bash(make check)", "Bash(uv run pytest:*)"]   # what a job may add to allowed_tools
+disallowed_tools = ["Bash(git push:*)", "WebFetch"]             # always passed; a job can add more
+secrets = ["GH_TOKEN"]                           # names a job may ask for in [needs] secrets.
+                                                 # The lane gets only those plus CLAUDE_CODE_OAUTH_TOKEN.
+
+[roles.review]
+run = "lane"                                     # or "chair" to keep reviews in the driver session
+description = "Read-only review of a lane's branch; writes findings to REVIEW.md."
+model = "claude-opus-5-5"
+permission_mode = "plan"
+max_budget_usd = 3
+max_turns = 40
+
+[roles.plan]
+run = "chair"                                    # refused as a lane: plan here, send the steps out as implement lanes
+description = "Plan in the driver session with the big model."
+
+# A job then says only what differs:
+#
+#   title = "Add the parcel export endpoint"
+#   brief = "briefs/export.md"
+#
+#   [agent]
+#   role = "implement"
+#   max_budget_usd = 2        # lower than the role's cap: fine
+#   # model = "claude-fable-5-2"   # refused: not in the role's models
+#
+#   [needs]
+#   secrets = ["GH_TOKEN"]    # allowed by the role; nothing else from ~/.fleet/secrets.env reaches the lane

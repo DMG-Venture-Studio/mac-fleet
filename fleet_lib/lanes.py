@@ -26,7 +26,7 @@ import tomllib
 from datetime import datetime
 from pathlib import Path
 
-from . import config, events, logs, remote, slots
+from . import agents, config, events, logs, remote, slots
 from .place import AGENT_FLAG_KEYS, BYPASS_RE, Agent
 
 # "reserved": placement picked a host and the hand-off is under way; nothing runs on the worker yet.
@@ -70,24 +70,77 @@ def agent_command(agent: Agent) -> str:
     return f'{shlex.quote(agent.cli)} -p "$(cat "$FLEET_BRIEF")" {shlex.join(flags)}'
 
 
-def check_bypass(job: dict, where: str = "job") -> None:
-    """Refuse a command that skips Claude Code's permission checks unless [agent] allow_bypass = true says so."""
-    if BYPASS_RE.search(job.get("command") or "") and not (job.get("agent") or {}).get("allow_bypass") is True:
+# What an old lane runner runs for a lane with scoped secrets (cmd.sh): it doesn't know `scoped`, so it
+# would hand the lane every secret. The current runner runs cmd-scoped.sh instead.
+SCOPED_STUB = ("echo \"lane: this agent lane may see only the secrets its job names, and this worker's lane runner "
+               "predates that; run \\`fleet up\\` from the driver\" >&2\nexit 78")
+# A plain command that starts a headless Claude session: in a repo with a policy, that goes through [agent].
+HEADLESS_RE = re.compile(r"(^|[\s;&|(`])claude\s+(\S+\s+)*?(-p|--print)\b")
+
+
+def _policy(repo: str | None, ref: str, cfg: config.Config, where: str):
+    """The repo's committed agent policy at `ref` (None when it has none or there is no repo)."""
+    if not repo:
+        return None
+    try:
+        return agents.load(repo, ref, agents.known_models(cfg))
+    except agents.PolicyError as e:
+        raise LaneError(f"{where}: {e}") from None
+
+
+def _job_repo(job: dict, near: Path | None = None) -> str | None:
+    """The repo a job's policy comes from: its `repo`, else the repo holding the job file, else the cwd."""
+    for cand in (job.get("repo"), str(near) if near else None, os.getcwd()):
+        if not cand:
+            continue
+        res = subprocess.run(["git", "-C", cand, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        if res.returncode == 0:
+            return res.stdout.strip()
+    return None
+
+
+def check_bypass(job: dict, where: str = "job", cfg: config.Config | None = None, policy=None) -> None:
+    """Refuse a command that skips Claude Code's permission checks unless the job ([agent] allow_bypass = true)
+    or the driver ([agent] allow_bypass = true in fleet.toml) says so, and the repo's policy doesn't forbid it."""
+    cmd = job.get("command") or ""
+    if not BYPASS_RE.search(cmd):
+        return
+    cfg = cfg or config.load()
+    ok, why = agents.command_bypass_ok(cmd, policy, (job.get("agent") or {}).get("allow_bypass") is True,
+                                       cfg.agent_allow_bypass)
+    if not ok:
         raise LaneError(f"{where}: the command skips every permission check (bypassPermissions / "
-                        "--dangerously-skip-permissions); add `allow_bypass = true` under [agent] if this job really needs it")
+                        f"--dangerously-skip-permissions); {why}")
 
 
-def resolve_agent(job: dict, where: str = "job") -> dict:
-    """Validate [agent], build `command` from it when there is none, and make needs.tools include its CLI."""
+def _agent_of(eff: dict) -> Agent:
+    return Agent.from_dict({k: v for k, v in eff.items() if k in Agent.__dataclass_fields__ and v is not None})
+
+
+def resolve_agent(job: dict, where: str = "job", cfg: config.Config | None = None, policy=None) -> dict:
+    """Validate [agent] against the repo's agent policy, build `command` from it when there is none, and
+    make needs.tools include its CLI."""
     if "agent" not in job:
         return job
+    cfg = cfg or config.load()
     raw = job["agent"]
     try:
-        agent = Agent.from_dict(raw)
+        Agent.from_dict(raw)
     except ValueError as e:
         raise LaneError(f"{where}: {e}") from None
     if not job.get("brief"):
         raise LaneError(f"{where}: an [agent] job needs a brief; it is the agent's prompt")
+    needs = job.setdefault("needs", {})
+    try:
+        brief_text = Path(job["brief"]).read_text(errors="replace")
+    except OSError:
+        brief_text = None
+    try:
+        eff = agents.apply(raw, policy, brief_text, list(needs.get("secrets") or []), agents.known_models(cfg),
+                           cfg.agent_allow_bypass, has_command=bool(job.get("command")))
+        agent = _agent_of(eff)
+    except ValueError as e:
+        raise LaneError(f"{where}: {e}") from None
     if job.get("command"):
         flagged = [k for k in AGENT_FLAG_KEYS if k in raw]
         if flagged:
@@ -95,29 +148,59 @@ def resolve_agent(job: dict, where: str = "job") -> dict:
                             "(with no `command`, fleet builds it from [agent])")
     else:
         job["command"] = agent_command(agent)
-    job["agent"] = {**raw, "cli": agent.cli}
-    needs = job.setdefault("needs", {})
+    job["agent"] = {**eff, "cli": agent.cli}
     tools = list(needs.get("tools") or [])
     if agent.cli not in tools:
         needs["tools"] = tools + [agent.cli]
     return job
 
 
-def load_job(path: str | Path) -> dict:
+def check_policy(cfg: config.Config, job: dict, repo: str, ref: str, where: str = "job"):
+    """At dispatch: the job against the policy committed at the commit the lane starts from.
+
+    Catches queued jobs and jobs built elsewhere: an [agent] outside its role's limits, a command that isn't
+    the one its [agent] table builds, and a plain `claude -p` command in a repo with a policy."""
+    policy = _policy(repo, ref, cfg, where)
+    agent = job.get("agent")
+    if agent:
+        try:
+            eff = agents.apply({k: v for k, v in agent.items() if k != "policy"}, policy, None,
+                               list((job.get("needs") or {}).get("secrets") or []), agents.known_models(cfg),
+                               cfg.agent_allow_bypass)
+        except ValueError as e:
+            raise LaneError(f"{where}: {e}") from None
+        if eff.get("role") and job.get("command") != agent_command(_agent_of(eff)):
+            raise LaneError(f"{where}: the command doesn't match its [agent] table under {policy.source if policy else 'the policy'}; "
+                            "load the job file again (fleet builds the command)")
+    elif policy is not None and HEADLESS_RE.search(job.get("command") or ""):
+        raise LaneError(f"{where}: this repo has an agent policy ({policy.source}); a headless Claude session must "
+                        "use an [agent] table with a role, not a plain `claude -p` command")
+    check_bypass(job, where, cfg, policy)
+    return policy
+
+
+def load_job(path: str | Path, cfg: config.Config | None = None) -> dict:
     p = Path(path).expanduser().resolve()
     job = tomllib.loads(p.read_text())
+    cfg = cfg or config.load()
     if job.get("brief"):
         brief = (p.parent / job["brief"]).expanduser()
         if not brief.exists():
             raise LaneError(f"{p}: brief file {brief} not found")
         job["brief"] = str(brief.resolve())
-    resolve_agent(job, str(p))
-    if not job.get("command"):
-        raise LaneError(f"{p}: `command` is required (or an [agent] table, which builds it)")
-    check_bypass(job, str(p))
     if job.get("repo"):
         job["repo"] = str((p.parent / job["repo"]).expanduser().resolve())
+    policy = _policy(_job_repo(job, p.parent), job.get("ref", "HEAD"), cfg, str(p))
+    resolve_agent(job, str(p), cfg, policy)
+    if not job.get("command"):
+        raise LaneError(f"{p}: `command` is required (or an [agent] table, which builds it)")
+    check_bypass(job, str(p), cfg, policy)
     return job
+
+
+def scoped(job: dict) -> bool:
+    """Lanes that get only the secrets their job names: agent lanes, and any lane that bypasses permissions."""
+    return bool(job.get("agent")) or bool(BYPASS_RE.search(job.get("command") or ""))
 
 
 # ---------- leases ----------
@@ -327,12 +410,16 @@ FILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def _payload(command: str, brief: str | None, secrets: list[str] | None = None, cfg: config.Config | None = None,
-             conf: str | None = None, files: dict[str, str] | None = None) -> bytes:
+             conf: str | None = None, files: dict[str, str] | None = None,
+             scoped: tuple[list[str], str] | None = None) -> bytes:
     """cmd.sh, BRIEF.md, lane.conf (CPU threads, warm slots, keep list), and for jobs with needs.secrets
     the secret NAMES and where to fetch missing ones. Never values.
 
     `files` ({name: local path}) go under files/: data for the command (a `fleet test` shard's ids), read
-    from $FLEET_LANE_DIR/payload/files/<name>. Every runner unpacks the whole payload, so old ones too."""
+    from $FLEET_LANE_DIR/payload/files/<name>. Every runner unpacks the whole payload, so old ones too.
+
+    `scoped` ((names, command)) makes a lane with scoped secrets: `scoped` lists the only secret names the
+    lane may see and cmd-scoped.sh is the command; `command` is then SCOPED_STUB, for old runners."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         def add(name: str, data: bytes) -> None:
@@ -344,6 +431,9 @@ def _payload(command: str, brief: str | None, secrets: list[str] | None = None, 
             add("BRIEF.md", Path(brief).read_bytes())
         if conf:
             add("lane.conf", conf.encode())
+        if scoped:
+            add("scoped", ("\n".join(config.check_secret_names(scoped[0], "scoped secrets")) + "\n").encode())
+            add("cmd-scoped.sh", (scoped[1].rstrip() + "\n").encode())
         for name, path in (files or {}).items():
             if not FILE_NAME_RE.match(name):
                 raise LaneError(f"bad payload file name {name!r}")
@@ -381,7 +471,6 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
     `fleet test` run handed it off), so this only starts the lane: one hand-off per worker, not per lane."""
     if os.environ.get("FLEET_LANE"):
         raise LaneError("this is already a lane; lanes don't start lanes (hand the work back to the driver instead)")
-    check_bypass(job)  # again here: queued jobs reach dispatch without going through load_job
     lane_id = lane_id or job.get("id") or new_id()
     if not re.fullmatch(r"[A-Za-z0-9._-]+", lane_id):
         raise LaneError(f"bad lane id {lane_id!r}")
@@ -394,6 +483,8 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
     sha = _git(repo, "rev-parse", f"{ref}^{{commit}}")
     dirty = bool(_git(repo, "--no-optional-locks", "status", "--porcelain"))  # never rewrites the index
     branch = job.get("branch") or f"lane/{lane_id}"
+    # Again here, against the commit the lane starts from: queued jobs reach dispatch without load_job.
+    check_policy(cfg, job, repo, sha)
     try:
         secret_names = config.check_secret_names(((job.get("needs") or {}).get("secrets")), "needs.secrets")
     except ValueError as e:
@@ -405,7 +496,11 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
         conf = slots.lane_conf(cfg, name, host, lease_cpus(job))
     except slots.SlotError as e:
         raise LaneError(str(e)) from e
-    payload = _payload(cmd, job.get("brief"), secret_names, cfg, conf, job.get("files"))
+    if scoped(job):
+        allowed = sorted(set(secret_names) | set(agents.AUTH_SECRETS))
+        payload = _payload(SCOPED_STUB, job.get("brief"), secret_names, cfg, conf, job.get("files"), (allowed, cmd))
+    else:
+        payload = _payload(cmd, job.get("brief"), secret_names, cfg, conf, job.get("files"))
 
     if not base_ref:
         base_ref = f"refs/fleet/base/{lane_id}"

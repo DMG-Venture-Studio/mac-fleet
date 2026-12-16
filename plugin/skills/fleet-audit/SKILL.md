@@ -44,9 +44,13 @@ The split:
 4. **Plan.** Present a short table: what to offload, where it would likely go (`fleet place <job> --json`), estimated time, and why. Also list what to keep local and why. Fit the plan to free lanes. If there are more candidates than lanes, order them by value.
 5. **Propose to the shared queue,** so every session and repo sees the plan:
    - **Mechanical candidates:** `fleet audit --propose --by "<agent>:<repo>"`. Add `--include-maybe` only for maybes you've unblocked.
-   - **Agent tasks:** write a brief (goal, scope, done state, "commit when finished") and a job file with `brief = "<file>"`, `tools = ["claude"]` (or the user's harness) and `touches = [...]` for the paths it will edit. Then run `fleet propose job.toml --by ...`.
+   - **Agent tasks:** write a brief (goal, scope, done state, "commit when finished") and a job file with `brief = "<file>"`, `[agent] role = "implement"` (the repo's policy fills in the model, budget and permissions; `fleet roles --policy` shows them) and `touches = [...]` for the paths it will edit. Then run `fleet propose job.toml --by ...`. Plan on the chair first and send small, bounded steps: one brief, one branch, one done state. A task that is only "run the tests" is not an agent task: it is `fleet test`.
    - The job format is in the `fleet-offload` skill. Use `fleet audit --write .fleet/jobs` only if the user wants files to edit first.
 6. **Hand off to `fleet-board`** for approval and draining. Nothing starts until the user approves.
+7. **Offer an agent policy** when `agent_policy.present` is false (the audit printed a proposed `.fleet/agents.toml`, or `agent_policy.draft` in `--json`). It decides which model, permission mode, budget and secrets headless Claude lanes get in this repo, per kind of work: tests through `fleet test` (no tokens), implement lanes on `claude-sonnet-5-5` with a budget, plan and review here on the chair. Plan big, execute small, token efficient.
+   - Show the draft and adjust it with what you know: the real test runner and what the suite needs (Docker, which CI env names are secrets), whether reviews should stay here, a budget that fits the work.
+   - Write it to `.fleet/agents.toml` and commit it **only when the user says yes**, in this repo, on a branch or as a PR if that's how the repo works. Never write or commit it in another repo, and never on your own.
+   - Once committed, `fleet roles --policy` shows what each role gets; agent jobs then say `[agent] role = "implement"` and only what differs.
 
 ### Notes
 

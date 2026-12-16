@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import config, events, exec_, lanes, probe, remote, wait
+from . import agents, config, events, exec_, lanes, probe, remote, wait
 from .place import Needs
 
 PLUGIN = Path(__file__).with_name("fleet_test_plugin.py")
@@ -79,9 +79,10 @@ def split_runner(argv: list[str]) -> tuple[list[str] | None, list[str]]:
     return None, argv
 
 
-def default_runner(cfg: config.Config, repo: str, name: str) -> list[str]:
-    """[repos.<name>] test_runner, [test] runner, else a guess from the lock file at the repo root."""
-    for raw in ((cfg.repos.get(name) or {}).get("test_runner"), (cfg.test or {}).get("runner")):
+def default_runner(cfg: config.Config, repo: str, name: str, policy_runner: str | None = None) -> list[str]:
+    """[repos.<name>] test_runner, the repo's policy ([roles.test] runner), [test] runner, else a guess from the
+    lock file at the repo root."""
+    for raw in ((cfg.repos.get(name) or {}).get("test_runner"), policy_runner, (cfg.test or {}).get("runner")):
         if raw:
             if not isinstance(raw, str):
                 raise ValueError("test runner must be a string, e.g. \"uv run pytest\"")
@@ -100,22 +101,28 @@ TEST_NEEDS_KEYS = ("docker", "secrets", "ram_gb", "tools", "arch", "data")
 IDS_FILE = "test-ids"  # a shard's ids, sent in the lane payload's files/ (lanes._payload)
 
 
-def repo_test_needs(cfg: config.Config, name: str, docker: bool = False, secrets: list[str] | None = None) -> dict:
-    """What every lane of a `fleet test` run needs: [repos.<name>] test_needs, plus --docker and --secret.
+def repo_test_needs(cfg: config.Config, name: str, docker: bool = False, secrets: list[str] | None = None,
+                    policy_needs: dict | None = None) -> dict:
+    """What every lane of a `fleet test` run needs: the repo's agent policy ([roles.test] needs in its
+    committed .fleet/agents.toml), [repos.<name>] test_needs in fleet.toml, plus --docker and --secret.
 
     `test_needs = {docker = true, secrets = ["DATABASE_URL"], ram_gb = 6}` lets a repo whose suite needs a
     Docker engine and a secret run `fleet test` with no flags. Validated like a job's [needs]."""
     raw = (cfg.repos.get(name) or {}).get("test_needs") or {}
-    if not isinstance(raw, dict):
-        raise ValueError(f"[repos.{name}] test_needs must be a table, e.g. {{docker = true, secrets = [\"DATABASE_URL\"]}}")
-    unknown = sorted(set(raw) - set(TEST_NEEDS_KEYS))
-    if unknown:
-        raise ValueError(f"[repos.{name}] test_needs: unknown keys {', '.join(unknown)} "
-                         f"(it takes {', '.join(TEST_NEEDS_KEYS)})")
-    needs = dict(raw)
+    needs: dict = {}
+    named: list[str] = []
+    for where, part in (("[roles.test] needs in .fleet/agents.toml", policy_needs or {}),
+                        (f"[repos.{name}] test_needs", raw)):
+        if not isinstance(part, dict):
+            raise ValueError(f"{where} must be a table, e.g. {{docker = true, secrets = [\"DATABASE_URL\"]}}")
+        unknown = sorted(set(part) - set(TEST_NEEDS_KEYS))
+        if unknown:
+            raise ValueError(f"{where}: unknown keys {', '.join(unknown)} (it takes {', '.join(TEST_NEEDS_KEYS)})")
+        named += list(part.get("secrets") or [])
+        needs.update({k: v for k, v in part.items() if k != "secrets"})
     if docker:
         needs["docker"] = True
-    named = list(needs.get("secrets") or []) + list(secrets or [])
+    named += list(secrets or [])
     if named:
         needs["secrets"] = config.check_secret_names(named, f"[repos.{name}] test_needs.secrets / --secret")
     Needs.from_dict(needs)  # same checks as a job's [needs]: arch, data, ram_gb types
@@ -396,11 +403,17 @@ class Run:
         self.serial_markers = [str(m) for m in tcfg.get("serial_markers", DEFAULT_SERIAL)]
         self.max_shards = int(tcfg.get("max_shards", DEFAULT_MAX_SHARDS))
         self.min_shard_s = float(tcfg.get("min_shard_s", DEFAULT_MIN_SHARD_S))
+        try:
+            policy = agents.load(self.repo, "HEAD", agents.known_models(self.cfg))
+        except agents.PolicyError as e:
+            raise ValueError(str(e)) from None
+        test_role = policy.roles.get("test") if policy else None
         runner, pyargs = split_runner(args.pytest_args)
         if args.runner:
             runner = shlex.split(args.runner)
-        self.runner = runner or default_runner(self.cfg, self.repo, self.name)
-        self.needs = repo_test_needs(self.cfg, self.name, getattr(args, "docker", False), getattr(args, "secret", None))
+        self.runner = runner or default_runner(self.cfg, self.repo, self.name, test_role.runner if test_role else None)
+        self.needs = repo_test_needs(self.cfg, self.name, getattr(args, "docker", False), getattr(args, "secret", None),
+                                     test_role.needs if test_role else None)
         self.pyargs, junit_arg = take_junit(pyargs)
         dest = args.junitxml or junit_arg
         self.junit_out = Path(os.path.abspath(os.path.expanduser(dest))) if dest else None

@@ -6,13 +6,14 @@
 #   lane prepare <repo>                      create ~/.fleet/repos/<repo>.git if missing
 #   lane heads <repo>                        commit ids the repo already has (for a smaller bundle)
 #   lane receive <repo>                      git bundle on stdin -> fetched into the repo (no hooks run)
-#   lane start <id> <repo> <base-ref> <branch>   payload tar.gz on stdin (cmd.sh, optional BRIEF.md, lane.conf)
+#   lane start <id> <repo> <base-ref> <branch>   payload tar.gz on stdin (cmd.sh, optional BRIEF.md, lane.conf, files/)
 #   lane status [id]                         TSV: id state rc started ended branch slot
 #   lane stop <id>
 #   lane log <id> [lines]
 #   lane attach <id>                         live tmux session, or the log if it has finished
 #   lane clean <id>                          release the slot (or remove the worktree) and the lane dir (branch stays)
 #   lane count | lane repos
+#   lane features                            what this runner can do (the probe reads it)
 #   lane gc-scan                             TSV of lanes, lane branches, compose projects left by removed checkouts
 #   lane gc-compose <project>                remove a compose project whose ~/.fleet checkout is gone
 #   lane gc-branch <repo> <branch>           delete a lane/<id> branch and its base ref
@@ -21,6 +22,12 @@
 # (a git worktree kept between lanes) instead of a fresh ~/.fleet/work/<id>. It is reset with
 # `checkout -f --detach` + `clean -ffdx`, keeping .venv, node_modules and the like, so setup is skipped.
 # .fleet/lane-pre.sh and .fleet/lane-post.sh in the checkout run before and after the command.
+#
+# Scoped secrets: when the payload has `scoped` (agent lanes, and any lane that bypasses permissions),
+# the lane gets only the secret names listed there. The runner drops every exported variable but the
+# basics, loads ~/.fleet/secrets.env and keeps only those names, exports FLEET_SECRETS_SCOPED=1 so the
+# lane's login shells don't load the file again (~/.fleet/env checks it), and runs cmd-scoped.sh.
+# cmd.sh of such a payload only refuses, so a runner from before this exits 78 instead of running it.
 set -euo pipefail
 
 # Everything lives next to this script (~/.fleet), not wherever $HOME points inside tmux.
@@ -30,6 +37,7 @@ REPOS="$FLEET_DIR/repos"
 WORK="$FLEET_DIR/work"
 SLOTS="$FLEET_DIR/slots"
 SELF="$FLEET_DIR/bin/lane"
+FEATURES="scoped-secrets payload-files"
 
 # Run first in the lane's login shell (fleet_lib/wait.py SHELL_PRELUDE is the same): ~/.local/bin
 # ahead of MacPorts and Homebrew, and under zsh, sh rules (unquoted $var word-splits as in sh/bash).
@@ -153,6 +161,45 @@ slot_reset() { # <id> <bare> <slot> <base> <branch>: the slot at <base> on a new
   git -C "$slot" checkout -q -b "$branch"
 }
 
+scope_unsafe() { # prints the first shell file that would load ~/.fleet/secrets.env into a scoped lane
+  local f home
+  home="$(cd "$FLEET_DIR/.." && pwd)"
+  if [ -f "$FLEET_DIR/env" ] && grep -q 'secrets\.env' "$FLEET_DIR/env" && ! grep -q 'FLEET_SECRETS_SCOPED' "$FLEET_DIR/env"; then
+    echo "\$HOME/.fleet/env"; return 0
+  fi
+  for f in .zshenv .zprofile .zlogin .profile .bash_profile .bashrc; do
+    if [ -f "$home/$f" ] && grep -q 'secrets\.env' "$home/$f"; then echo "\$HOME/$f"; return 0; fi
+  done
+  return 0
+}
+
+scope_env() { # <names file>: keep only the basics and the named secrets in this process's environment
+  local v n allow=" " before
+  while IFS= read -r n || [ -n "$n" ]; do
+    case "$n" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+    allow="$allow$n "
+  done < "$1"
+  for v in $(compgen -e); do
+    case "$v" in
+      HOME|USER|LOGNAME|SHELL|PATH|TERM|LANG|LC_*|TMPDIR|TZ|TMUX|TMUX_PANE|FLEET_*|GIT_AUTHOR_*|GIT_COMMITTER_*) continue ;;
+    esac
+    unset "$v" 2>/dev/null || true
+  done
+  before=" $(compgen -e | tr '\n' ' ') "
+  if [ -f "$FLEET_DIR/secrets.env" ]; then
+    set +u
+    # shellcheck disable=SC1091
+    . "$FLEET_DIR/secrets.env" >/dev/null 2>&1
+    set -u
+  fi
+  for v in $(compgen -e); do
+    case "$allow" in *" $v "*) continue ;; esac
+    case "$before" in *" $v "*) continue ;; esac
+    unset "$v" 2>/dev/null || true
+  done
+  export FLEET_SECRETS_SCOPED=1
+}
+
 cmd_prepare() {
   local repo="$1"; valid_id "$repo"
   mkdir -p "$REPOS"
@@ -249,9 +296,19 @@ cmd_run() { # runs inside tmux
   if [ -f "$dir/payload/BRIEF.md" ]; then export FLEET_BRIEF="$dir/payload/BRIEF.md"; fi
   # Login shell so the command sees the same PATH you get in Terminal.
   local sh=/bin/zsh; [ -x "$sh" ] || sh=/bin/bash
-  local rc=0 prc
+  local rc=0 prc cmdf="$dir/payload/cmd.sh" blocked=""
   set +e
-  if [ -f "$wt/.fleet/lane-pre.sh" ]; then
+  if [ -f "$dir/payload/scoped" ]; then
+    cmdf="$dir/payload/cmd-scoped.sh"
+    blocked="$(scope_unsafe)"
+    if [ -n "$blocked" ]; then
+      echo "lane: this lane may see only the secrets its job names, but $blocked on this worker loads all of ~/.fleet/secrets.env into every shell; run \`fleet up\` from the driver (and take secrets.env out of $blocked if you added it there)" | tee -a "$dir/log"
+      rc=78
+    else
+      scope_env "$dir/payload/scoped"
+    fi
+  fi
+  if [ -z "$blocked" ] && [ -f "$wt/.fleet/lane-pre.sh" ]; then
     put "$id" "phase=pre"
     run_hook "$id" pre; rc=$?
     if [ "$rc" != 0 ]; then echo "lane: .fleet/lane-pre.sh exited $rc; the command didn't run" | tee -a "$dir/log"; fi
@@ -262,7 +319,7 @@ cmd_run() { # runs inside tmux
       # The job names secrets: check them (and fetch missing ones from the provider) inside the login shell.
       "$sh" -lc "exec \"$SELF\" _exec \"$id\" \"$sh\"" 2>&1 | tee -a "$dir/log"
     else
-      "$sh" -lc "${PRELUDE}cd \"\$FLEET_WORKTREE\" && . \"$dir/payload/cmd.sh\"" 2>&1 | tee -a "$dir/log"
+      "$sh" -lc "${PRELUDE}cd \"\$FLEET_WORKTREE\" && . \"$cmdf\"" 2>&1 | tee -a "$dir/log"
     fi
     rc="${PIPESTATUS[0]}"
   fi
@@ -272,7 +329,7 @@ cmd_run() { # runs inside tmux
     git -C "$wt" commit -q -m "lane $id: uncommitted changes at exit (rc=$rc)" || true
   fi
   # The teardown runs whatever happened above: failure, Ctrl-C, `fleet stop`.
-  if [ -f "$wt/.fleet/lane-post.sh" ]; then
+  if [ -z "$blocked" ] && [ -f "$wt/.fleet/lane-post.sh" ]; then
     put "$id" "phase=post"
     FLEET_RC="$rc" run_hook "$id" post; prc=$?
     if [ "$prc" != 0 ]; then echo "lane: .fleet/lane-post.sh exited $prc" | tee -ai "$dir/log"; fi
@@ -289,12 +346,16 @@ cmd_run() { # runs inside tmux
 }
 
 cmd_exec() { # runs in the lane's login shell when the job has needs.secrets; prints names, never values
-  local id="$1" sh="$2" dir="$LANES/$1" n missing="" f
+  local id="$1" sh="$2" dir="$LANES/$1" n missing="" f cmdf="$LANES/$1/payload/cmd.sh" tok=""
   valid_id "$id"
   set +eu
-  # The user's own env files, whatever they hold.
-  # shellcheck disable=SC1090
-  for f in "$FLEET_DIR/env" "$FLEET_DIR/secrets.env"; do [ -f "$f" ] && . "$f" >/dev/null 2>&1; done
+  if [ -n "${FLEET_SECRETS_SCOPED:-}" ]; then
+    cmdf="$dir/payload/cmd-scoped.sh"   # the runner already loaded what this lane may have
+  else
+    # The user's own env files, whatever they hold.
+    # shellcheck disable=SC1090
+    for f in "$FLEET_DIR/env" "$FLEET_DIR/secrets.env"; do [ -f "$f" ] && . "$f" >/dev/null 2>&1; done
+  fi
   while IFS= read -r n || [ -n "$n" ]; do
     case "$n" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
     [ -n "${!n:-}" ] || missing="$missing${missing:+,}$n"
@@ -303,7 +364,7 @@ cmd_exec() { # runs in the lane's login shell when the job has needs.secrets; pr
   if [ -z "$missing" ]; then
     # $1 expands in the child shell, not here.
     # shellcheck disable=SC2016
-    exec "$sh" -lc "$PRELUDE"'. "$1"' lane "$dir/payload/cmd.sh"
+    exec "$sh" -lc "$PRELUDE"'. "$1"' lane "$cmdf"
   fi
   local pf="$dir/payload/secrets-provider" provider="" project="" config=""
   if [ -f "$pf" ]; then
@@ -313,12 +374,22 @@ cmd_exec() { # runs in the lane's login shell when the job has needs.secrets; pr
   fi
   if [ "$provider" = doppler ] && command -v doppler >/dev/null 2>&1; then
     echo "lane: reading $missing from Doppler" >&2
+    if [ -n "${FLEET_SECRETS_SCOPED:-}" ] && [ -z "${DOPPLER_TOKEN:-}" ]; then
+      # doppler needs its token; the command doesn't get it unless the job named it.
+      # shellcheck disable=SC1091
+      tok="$( . "$FLEET_DIR/secrets.env" >/dev/null 2>&1; printf '%s' "${DOPPLER_TOKEN:-}")"
+    fi
     set -- doppler run --no-fallback --only-secrets "$missing"
     [ -n "$project" ] && set -- "$@" --project "$project"
     [ -n "$config" ] && set -- "$@" --config "$config"
     # $1 expands in the child shell, not here.
     # shellcheck disable=SC2016
-    exec "$@" -- "$sh" -lc "$PRELUDE"'. "$1"' lane "$dir/payload/cmd.sh"
+    if [ -n "$tok" ]; then
+      # shellcheck disable=SC2016
+      DOPPLER_TOKEN="$tok" exec "$@" -- env -u DOPPLER_TOKEN "$sh" -lc "$PRELUDE"'. "$1"' lane "$cmdf"
+    fi
+    # shellcheck disable=SC2016
+    exec "$@" -- "$sh" -lc "$PRELUDE"'. "$1"' lane "$cmdf"
   fi
   echo "lane: this worker can't provide secret(s) $missing over SSH." >&2
   if [ "$provider" = doppler ]; then echo "lane: the doppler CLI isn't installed here." >&2; fi
@@ -520,5 +591,6 @@ case "$sub" in
   gc-branch) cmd_gc_branch "$@" ;;
   count) cmd_count ;;
   repos) cmd_repos ;;
-  *) sed -n '2,23p' "$0"; exit 2 ;;
+  features) echo "$FEATURES" ;;
+  *) sed -n '2,24p' "$0"; exit 2 ;;
 esac

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import socket
+from pathlib import Path
 
 from . import config, mesh
 
@@ -109,3 +110,71 @@ def report(cfg: config.Config, user: bool = False) -> dict:
     fn = user_paragraph if user else paragraph
     return {"driver": driver_name(cfg), "workers": m["workers"], "other": m["other"], "scope": "user" if user else "repo",
             "markdown": fn(cfg, True), "plain": fn(cfg, False)}
+
+
+# ---------- the agent policy in effect for a repo ----------
+
+def policy_report(cfg: config.Config, path: str | None = None) -> dict | None:
+    """The agent policy in effect for the repo at `path` (default: the cwd), or None outside a git repo."""
+    from . import agents, lanes
+    try:
+        root, name = lanes.repo_info(path)
+    except lanes.LaneError:
+        return None
+    known = agents.known_models(cfg)
+    out = {"repo": name, "root": root, "file": agents.POLICY_FILE, "committed": False, "uncommitted_changes": False,
+           "driver_allow_bypass": cfg.agent_allow_bypass, "error": None}
+    try:
+        pol = agents.load(root, "HEAD", known)
+    except agents.PolicyError as e:
+        out["error"] = str(e)
+        pol = None
+    if pol is not None:
+        out["committed"] = True
+    local = Path(root) / agents.POLICY_FILE
+    committed = agents.committed_text(root)
+    if local.exists() and local.read_text() != (committed or ""):
+        out["uncommitted_changes"] = True
+    out["policy"] = (pol or agents.builtin(known)).to_dict()
+    return out
+
+
+def policy_text(r: dict) -> str:
+    """`fleet roles --policy`: one line per role, what a headless lane of that role gets."""
+    p = r["policy"]
+    lines = []
+    if r.get("error"):
+        lines.append(f"fleet: {r['error']}")
+    if r["committed"]:
+        lines.append(f"Agent policy for {r['repo']}: {p['source']}")
+    else:
+        lines.append(f"Agent policy for {r['repo']}: no {r['file']} committed; jobs that name a role get the built-in "
+                     "policy below, [agent] jobs with no role run as before. `fleet audit` drafts one.")
+    if r["uncommitted_changes"]:
+        lines.append(f"  ({r['file']} has uncommitted changes; lanes use the committed version)")
+    lines.append(f"  default role: {p['default_role']}")
+    for name, role in p["roles"].items():
+        if role["run"] == "fleet-test":
+            what = "no Claude: fleet test / fleet exec" + (f" (runner: {role['runner']})" if role.get("runner") else "")
+            if role.get("needs"):
+                what += f", needs {json.dumps(role['needs'])}"
+        elif role["run"] == "chair":
+            what = "stays in the driver session (the chair); refused as a lane"
+        else:
+            models = role["models"] or ([role["model"]] if role["model"] else [])
+            what = (f"lane, {role['model'] or 'the worker default model'}"
+                    + (f" (may pick {', '.join(m for m in models if m != role['model'])})"
+                       if len(models) > 1 else "")
+                    + f", {role['permission_mode']}"
+                    + (f", ${role['max_budget_usd']:g} cap" if role.get("max_budget_usd") is not None else ", no budget cap")
+                    + (f", {role['max_turns']} turns" if role.get("max_turns") else "")
+                    + (f", secrets {', '.join(role['secrets'])}" if role.get("secrets") else ", no secrets"))
+            if role.get("disallowed_tools"):
+                what += f", never {', '.join(role['disallowed_tools'])}"
+        lines.append(f"  {name}: {what}" + (f". {role['description']}" if role.get("description") else ""))
+    bypass = p.get("allow_bypass")
+    lines.append("  bypassPermissions: " + ("forbidden by the policy" if bypass is False else
+                                            "allowed for every job (fleet.toml [agent] allow_bypass)" if r["driver_allow_bypass"]
+                                            else "only for jobs with allow_bypass = true"))
+    lines.append("  Agent lanes see only the secrets their job names, plus CLAUDE_CODE_OAUTH_TOKEN.")
+    return "\n".join(lines) + "\n"
