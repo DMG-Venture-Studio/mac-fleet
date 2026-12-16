@@ -40,6 +40,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import config, events, exec_, lanes, probe, remote, wait
+from .place import Needs
 
 PLUGIN = Path(__file__).with_name("fleet_test_plugin.py")
 DEFAULT_SERIAL = ["serial"]
@@ -91,6 +92,34 @@ def default_runner(cfg: config.Config, repo: str, name: str) -> list[str]:
     if (root / "poetry.lock").exists():
         return ["poetry", "run", "pytest"]
     return ["python3", "-m", "pytest"]
+
+
+# What [repos.<name>] test_needs may set: the parts of [needs] a test suite has, not cpus (--cpus), image or the
+# placement hints a run sets itself.
+TEST_NEEDS_KEYS = ("docker", "secrets", "ram_gb", "tools", "arch", "data")
+IDS_FILE = "test-ids"  # a shard's ids, sent in the lane payload's files/ (lanes._payload)
+
+
+def repo_test_needs(cfg: config.Config, name: str, docker: bool = False, secrets: list[str] | None = None) -> dict:
+    """What every lane of a `fleet test` run needs: [repos.<name>] test_needs, plus --docker and --secret.
+
+    `test_needs = {docker = true, secrets = ["DATABASE_URL"], ram_gb = 6}` lets a repo whose suite needs a
+    Docker engine and a secret run `fleet test` with no flags. Validated like a job's [needs]."""
+    raw = (cfg.repos.get(name) or {}).get("test_needs") or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"[repos.{name}] test_needs must be a table, e.g. {{docker = true, secrets = [\"DATABASE_URL\"]}}")
+    unknown = sorted(set(raw) - set(TEST_NEEDS_KEYS))
+    if unknown:
+        raise ValueError(f"[repos.{name}] test_needs: unknown keys {', '.join(unknown)} "
+                         f"(it takes {', '.join(TEST_NEEDS_KEYS)})")
+    needs = dict(raw)
+    if docker:
+        needs["docker"] = True
+    named = list(needs.get("secrets") or []) + list(secrets or [])
+    if named:
+        needs["secrets"] = config.check_secret_names(named, f"[repos.{name}] test_needs.secrets / --secret")
+    Needs.from_dict(needs)  # same checks as a job's [needs]: arch, data, ram_gb types
+    return needs
 
 
 _JUNIT_RE = re.compile(r"^--junit-?xml(=(.*))?$")
@@ -244,7 +273,8 @@ def script(rel: str, runner: list[str], args: list[str], mode: str, serial_marke
 
     Files for the driver go to $FLEET_LANE_DIR (the runner sets it; older runners: the lane's
     directory under ~/.fleet/lanes). The plugin is written to a temp dir on PYTHONPATH. A shard's
-    ids come from $FLEET_BRIEF, the lane's brief: a file, so no argv limit."""
+    ids come from a file in the lane's payload (payload/files/test-ids; any runner unpacks the whole
+    payload there), so no argv limit, and the lane's brief stays free for an agent's prompt."""
     q = shlex.quote
     body = PLUGIN.read_text().rstrip("\n")
     if "\nFLEET_TEST_PLUGIN\n" in f"\n{body}\n":
@@ -268,7 +298,7 @@ def script(rel: str, runner: list[str], args: list[str], mode: str, serial_marke
         tail = shlex.join([*cmd, "--collect-only", "-q", *args])
     else:
         if mode == "shard":
-            lines.append('FLEET_TEST_IDS="$FLEET_BRIEF"; export FLEET_TEST_IDS')
+            lines.append(f'FLEET_TEST_IDS="$_fo/payload/files/{IDS_FILE}"; export FLEET_TEST_IDS')
         lines.append('FLEET_TEST_REPORT="$_fo/report.json"; export FLEET_TEST_REPORT')
         extra = ["--disable-warnings"] if mode == "shard" else []
         tail = shlex.join([*cmd, *args, *extra]) + ' --junitxml="$_fo/junit.xml"'
@@ -370,6 +400,7 @@ class Run:
         if args.runner:
             runner = shlex.split(args.runner)
         self.runner = runner or default_runner(self.cfg, self.repo, self.name)
+        self.needs = repo_test_needs(self.cfg, self.name, getattr(args, "docker", False), getattr(args, "secret", None))
         self.pyargs, junit_arg = take_junit(pyargs)
         dest = args.junitxml or junit_arg
         self.junit_out = Path(os.path.abspath(os.path.expanduser(dest))) if dest else None
@@ -387,10 +418,11 @@ class Run:
 
     # ----- helpers -----
 
-    def _job(self, title: str, command: str, text: str, cpus: int, brief: Path | None = None) -> dict:
-        job = {"title": title[:60], "command": command, "script": text, "repo": self.repo, "needs": {"cpus": cpus}}
-        if brief:
-            job["brief"] = str(brief)
+    def _job(self, title: str, command: str, text: str, cpus: int, ids: Path | None = None) -> dict:
+        job = {"title": title[:60], "command": command, "script": text, "repo": self.repo,
+               "needs": {**self.needs, "cpus": cpus}}
+        if ids:
+            job["files"] = {IDS_FILE: str(ids)}
         return job
 
     def _decide(self, job: dict, lid: str):
@@ -680,7 +712,9 @@ class Run:
         job = self._shard_job(s, total)
         out = self.dir / f"shard-{s.index + 1}"
         cpus = min(s.cpus, os.cpu_count() or s.cpus)
-        s.proc = run_here(self.repo, job["script"], out, {"FLEET_BRIEF": job["brief"], "FLEET_CPUS": str(cpus)})
+        (out / "payload" / "files").mkdir(parents=True, exist_ok=True)  # where the script looks, as in a lane
+        shutil.copyfile(job["files"][IDS_FILE], out / "payload" / "files" / IDS_FILE)
+        s.proc = run_here(self.repo, job["script"], out, {"FLEET_CPUS": str(cpus)})
         s.state, s.host, s.lane = "running", "local", None
 
     # ----- follow -----

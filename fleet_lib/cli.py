@@ -552,7 +552,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
     from . import exec_
 
     def make_job(cfg: config.Config) -> dict:
-        job = exec_.build_job(args.command, secrets=args.secret, cpus=args.cpus)
+        job = exec_.build_job(args.command, secrets=args.secret, cpus=args.cpus, docker=args.docker)
         if args.id:
             job["id"] = args.id
         return job
@@ -1177,6 +1177,9 @@ def main(argv: list[str] | None = None) -> int:
                     help=f"CPU threads the command uses (default {DEFAULT_EXEC_CPUS}); exported as $FLEET_CPUS")
     ex.add_argument("--secret", action="append", metavar="NAME",
                     help="env var the command needs from the worker's secrets (repeatable; sets needs.secrets)")
+    ex.add_argument("--docker", action="store_true",
+                    help="the command needs a Docker engine (set by itself when the command names docker, "
+                    "compose or buildx)")
     ex.add_argument("--keep", action="store_true",
                     help="keep the lane's checkout on the worker (by default it's released unless the command failed)")
     ex.add_argument("--fresh", action="store_true", help="probe now instead of using a recent probe")
@@ -1202,6 +1205,11 @@ def main(argv: list[str] | None = None) -> int:
                     "[test] runner, or a guess from the lock file)")
     te.add_argument("--by", choices=["id", "file"], default="id",
                     help="balance by test id (default) or keep files whole (to compare)")
+    te.add_argument("--docker", action="store_true",
+                    help="the suite needs a Docker engine on the worker (or set [repos.<repo>] test_needs)")
+    te.add_argument("--secret", action="append", metavar="NAME",
+                    help="env var the suite needs from the worker's secrets (repeatable; adds to "
+                    "[repos.<repo>] test_needs secrets)")
     te.add_argument("--keep", action="store_true", help="keep each shard's checkout on its worker")
     te.add_argument("--fresh", action="store_true", help="probe now instead of using a recent probe")
     te.add_argument("--interval", type=float, default=2.0, help=argparse.SUPPRESS)

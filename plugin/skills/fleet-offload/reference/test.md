@@ -4,7 +4,8 @@ Prefer this over starting several `fleet exec` calls with hand-picked `-k` or pa
 
 ```sh
 fleet test [--shards N|auto] [--cpus N] [--timeout T] [--rerun-failed] [--json] [--summary-lines K]
-           [--junitxml PATH] [--collect-local] [--runner CMD] [--keep] -- <pytest args...>
+           [--junitxml PATH] [--collect-local] [--runner CMD] [--docker] [--secret NAME]... [--keep]
+           -- <pytest args...>
 ```
 
 Run it from inside the repo; a subfolder is respected. Everything after `--` goes to pytest as written. Put fleet's options before `--`.
@@ -50,6 +51,15 @@ fleet needs to know how pytest starts in a checkout on a worker:
 - `--runner "uv run --group dev pytest"`, or write it after `--`: `fleet test -- uv run --group dev pytest -x`
 - per repo in fleet.toml: `[repos.<repo>] test_runner = "..."`; for all repos: `[test] runner = "..."`
 - otherwise: `uv run pytest` with a `uv.lock`, `poetry run pytest` with a `poetry.lock`, else `python3 -m pytest`.
+
+## What the suite needs
+
+If the suite needs a Docker engine (testcontainers, a compose stack the repo's `.fleet/lane-pre.sh` starts) or secrets from the worker, say so, or placement may pick a worker that can't run it:
+
+- `--docker`, and `--secret NAME` for each environment variable it reads (repeatable; names only, never values);
+- or once per repo in fleet.toml, so plain `fleet test -- ...` is enough: `[repos.<repo>] test_needs = {docker = true, secrets = ["DATABASE_URL"], ram_gb = 6}`. The flags add to it.
+
+With no worker that has them free, the suite runs here.
 
 ## Other options
 

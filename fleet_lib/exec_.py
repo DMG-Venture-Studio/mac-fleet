@@ -130,7 +130,7 @@ def subdir(repo: str, cwd: str) -> str:
 
 
 def build_job(argv: list[str], cwd: str | None = None, secrets: list[str] | None = None,
-              cpus: int | None = None) -> dict:
+              cpus: int | None = None, docker: bool = False) -> dict:
     """The in-memory job for `fleet exec`: title and command from argv, needs guessed from it.
 
     est_min is left unset on purpose: place() keeps a job local only when est_min is set and
@@ -145,7 +145,7 @@ def build_job(argv: list[str], cwd: str | None = None, secrets: list[str] | None
     title = " ".join(command.split())
     if cpus is not None and (isinstance(cpus, bool) or not isinstance(cpus, int) or cpus < 1):
         raise ValueError(f"--cpus must be a whole number of at least 1, not {cpus!r}")
-    needs: dict = {"docker": needs_docker(command), "cpus": cpus or DEFAULT_EXEC_CPUS}
+    needs: dict = {"docker": bool(docker) or needs_docker(command), "cpus": cpus or DEFAULT_EXEC_CPUS}
     if secrets:
         needs["secrets"] = config.check_secret_names(list(dict.fromkeys(secrets)), "--secret")
     return {
