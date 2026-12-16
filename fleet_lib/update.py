@@ -522,7 +522,7 @@ def run(args: argparse.Namespace, up: Callable[[argparse.Namespace], int]) -> in
     else:
         print("Each step asks first; the default is No. --yes doesn't answer these.")
         results = walk(pending)
-        if any(r == "done" for _, _, r in results):
+        if any(r.startswith("done") for _, _, r in results):
             print("\n== Checking again")
             report = doctor.run(cfg)
 
