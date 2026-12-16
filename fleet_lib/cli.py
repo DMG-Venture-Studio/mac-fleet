@@ -822,6 +822,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if r["counts"]["error"] else 0
 
 
+def cmd_gc(args: argparse.Namespace) -> int:
+    """`fleet gc`: list (and with --yes remove) compose projects, worktrees and branches lanes left on workers."""
+    from . import gc
+    if args.days < 0:
+        raise ValueError("--days must be 0 or more")
+    hosts = [h.strip() for h in args.host.split(",") if h.strip()] if args.host else None
+    r = gc.run(config.load(), hosts=hosts, days=args.days, yes=args.yes and not args.dry_run)
+    if args.json:
+        _json(r)
+    else:
+        print("\n".join(gc.render(r)))
+    failed = [i for i in r["items"] if i["remove"] and i["result"] not in ("", "removed")]
+    return 1 if failed else 0
+
+
 def cmd_update(args: argparse.Namespace) -> int:
     from . import update
     return update.run(args, up=cmd_up)
@@ -1095,6 +1110,13 @@ def main(argv: list[str] | None = None) -> int:
     dr.add_argument("--no-engines", action="store_true", help="skip the Docker Desktop / OrbStack checks")
     dr.add_argument("--no-reboot", action="store_true", help="skip the unattended-reboot check (FileVault, Tailscale daemon)")
     dr.add_argument("--job", action="append", help="also check this job file's needs.secrets on every worker (repeatable)")
+    gcp = add("gc", cmd_gc, "find compose projects, worktrees and lane branches lanes left on workers; "
+              "--yes removes them (dry run by default)", True)
+    gcp.add_argument("--dry-run", action="store_true", help="list only (the default; wins over --yes)")
+    gcp.add_argument("--yes", action="store_true", help="remove what the list marks as safe")
+    gcp.add_argument("--days", type=float, default=7,
+                     help="lanes and branches go once their lease was collected or cleaned this many days ago (default 7)")
+    gcp.add_argument("--host", help="comma-separated workers (default: all)")
     up = add("up", cmd_up, "discover, onboard and provision every online fleet Mac")
     up.add_argument("--only", help="comma-separated short names to provision")
     up.add_argument("--plan", action="store_true", help="discover and write targets, but don't connect")
@@ -1150,7 +1172,7 @@ def main(argv: list[str] | None = None) -> int:
     ex.add_argument("--secret", action="append", metavar="NAME",
                     help="env var the command needs from the worker's secrets (repeatable; sets needs.secrets)")
     ex.add_argument("--keep", action="store_true",
-                    help="keep the lane's worktree on the worker (by default it's removed unless the command failed)")
+                    help="keep the lane's checkout on the worker (by default it's released unless the command failed)")
     ex.add_argument("--fresh", action="store_true", help="probe now instead of using a recent probe")
     ex.add_argument("--id", help=argparse.SUPPRESS)
     ex.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)
@@ -1162,7 +1184,7 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--interval", type=int)
     c = add("collect", cmd_collect, "fetch a lane's branch into your repo", True)
     c.add_argument("id")
-    c.add_argument("--clean", action="store_true", help="also remove the worktree on the worker")
+    c.add_argument("--clean", action="store_true", help="also release the lane's slot (or remove its worktree) on the worker")
     for name, fn, help in (("stop", cmd_stop, "stop a running lane"), ("attach", cmd_attach, "open the lane's live terminal"),
                            ("logs", cmd_logs, "print a lane's output")):
         p = add(name, fn, help)

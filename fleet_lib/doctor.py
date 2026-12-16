@@ -37,6 +37,7 @@ echo "## disk"; df -h / | tail -n 1
 echo "## power"; pmset -g batt 2>/dev/null | head -n 2; pmset -g therm 2>/dev/null | grep -i limit
 echo "## lane runner"; ls -l "$L" 2>&1; (shasum -a 256 "$L" 2>/dev/null || sha256sum "$L" 2>/dev/null)
 echo "## lanes"; [ -x "$L" ] && "$L" status
+echo "## slots"; ls -l .fleet/slots/*/ 2>/dev/null
 echo "## tmux"; tmux ls 2>&1
 echo "## git identity"; git config --global user.name; git config --global user.email
 echo "## tools"; for t in claude codex docker uv git tmux; do printf "%s: " "$t"; command -v "$t" >/dev/null 2>&1 && ("$t" --version 2>/dev/null | head -n 1) || echo missing; done
@@ -343,6 +344,30 @@ def agent_auth_finding(host: str, a: dict) -> Finding | None:
                    "gave no answer and there's no token variable or credentials file", fix, host, step="claude_token")
 
 
+def check_leaks(cfg: config.Config, views: list[dict]) -> list[Finding]:
+    """What lanes left on each worker: compose projects whose ~/.fleet checkout is gone, old collected lanes."""
+    from . import gc
+    hosts = [v["name"] for v in views if v.get("reachable") and v.get("lane_runner")]
+    leases = {x["id"]: x for x in lanes.all_leases()}
+    out = []
+    for host, scan in remote.parallel(lambda h: (h, gc.scan_host(h, timeout=20)), hosts):
+        if scan is None:
+            continue  # unreachable now, or a runner that predates gc (fleet up updates it)
+        items = [i for i in gc.plan(host, scan, leases) if i.remove]
+        compose = [i.target for i in items if i.kind == "compose"]
+        old = [i for i in items if i.kind != "compose"]
+        if compose:
+            out.append(Finding("warn", "host", "leaked compose stacks",
+                               f"{len(compose)} Docker Compose project(s) from removed lane checkouts still exist: "
+                               f"{', '.join(compose[:5])}" + (" ..." if len(compose) > 5 else ""),
+                               f"fleet gc --host {host} to review, then fleet gc --host {host} --yes", host))
+        if old:
+            out.append(Finding("info", "host", "old lane leftovers",
+                               f"{len(old)} lane worktree(s) or branch(es) older than {gc.DEFAULT_DAYS} days, already collected",
+                               f"fleet gc --host {host} --yes", host))
+    return out
+
+
 def check_agent_auth(cfg: config.Config, views: list[dict]) -> list[Finding]:
     """Claude Code sign-in on every reachable worker that has it, the way a lane would see it."""
     if remote._local():
@@ -582,6 +607,7 @@ def run(cfg: config.Config, hours: float = 24 * 7, fresh: bool = True, engines_c
     views = probe.probe_all(cfg, secrets=extra) if fresh else (probe.cached(cfg, 10**9) or [])
     findings = check_driver(cfg) + check_notify(cfg, since) + check_hosts(cfg, views, since) + check_lanes(cfg, since)
     findings += check_agent_auth(cfg, views)
+    findings += check_leaks(cfg, views)
     findings += check_screen_lock(cfg, views)
     findings += check_secrets(cfg, views, jobs)
     if reboot_check:

@@ -1,0 +1,6 @@
+# Kept when fleet resets a warm slot (git clean -ffdx -e <each line>), on top of the defaults:
+# .venv, node_modules, .pytest_cache, .mypy_cache, .ruff_cache, target.
+# .gitignore rules: no slash matches at any depth. List only ignored paths: anything a lane leaves
+# that isn't ignored is committed to its branch, and the next reset drops it.
+.cache/playwright/
+data/tiles/

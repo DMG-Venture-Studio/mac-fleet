@@ -6,13 +6,21 @@
 #   lane prepare <repo>                      create ~/.fleet/repos/<repo>.git if missing
 #   lane heads <repo>                        commit ids the repo already has (for a smaller bundle)
 #   lane receive <repo>                      git bundle on stdin -> fetched into the repo (no hooks run)
-#   lane start <id> <repo> <base-ref> <branch>   payload tar.gz on stdin (cmd.sh, optional BRIEF.md)
-#   lane status [id]                         TSV: id state rc started ended branch
+#   lane start <id> <repo> <base-ref> <branch>   payload tar.gz on stdin (cmd.sh, optional BRIEF.md, lane.conf)
+#   lane status [id]                         TSV: id state rc started ended branch slot
 #   lane stop <id>
 #   lane log <id> [lines]
 #   lane attach <id>                         live tmux session, or the log if it has finished
-#   lane clean <id>                          remove the worktree and lane dir (branch stays)
+#   lane clean <id>                          release the slot (or remove the worktree) and the lane dir (branch stays)
 #   lane count | lane repos
+#   lane gc-scan                             TSV of lanes, lane branches, compose projects left by removed checkouts
+#   lane gc-compose <project>                remove a compose project whose ~/.fleet checkout is gone
+#   lane gc-branch <repo> <branch>           delete a lane/<id> branch and its base ref
+#
+# Warm slots: when the payload's lane.conf says slots=N, the lane runs in ~/.fleet/slots/<repo>/<n>
+# (a git worktree kept between lanes) instead of a fresh ~/.fleet/work/<id>. It is reset with
+# `checkout -f --detach` + `clean -ffdx`, keeping .venv, node_modules and the like, so setup is skipped.
+# .fleet/lane-pre.sh and .fleet/lane-post.sh in the checkout run before and after the command.
 set -euo pipefail
 
 # Everything lives next to this script (~/.fleet), not wherever $HOME points inside tmux.
@@ -20,6 +28,7 @@ FLEET_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 LANES="$FLEET_DIR/lanes"
 REPOS="$FLEET_DIR/repos"
 WORK="$FLEET_DIR/work"
+SLOTS="$FLEET_DIR/slots"
 SELF="$FLEET_DIR/bin/lane"
 
 # Run first in the lane's login shell (fleet_lib/wait.py SHELL_PRELUDE is the same): ~/.local/bin
@@ -51,6 +60,98 @@ put() { # put <id> key=value ...   (atomic rewrite, keeps other keys)
 }
 
 session_alive() { tmux has-session -t "lane-$1" 2>/dev/null; }
+
+conf() { # conf <id> <key>: first value from the payload's lane.conf
+  sed -n "s/^$2=//p" "$LANES/$1/payload/lane.conf" 2>/dev/null | head -n 1
+}
+
+lane_active() { # running with a live session, or starting (its session may not exist yet) for under 10 minutes
+  local st created
+  st="$(get "$1" state)"
+  case "$st" in
+    running) session_alive "$1" ;;
+    starting)
+      session_alive "$1" && return 0
+      created="$(get "$1" created_epoch)"
+      case "$created" in ''|*[!0-9]*) return 1 ;; esac
+      [ $(( $(date +%s) - created )) -lt 600 ] ;;
+    *) return 1 ;;
+  esac
+}
+
+mutex_lock() { # mkdir lock; taken over when its holder has died. Gives up after ~30 s.
+  local m="$1" i=0 pid
+  while ! mkdir "$m" 2>/dev/null; do
+    pid="$(cat "$m/pid" 2>/dev/null || true)"
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then rm -rf "${m:?}"; continue; fi
+    i=$((i + 1)); [ "$i" -lt 300 ] || return 1
+    sleep 0.1
+  done
+  echo "$$" > "$m/pid"
+}
+
+slot_acquire() { # <id> <repo> <count>: take a slot and print its number; print nothing when none is free
+  local id="$1" d="$SLOTS/$2" count="$3" n owner pick=""
+  case "$count" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$count" -gt 0 ] || return 0
+  mkdir -p "$d"
+  mutex_lock "$d/.mutex" || return 0
+  n=1
+  while [ "$n" -le "$count" ]; do
+    if [ ! -f "$d/$n.lock" ]; then pick="$n"; break; fi
+    n=$((n + 1))
+  done
+  if [ -z "$pick" ]; then
+    # Every slot is held. A lane that has finished keeps its slot only until another lane needs it:
+    # its work is already committed to its branch.
+    n=1
+    while [ "$n" -le "$count" ]; do
+      owner="$(cat "$d/$n.lock" 2>/dev/null || true)"
+      if [ -z "$owner" ] || [ ! -d "$LANES/$owner" ] || ! lane_active "$owner"; then pick="$n"; break; fi
+      n=$((n + 1))
+    done
+  fi
+  if [ -n "$pick" ]; then echo "$id" > "$d/$pick.lock"; echo "$pick"; fi
+  rm -rf "${d:?}/.mutex"
+}
+
+slot_release() { # <id>: give the lane's slot back (only if it still holds it); the files stay for the next lane
+  local id="$1" repo n d
+  repo="$(get "$id" repo)"; n="$(get "$id" slot)"
+  [ -n "$repo" ] && [ -n "$n" ] || return 0
+  d="$SLOTS/$repo"
+  if [ "$(cat "$d/$n.lock" 2>/dev/null || true)" = "$id" ]; then
+    git -C "$d/$n" checkout -q --detach 2>/dev/null || true   # frees the lane's branch
+    rm -f "${d:?}/${n:?}.lock"
+  fi
+}
+
+keep_patterns() { # <id> <slot>: what `git clean` leaves in a slot, one pattern per line
+  local k
+  sed -n 's/^keep=//p' "$LANES/$1/payload/lane.conf" 2>/dev/null || true
+  if [ -f "$2/.fleet/keep" ]; then
+    while IFS= read -r k || [ -n "$k" ]; do
+      k="$(printf '%s' "$k" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+      case "$k" in ''|'#'*) continue ;; esac
+      printf '%s\n' "$k"
+    done < "$2/.fleet/keep"
+  fi
+}
+
+slot_reset() { # <id> <bare> <slot> <base> <branch>: the slot at <base> on a new <branch>, build caches kept
+  local id="$1" bare="$2" slot="$3" base="$4" branch="$5" k
+  if [ -e "$slot/.git" ] && [ "$(git -C "$slot" rev-parse --show-toplevel 2>/dev/null)" = "$(cd "$slot" && pwd -P)" ]; then
+    git -C "$slot" checkout -q -f --detach "$base" || return 1
+  else
+    rm -rf "${slot:?}"
+    git -C "$bare" worktree prune
+    git -C "$bare" worktree add -q --detach "$slot" "$base" || return 1
+  fi
+  local -a ex=()
+  while IFS= read -r k; do [ -n "$k" ] && ex+=(-e "$k"); done < <(keep_patterns "$id" "$slot")
+  git -C "$slot" clean -q -ffdx ${ex[@]+"${ex[@]}"} || return 1
+  git -C "$slot" checkout -q -b "$branch"
+}
 
 cmd_prepare() {
   local repo="$1"; valid_id "$repo"
@@ -91,19 +192,53 @@ cmd_start() {
   mkdir -p "$dir/payload" "$WORK"
   tar -xzf - -C "$dir/payload"
   [ -f "$dir/payload/cmd.sh" ] || die "payload has no cmd.sh"
-  git -C "$bare" worktree add -q -b "$branch" "$wt" "$base"
-  put "$id" "state=starting" "repo=$repo" "branch=$branch" "base=$base" "worktree=$wt" "created=$(now)"
+  # starting before a slot is taken, so no other lane takes this one's slot as left over
+  put "$id" "state=starting" "repo=$repo" "branch=$branch" "base=$base" "created=$(now)" "created_epoch=$(date +%s)"
+  local n=""
+  n="$(slot_acquire "$id" "$repo" "$(conf "$id" slots)")" || n=""
+  if [ -n "$n" ]; then
+    put "$id" "slot=$n"
+    if slot_reset "$id" "$bare" "$SLOTS/$repo/$n" "$base" "$branch" >&2; then
+      wt="$SLOTS/$repo/$n"
+    else
+      echo "lane: slot $n of $repo couldn't be reset; using a fresh worktree" >&2
+      slot_release "$id"; put "$id" "slot="
+      rm -rf "${SLOTS:?}/${repo:?}/${n:?}"; git -C "$bare" worktree prune
+      n=""
+    fi
+  fi
+  if [ -z "$n" ]; then
+    mkdir -p "$WORK"
+    git -C "$bare" worktree add -q -b "$branch" "$wt" "$base"
+  fi
+  put "$id" "worktree=$wt"
   tmux new-session -d -s "lane-$id" -c "$wt" "$SELF _run $id"
   echo "ok $id"
 }
 
+run_hook() { # <id> <pre|post>: the checkout's .fleet/lane-<name>.sh in the lane's login shell; returns its exit code
+  local id="$1" name="$2" dir="$LANES/$1" sh=/bin/zsh
+  [ -x "$sh" ] || sh=/bin/bash
+  echo "lane: running .fleet/lane-$name.sh" | tee -a "$dir/log"
+  if [ "$name" = post ]; then
+    # Ctrl-C, `fleet stop` and a closed session must not cut the teardown short.
+    ( trap '' INT HUP; "$sh" -lc "${PRELUDE}cd \"\$FLEET_WORKTREE\" && . ./.fleet/lane-post.sh" ) 2>&1 | tee -ai "$dir/log"
+  else
+    "$sh" -lc "${PRELUDE}cd \"\$FLEET_WORKTREE\" && . ./.fleet/lane-pre.sh" 2>&1 | tee -a "$dir/log"
+  fi
+  return "${PIPESTATUS[0]}"
+}
+
 cmd_run() { # runs inside tmux
-  local id="$1" dir="$LANES/$1" wt
+  local id="$1" dir="$LANES/$1" wt cpus
   wt="$(get "$id" worktree)"
-  put "$id" "state=running" "started=$(now)"
+  put "$id" "state=running" "started=$(now)" "phase=command"
   local stopped=0
-  trap 'stopped=1' INT TERM
-  export FLEET_LANE="$id" FLEET_WORKTREE="$wt"
+  trap 'stopped=1' INT TERM HUP
+  FLEET_SLOT="$(get "$id" slot)"; FLEET_REPO="$(get "$id" repo)"
+  export FLEET_LANE="$id" FLEET_WORKTREE="$wt" FLEET_SLOT FLEET_REPO
+  cpus="$(conf "$id" cpus)"
+  case "$cpus" in ''|*[!0-9]*) ;; *) export FLEET_CPUS="$cpus" ;; esac
   # Commits need an identity. Use the machine's if set, else a lane identity.
   if ! git -C "$wt" config user.email >/dev/null 2>&1; then
     export GIT_AUTHOR_NAME="fleet lane" GIT_COMMITTER_NAME="fleet lane"
@@ -113,27 +248,42 @@ cmd_run() { # runs inside tmux
   if [ -f "$dir/payload/BRIEF.md" ]; then export FLEET_BRIEF="$dir/payload/BRIEF.md"; fi
   # Login shell so the command sees the same PATH you get in Terminal.
   local sh=/bin/zsh; [ -x "$sh" ] || sh=/bin/bash
+  local rc=0 prc
   set +e
-  if [ -f "$dir/payload/secrets" ]; then
-    # The job names secrets: check them (and fetch missing ones from the provider) inside the login shell.
-    "$sh" -lc "exec \"$SELF\" _exec \"$id\" \"$sh\"" 2>&1 | tee -a "$dir/log"
-  else
-    "$sh" -lc "${PRELUDE}cd \"\$FLEET_WORKTREE\" && . \"$dir/payload/cmd.sh\"" 2>&1 | tee -a "$dir/log"
+  if [ -f "$wt/.fleet/lane-pre.sh" ]; then
+    put "$id" "phase=pre"
+    run_hook "$id" pre; rc=$?
+    if [ "$rc" != 0 ]; then echo "lane: .fleet/lane-pre.sh exited $rc; the command didn't run" | tee -a "$dir/log"; fi
+    put "$id" "phase=command"
   fi
-  local rc="${PIPESTATUS[0]}"
-  set -e
-  trap - INT TERM
+  if [ "$rc" = 0 ] && [ "$stopped" = 0 ]; then
+    if [ -f "$dir/payload/secrets" ]; then
+      # The job names secrets: check them (and fetch missing ones from the provider) inside the login shell.
+      "$sh" -lc "exec \"$SELF\" _exec \"$id\" \"$sh\"" 2>&1 | tee -a "$dir/log"
+    else
+      "$sh" -lc "${PRELUDE}cd \"\$FLEET_WORKTREE\" && . \"$dir/payload/cmd.sh\"" 2>&1 | tee -a "$dir/log"
+    fi
+    rc="${PIPESTATUS[0]}"
+  fi
   # Never lose work: commit whatever the command left uncommitted.
   if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
     git -C "$wt" add -A
     git -C "$wt" commit -q -m "lane $id: uncommitted changes at exit (rc=$rc)" || true
   fi
+  # The teardown runs whatever happened above: failure, Ctrl-C, `fleet stop`.
+  if [ -f "$wt/.fleet/lane-post.sh" ]; then
+    put "$id" "phase=post"
+    FLEET_RC="$rc" run_hook "$id" post; prc=$?
+    if [ "$prc" != 0 ]; then echo "lane: .fleet/lane-post.sh exited $prc" | tee -ai "$dir/log"; fi
+  fi
+  set -e
+  trap - INT TERM HUP
   if [ "$stopped" = 1 ] || [ "$(get "$id" state)" = "stopped" ]; then
-    put "$id" "state=stopped" "rc=$rc" "ended=$(now)"
+    put "$id" "state=stopped" "rc=$rc" "ended=$(now)" "phase=end"
   elif [ "$rc" = "0" ]; then
-    put "$id" "state=done" "rc=0" "ended=$(now)"
+    put "$id" "state=done" "rc=0" "ended=$(now)" "phase=end"
   else
-    put "$id" "state=failed" "rc=$rc" "ended=$(now)"
+    put "$id" "state=failed" "rc=$rc" "ended=$(now)" "phase=end"
   fi
 }
 
@@ -186,7 +336,8 @@ row() {
       state="dead"   # the session vanished without writing an end state (reboot, crash)
     fi
   fi
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$(get "$id" rc)" "$(get "$id" started)" "$(get "$id" ended)" "$(get "$id" branch)"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$(get "$id" rc)" "$(get "$id" started)" "$(get "$id" ended)" \
+    "$(get "$id" branch)" "$(get "$id" slot)"
 }
 
 cmd_status() {
@@ -201,8 +352,12 @@ cmd_stop() {
   put "$id" "state=stopped"
   if session_alive "$id"; then
     tmux send-keys -t "lane-$id" C-c
-    sleep 3
-    session_alive "$id" && tmux kill-session -t "lane-$id"
+    local i=0
+    while session_alive "$id" && [ "$i" -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+    # The repo's .fleet/lane-post.sh (a stack's teardown, say) gets up to two minutes.
+    i=0
+    while session_alive "$id" && [ "$(get "$id" phase)" = post ] && [ "$i" -lt 120 ]; do sleep 1; i=$((i + 1)); done
+    if session_alive "$id"; then tmux kill-session -t "lane-$id"; fi
   fi
   put "$id" "ended=$(now)"
   echo "stopped $id"
@@ -222,9 +377,110 @@ cmd_clean() {
   local wt repo
   wt="$(get "$id" worktree)"; repo="$(get "$id" repo)"
   session_alive "$id" && die "lane $id is still running; stop it first"
-  [ -n "$wt" ] && [ -n "$repo" ] && git -C "$REPOS/$repo.git" worktree remove --force "$wt" 2>/dev/null || true
+  if [ -n "$(get "$id" slot)" ]; then
+    slot_release "$id"   # the slot's files stay: they are the warm cache
+  elif [ -n "$wt" ] && [ -n "$repo" ]; then
+    git -C "$REPOS/$repo.git" worktree remove --force "$wt" 2>/dev/null || true
+  fi
   rm -rf "${LANES:?}/${id:?}"
   echo "cleaned $id"
+}
+
+# ---------- leak sweeper (the driver's `fleet gc` decides; these list and remove) ----------
+
+under_fleet() { # <path>: true when the path is inside ~/.fleet/work or ~/.fleet/slots (either spelling of the path)
+  local real
+  real="$(cd "$FLEET_DIR" 2>/dev/null && pwd -P)"
+  case "$1" in
+    "$WORK"/*|"$SLOTS"/*|"$real/work"/*|"$real/slots"/*) return 0 ;;
+  esac
+  return 1
+}
+
+compose_rows() { # project<TAB>working_dir for every compose container
+  command -v docker >/dev/null 2>&1 || return 0
+  docker ps -a --filter label=com.docker.compose.project \
+    --format '{{.Label "com.docker.compose.project"}}	{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null || true
+}
+
+cmd_gc_scan() {
+  local d id b repo tab
+  tab="$(printf '\t')"
+  if [ -d "$LANES" ]; then
+    for d in "$LANES"/*/; do
+      [ -d "$d" ] || continue
+      id="$(basename "$d")"
+      printf 'lane\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(row "$id" | cut -f2)" "$(get "$id" created)" \
+        "$(get "$id" ended)" "$(get "$id" repo)" "$(get "$id" branch)" "$(get "$id" slot)"
+    done
+  fi
+  if [ -d "$REPOS" ]; then
+    for d in "$REPOS"/*.git; do
+      [ -d "$d" ] || continue
+      repo="$(basename "$d" .git)"
+      git -C "$d" for-each-ref --format='%(refname:short)' refs/heads/lane/ 2>/dev/null | while IFS= read -r b; do
+        printf 'branch\t%s\t%s\n' "$repo" "$b"
+      done
+    done
+  fi
+  # Compose projects started from a lane checkout that is gone: every container's working_dir inside
+  # ~/.fleet and none of them still there. Never a project with a container from anywhere else.
+  local rows bad="" p w
+  rows="$(compose_rows | sort -u)"
+  while IFS="$tab" read -r p w; do
+    [ -n "$p" ] || continue
+    if [ -z "$w" ] || ! under_fleet "$w" || [ -d "$w" ]; then bad="$bad|$p|"; fi
+  done <<ROWS
+$rows
+ROWS
+  printf '%s\n' "$rows" | while IFS="$tab" read -r p w; do
+    [ -n "$p" ] || continue
+    case "$bad" in *"|$p|"*) continue ;; esac
+    printf 'compose\t%s\t%s\n' "$p" "$w"
+  done
+}
+
+cmd_gc_compose() { # every container of the project must come from a removed ~/.fleet checkout, or nothing is touched
+  local p="$1" w n=0 ids c v net
+  case "$p" in ''|*[!A-Za-z0-9._-]*) die "bad compose project name: $p" ;; esac
+  command -v docker >/dev/null 2>&1 || die "no docker here"
+  while IFS= read -r w; do
+    n=$((n + 1))
+    under_fleet "$w" || die "compose project $p has a container from ${w:-an unknown directory}, outside ~/.fleet; leaving it alone"
+    [ ! -d "$w" ] || die "compose project $p's directory $w still exists; leaving it alone"
+  done < <(docker ps -a --filter "label=com.docker.compose.project=$p" --format '{{.Label "com.docker.compose.project.working_dir"}}')
+  [ "$n" -gt 0 ] || die "no containers left for compose project $p"
+  ids="$(docker ps -aq --filter "label=com.docker.compose.project=$p")"
+  # Only the named volumes and project networks these containers use: never a volume by project label alone.
+  local vols="" nets=""
+  for c in $ids; do
+    vols="$vols $(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}' "$c" 2>/dev/null || true)"
+    nets="$nets $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$c" 2>/dev/null || true)"
+  done
+  # shellcheck disable=SC2086
+  docker rm -f -v $ids >/dev/null
+  # shellcheck disable=SC2086  # word lists on purpose
+  for v in $(printf '%s\n' $vols | sort -u); do docker volume rm "$v" >/dev/null 2>&1 || true; done
+  # shellcheck disable=SC2086
+  for net in $(printf '%s\n' $nets | sort -u); do
+    [ "$(docker network inspect -f '{{index .Labels "com.docker.compose.project"}}' "$net" 2>/dev/null)" = "$p" ] || continue
+    docker network rm "$net" >/dev/null 2>&1 || true
+  done
+  echo "removed compose project $p"
+}
+
+cmd_gc_branch() {
+  local repo="$1" branch="$2" id bare
+  valid_id "$repo"
+  case "$branch" in lane/*) id="${branch#lane/}" ;; *) die "not a lane branch: $branch" ;; esac
+  valid_id "$id"
+  bare="$REPOS/$repo.git"
+  [ -d "$bare" ] || die "no repo $repo"
+  [ ! -d "$LANES/$id" ] || die "lane $id is still here; lane clean $id first"
+  git -C "$bare" worktree prune
+  git -C "$bare" branch -q -D "$branch"   # refuses a branch a slot or worktree still has checked out
+  git -C "$bare" update-ref -d "refs/fleet/base/$id" 2>/dev/null || true
+  echo "deleted $repo $branch"
 }
 
 cmd_count() {
@@ -258,7 +514,10 @@ case "$sub" in
   log) cmd_log "$@" ;;
   attach) cmd_attach "$@" ;;
   clean) cmd_clean "$@" ;;
+  gc-scan) cmd_gc_scan ;;
+  gc-compose) cmd_gc_compose "$@" ;;
+  gc-branch) cmd_gc_branch "$@" ;;
   count) cmd_count ;;
   repos) cmd_repos ;;
-  *) sed -n '2,15p' "$0"; exit 2 ;;
+  *) sed -n '2,23p' "$0"; exit 2 ;;
 esac

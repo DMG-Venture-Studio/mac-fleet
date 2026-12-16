@@ -26,7 +26,7 @@ import tomllib
 from datetime import datetime
 from pathlib import Path
 
-from . import config, events, logs, remote
+from . import config, events, logs, remote, slots
 from .place import AGENT_FLAG_KEYS, BYPASS_RE, Agent
 
 # "reserved": placement picked a host and the hand-off is under way; nothing runs on the worker yet.
@@ -323,8 +323,10 @@ def container_command(command: str, image: str, secret_names: list[str] | None =
     ])
 
 
-def _payload(command: str, brief: str | None, secrets: list[str] | None = None, cfg: config.Config | None = None) -> bytes:
-    """cmd.sh, BRIEF.md, and for jobs with needs.secrets the secret NAMES and where to fetch missing ones. Never values."""
+def _payload(command: str, brief: str | None, secrets: list[str] | None = None, cfg: config.Config | None = None,
+             conf: str | None = None) -> bytes:
+    """cmd.sh, BRIEF.md, lane.conf (CPU threads, warm slots, keep list), and for jobs with needs.secrets
+    the secret NAMES and where to fetch missing ones. Never values."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         def add(name: str, data: bytes) -> None:
@@ -334,6 +336,8 @@ def _payload(command: str, brief: str | None, secrets: list[str] | None = None, 
         add("cmd.sh", (command.rstrip() + "\n").encode())
         if brief:
             add("BRIEF.md", Path(brief).read_bytes())
+        if conf:
+            add("lane.conf", conf.encode())
         if secrets:
             add("secrets", ("\n".join(config.check_secret_names(secrets, "needs.secrets")) + "\n").encode())
             sec = cfg.secrets if cfg else config.Secrets()
@@ -379,7 +383,11 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
 
     # FLEET_CPUS goes in cmd.sh itself, so it reaches the command whatever version the worker's runner is.
     cmd = f"export FLEET_CPUS={lease_cpus(job)}\n{lane_command(job, secret_names)}"
-    payload = _payload(cmd, job.get("brief"), secret_names, cfg)
+    try:
+        conf = slots.lane_conf(cfg, name, host, lease_cpus(job))
+    except slots.SlotError as e:
+        raise LaneError(str(e)) from e
+    payload = _payload(cmd, job.get("brief"), secret_names, cfg, conf)
 
     try:
         _check(remote.run(host, [config.LANE_BIN, "prepare", name]), f"{host}: prepare {name}")
@@ -457,8 +465,9 @@ def _parse_status(text: str) -> dict[str, dict]:
     for line in text.splitlines():
         parts = line.split("\t")
         if len(parts) >= 2:
-            parts += [""] * (6 - len(parts))
-            rows[parts[0]] = {"state": parts[1], "rc": parts[2], "started": parts[3], "ended": parts[4], "branch": parts[5]}
+            parts += [""] * (7 - len(parts))
+            rows[parts[0]] = {"state": parts[1], "rc": parts[2], "started": parts[3], "ended": parts[4], "branch": parts[5],
+                              "slot": parts[6]}
     return rows
 
 
@@ -513,6 +522,8 @@ def apply_status(cfg: config.Config, host: str, leases: list[dict], status: str 
             else:
                 update = {"rc": row["rc"], "started": row["started"], "ended": row["ended"],
                           "lease_until": now + cfg.lease_ttl_min * 60}
+                if row["slot"]:
+                    update["slot"] = row["slot"]  # the warm slot it runs in (worker/lane), empty for a fresh worktree
                 new = "lost" if row["state"] == "dead" else row["state"]
                 note = "session ended without a result (reboot or crash?)" if row["state"] == "dead" else ""
         log = None
@@ -582,7 +593,8 @@ def collect(cfg: config.Config, lane_id: str, clean: bool = False) -> dict:
 
 def stop(cfg: config.Config, lane_id: str) -> dict:
     lease = get(lane_id)
-    _check(remote.run(lease["host"], [config.LANE_BIN, "stop", lane_id], timeout=20), f"{lease['host']}: stop")
+    # Up to ~2 min: the runner waits for the repo's .fleet/lane-post.sh teardown before giving up on it.
+    _check(remote.run(lease["host"], [config.LANE_BIN, "stop", lane_id], timeout=150), f"{lease['host']}: stop")
     reconcile(cfg)
     return get(lane_id)
 

@@ -60,11 +60,21 @@ The agent CLI must already be signed in on the worker; `fleet doctor` checks tha
 
 Anything the command leaves uncommitted is committed automatically when it exits, so nothing is lost.
 
+## Warm slots and lane hooks
+
+A lane runs in a warm slot on the worker, `~/.fleet/slots/<repo>/<n>`: the same path each time, reset to the job's commit with `git checkout -f --detach` and `git clean -ffdx`, keeping `.venv`, `node_modules`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache` and `target`. So a second job on the same repo skips `uv sync` or `npm ci`; don't add your own caching. `$FLEET_SLOT` is the slot number (empty when every slot was busy and the lane got a fresh worktree in `~/.fleet/work/<id>`).
+
+- More paths to keep: `[repos.<name>] keep = [...]` in fleet.toml, or a committed `.fleet/keep` (one `.gitignore` pattern per line). Keep only ignored paths; anything else a lane leaves is committed to its branch.
+- `[repos.<name>] slots = N` sets the number of slots, `slots = false` turns them off for the repo (`[lanes] slots = false` for every repo).
+- `.fleet/lane-pre.sh` and `.fleet/lane-post.sh`, committed in the repo, run in the checkout before and after the command, with `FLEET_SLOT`, `FLEET_LANE`, `FLEET_CPUS` (and `FLEET_RC` for post). A failing pre hook skips the command. The post hook runs even after a failure, Ctrl-C or `fleet stop`. Typical use: bring a Docker Compose stack up once (its project name and ports hashed from the checkout path stay the same per slot) and keep it warm, or `docker compose down -v` at the end. The repo's `examples/warm-slots/` shows it.
+- Leftovers: `fleet gc` (dry run) lists compose projects started from a lane checkout that is gone, and lane worktrees and branches older than 7 days that were already collected; `fleet gc --yes` removes them. It never touches a compose project with a container from outside `~/.fleet`. Run it with `--yes` only when the user agrees.
+
 ## Controls
 
 | Command | Effect |
 |---|---|
 | `fleet stop <id>` | Interrupts the lane. Confirm first. |
 | `fleet attach <id>` | Live terminal, for the user rather than you |
-| `fleet collect <id> --clean` | Also removes the worktree on the worker; the branch stays |
+| `fleet collect <id> --clean` | Also releases the lane's slot (or removes its worktree) on the worker; the branch stays |
+| `fleet gc` | Lists what lanes left on workers (leaked compose stacks, old lanes and branches); `--yes` removes it. Ask first |
 | `fleet probe --json` | Fresh capacity view if placement looks off |

@@ -139,7 +139,8 @@ No job file and no commit needed. `fleet exec` sends your working tree as it is 
 - **Parallel execs spread out.** Placement and a `reserved` lane record happen under one lock, before the slow hand-off, so execs started at the same moment each see the others and land on different workers. Ties go to the worker with fewer lanes running or starting.
 - **CPU threads.** An exec holds 4 CPU threads on its worker (`--cpus N` to change it; `needs.cpus` in a job file, default 1). Placement counts them against each worker's hardware threads, alongside its RAM-based lanes, and the command sees the number as `$FLEET_CPUS`: `fleet exec --cpus 8 -- 'pytest -n $FLEET_CPUS'`. A local run sets it too, capped at this Mac's threads.
 - **Results.** Without `--pull`, only the output and the exit code come back. With `--pull`, if the command succeeded, its changes are applied to your working tree (not staged). If you edited the same lines in the meantime, they're left on branch `lane/<id>` instead, and fleet says so.
-- **Cleanup.** When the lane ends, its worktree on the worker is removed, unless the command failed (kept so you can `fleet attach` or `fleet collect` it) or `--pull` fell back to a branch. fleet says which lanes it kept. `--keep` always keeps it.
+- **Warm checkouts.** The command runs in a warm slot on the worker, `~/.fleet/slots/<repo>/<n>`, reset to your snapshot with `.venv`, `node_modules` and the like left in place, so a second `exec` on the same repo skips `uv sync` or `npm ci` (see [How do repeated jobs skip setup?](#how-do-repeated-jobs-skip-setup)).
+- **Cleanup.** When the lane ends, its slot is released for the next lane (or, in a fresh worktree, the worktree is removed), unless the command failed (kept so you can `fleet attach` or `fleet collect` it) or `--pull` fell back to a branch. fleet says which lanes it kept. `--keep` always keeps it. A kept lane gives its slot up when another lane needs it; its work is on its branch.
 - **Secrets.** `--secret NAME` (repeatable) sets `needs.secrets`: placement only picks a worker that can provide `NAME` over SSH, and the command sees it as `$NAME` (see [How do lanes get secrets?](#how-do-lanes-get-secrets)).
 - **Big untracked files.** If untracked, not-ignored files add more than 50 MB to the snapshot, fleet warns and names the biggest. It still sends them; add them to `.gitignore` if the command doesn't need them.
 - **Quoting.** The command runs as-is in the worker's login shell (zsh on macOS), under sh rules (`emulate sh`): an unquoted `$var` splits into words and a glob that matches nothing stays as written, as in bash. `~/.local/bin` comes first on `PATH`, ahead of MacPorts and Homebrew, so tools installed with `uv tool` or `pipx` win. Lanes from job files and local runs get the same. One argument is a shell line: in `fleet exec -- 'echo $HOME'`, `$HOME` expands on the worker. Several arguments are passed as exactly those words (`fleet exec -- pytest -k "a and b"`), after your own shell has expanded them. Put fleet's options before `--`.
@@ -147,6 +148,41 @@ No job file and no commit needed. `fleet exec` sends your working tree as it is 
 - `--timeout 30m`, `--json`, Ctrl-C and the exit codes work as in [`fleet run --wait`](#waiting-for-a-job-fleet-run---wait).
 
 Reach for it for full test suites, Docker builds and anything that takes minutes. Quick commands are faster here.
+
+## How do repeated jobs skip setup?
+
+Each worker keeps warm slots per repo: `~/.fleet/slots/<repo>/1`, `2`, and so on, git worktrees that outlive the lane. A lane takes a free slot (a lock file next to it), resets it to the commit it was sent with `git checkout -f --detach <sha>` and `git clean -ffdx`, runs the command, and the slot is released when the lane is cleaned up (`fleet exec` does that itself). The clean leaves these alone, so the next lane finds them where the last one left them:
+
+- `.venv`, `node_modules`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `target` (`.gitignore` rules: at any depth)
+- `[repos.<name>] keep = ["data/cache"]` in `fleet.toml`
+- the lines of a committed `.fleet/keep` in the repo
+
+Keep only ignored paths: a lane commits whatever else it leaves to its branch, and the next reset drops it.
+
+Measured on the local test transport, `fleet exec -- 'uv sync -q && uv run python main.py'` on a project with numpy, pandas, scipy and matplotlib: the second run's `uv sync` takes 0.08 s in a slot against 0.36 s in a fresh worktree with uv's cache warm (2.1 s on the first run). On a real worker the gap is the whole `uv sync`, `npm ci` or `cargo build`.
+
+- **How many.** One slot per lane the worker can run, at most `[lanes] max_slots` (8) per repo. `[repos.<name>] slots = 4` sets a number. `slots = false` (per repo, or under `[lanes]` for all) gives every lane a fresh worktree in `~/.fleet/work/<id>`, as before.
+- **Busy slots.** When every slot is held by a running lane, the lane gets a fresh worktree; nothing waits. A finished lane that was kept (failed, `--keep`, not collected) holds its slot only until another lane needs one.
+- **Results don't change.** The lane still commits to `lane/<id>`, so `fleet collect` and `--pull` work as before.
+- **Stable path.** Tools that name Docker Compose projects or pick port blocks from the checkout path (a hash of it, say) see the same path every time, so a stack is reused instead of a new one being started per lane.
+- **Hooks.** A repo can commit `.fleet/lane-pre.sh` and `.fleet/lane-post.sh`. They run in the lane's checkout, in its login shell, before and after the command, with `FLEET_SLOT` (the slot number, empty in a fresh worktree), `FLEET_LANE` and `FLEET_CPUS` set; the post hook also gets `FLEET_RC`. A failing pre hook skips the command and its exit code becomes the lane's. The post hook runs whatever happened, failure, Ctrl-C or `fleet stop` included: it ignores Ctrl-C and hang-ups, and `fleet stop` waits up to two minutes for it. Bring a stack up once in the pre hook and keep it warm, or `docker compose down -v` in the post hook. [`examples/warm-slots/`](examples/warm-slots/) has the pattern with a path-hashed stack.
+
+Workers need the new lane runner for slots and hooks (`fleet up`); an older one ignores them and uses a fresh worktree.
+
+## How do I clean up what lanes leave behind?
+
+```sh
+fleet gc                 # dry run: what would go, and what stays and why
+fleet gc --yes           # remove it
+fleet gc --days 3 --host i9a
+```
+
+Per worker, `fleet gc` lists:
+
+- **Docker Compose projects** whose `com.docker.compose.project.working_dir` label points at a directory under `~/.fleet/work` or `~/.fleet/slots` that no longer exists (a removed worktree, a deleted slot). A project with any container started from anywhere else is never touched, so your own stacks on a worker are safe; the worker checks again before removing anything. Removal is `docker rm -f -v` of the project's containers, the named volumes they mounted and the project's networks.
+- **Lane worktrees and lane branches** older than `--days` (7) whose lease on this driver is collected or cleaned. A lane this driver has no lease for (another driver's) is listed, never removed.
+
+Nothing is removed without `--yes`; `--dry-run` wins over it. Slots stay: they are the cache. `fleet doctor` runs the same scan and warns about leaked compose stacks.
 
 ## How do I find out what to offload?
 
@@ -201,7 +237,7 @@ est_min = 40           # short jobs stay on the driver
 secrets = ["GH_TOKEN"] # env var names the worker must provide over SSH (see Secrets below)
 ```
 
-For work that isn't an agent, drop `[agent]` and set `command = "make check"` (any CLI, run in a login shell in a fresh worktree) and list its binaries in `needs.tools`.
+For work that isn't an agent, drop `[agent]` and set `command = "make check"` (any CLI, run in a login shell in a checkout of your commit on the worker) and list its binaries in `needs.tools`.
 
 **Headless agent lanes.** With `[agent]` and no `command`, the lane runs `claude -p "$(cat "$FLEET_BRIEF")"` plus flags from the table, each shell-quoted. The permissions are reviewed and committed with the job instead of typed on a worker.
 
@@ -353,7 +389,7 @@ The contract for the script:
 | How long | `setup_timeout` seconds (default 600), enforced on the driver through the SSH call, so the worker needs no `timeout` command. A script that runs out of time is reported as failed, and the rest of `fleet up` carries on. |
 | Root | packages that need root (GDAL, Postgres) go in `fleet.toml` under `[base]`, `[roles.*]` or `[machines]`, which `fleet up` installs and asks for the password once, from the driver. |
 
-A setup script installs tools. It doesn't need to clone the repo: every lane gets a fresh worktree of your last commit.
+A setup script installs tools. It doesn't need to clone the repo: every lane gets a checkout of your last commit (a warm slot, so its `.venv` or `node_modules` carry over).
 
 **3. `fleet doctor` checks the pins.** For each repo with a `path`, it reads the versions the repo pins: `[tool.uv] required-version` in `pyproject.toml`, `.tool-versions`, `.nvmrc`, `.node-version` and `engines.node` in `package.json`. Then it asks every worker which binary wins and what version it reports, in two shells: the one plain `ssh <mac> <command>` gets, and the one lanes get. Neither reads `~/.zshrc`. A mismatch is a warning that names the binary that wins and any matching copy further down `PATH`:
 
@@ -435,7 +471,7 @@ Lane capacity per Mac is `(RAM − 8 GB) / 4 GB`, so a 64 GB machine gets 14 lan
 ## How do results come back?
 
 1. **Hand off:** the driver sends your commit to a bare repo on the worker as a git bundle over SSH, then sends the command and brief. It isn't a `git push`, so your repo's push hooks don't run, and any ref can be sent, not only the one checked out.
-2. **Run:** the worker creates a worktree, runs the command in tmux in a login shell, and commits anything left uncommitted when the command exits.
+2. **Run:** the worker resets a warm slot to that commit (or creates a fresh worktree when none is free), runs the repo's `.fleet/lane-pre.sh`, the command in tmux in a login shell, and `.fleet/lane-post.sh`, and commits anything left uncommitted when the command exits.
 3. **Collect:** `fleet collect` fetches branch `lane/<id>` into your repo. Nothing merges automatically, and workers never need GitHub credentials.
 
 While a lane runs, a lease file on the driver tracks it, and a background watcher reports state changes. If a worker stops answering for longer than the lease (15 minutes by default), the lane is marked `lost`. Its output is still saved on the driver, and mac-fleet doesn't retry on its own. Lanes can't start other lanes.
@@ -480,6 +516,7 @@ It catches, among other things:
 - a repo's pinned tool versions (uv, Node and others) that a worker's SSH or lane shell doesn't match, naming the binary that wins
 - a repo's `.fleet/worker-setup.sh` that failed or wasn't committed
 - secrets a job names that a worker can't read over SSH
+- Docker Compose stacks left running by lane checkouts that are gone, and old collected lanes still on a worker (`fleet gc`)
 - whether each worker **comes back unattended after a reboot** (below)
 
 ### Does each worker come back by itself after a reboot?
@@ -601,15 +638,15 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 bootstrap.sh            run once on each worker Mac
 fleet                   CLI entry point (uv); runs from a checkout or from the plugin's copy
 fleet.toml              defaults: packages, roles, lanes, offload thresholds, notifiers (copied to ~/.config/fleet)
-fleet_lib/              init, roles, audit, probe, status, preflight, place, lanes, wait, exec_, queue, drain, board,
-                        top, insights, engines, doctor, update, worker_setup, pins, logs, events
+fleet_lib/              init, roles, audit, probe, status, preflight, place, lanes, slots, wait, exec_, gc, queue, drain,
+                        board, top, insights, engines, doctor, update, worker_setup, pins, logs, events
 inventory.py, deploy.py pyinfra provisioning
 worker/lane             lane runner installed on workers (bash 3.2)
 adapters/cmux/          cmux notifier
 plugin/                 Claude Code plugin: seven skills (with their scripts), a SessionStart hook, bin/fleet, and cli/ (links to the CLI's files; the
                         plugin cache replaces them with the files, so the installed plugin carries the CLI)
 .claude-plugin/         marketplace entry
-examples/               job.toml ([agent] lane) + brief.md
+examples/               job.toml ([agent] lane) + brief.md; warm-slots/ (lane hooks and a path-hashed compose stack)
 llms.txt                short overview for AI tools
 ```
 

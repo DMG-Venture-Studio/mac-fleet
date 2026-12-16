@@ -130,6 +130,8 @@ class Config:
     driver_name: str = ""  # what `fleet roles` calls the driver; default: this Mac's hostname
     lid_closed: bool | None = None  # [laptop] lid_closed: keep laptops awake with the lid shut
     secrets: Secrets = field(default_factory=Secrets)
+    slots: bool = True  # [lanes] slots: warm per-repo slots on workers instead of a fresh worktree per lane
+    max_slots: int = 8  # [lanes] max_slots: at most this many slots per repo per worker
 
 
 def check_secret_names(names, where: str = "secrets") -> list[str]:
@@ -198,4 +200,6 @@ def load(path: Path | None = None) -> Config:
         repos=dict(raw.get("repos", {})),
         driver_name=str(fleet.get("driver", "")),
         secrets=load_secrets(raw.get("secrets")),
+        slots=bool(lanes.get("slots", True)),
+        max_slots=max(0, int(lanes.get("max_slots", 8))),
     )
