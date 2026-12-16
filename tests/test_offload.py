@@ -107,6 +107,16 @@ def test_needs_validation():
         Needs.from_dict({"arch": "ppc"})
 
 
+def test_image_implies_docker_and_is_validated():
+    n = Needs.from_dict({"image": "ghcr.io/acme/ci:3.12@sha256:" + "a" * 64})
+    assert n.docker is True
+    d = place(Needs.from_dict({"image": "python:3.12-slim"}), [view("nodock", docker=False), view("dock")])
+    assert d.host == "dock" and "Docker" in d.rejected["nodock"]
+    for bad in ("", "-v /:/host", "img; rm -rf /", 3):
+        with pytest.raises(ValueError, match="needs.image"):
+            Needs.from_dict({"image": bad})
+
+
 def test_env_file_matches_bootstrap():
     boot = (ROOT / "bootstrap.sh").read_text()
     heredoc = re.search(r"<<'EOF'\n(.*?)\nEOF\n", boot, re.S).group(1) + "\n"
@@ -356,3 +366,65 @@ def test_plugin_shim_on_a_worker(tmp_path, hostname, lane_bin, expect):
     assert res.returncode == 127 and expect in res.stderr
     if "worker" in expect:
         assert "can't find your fleet checkout" not in res.stderr
+
+
+FAKE_DOCKER = """#!/bin/sh
+echo "$@" > "$HOME/docker-args"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    run|--rm|--init) shift ;;
+    -v) case "$2" in *:/work) W="${2%:/work}" ;; *:/fleet:ro) B="${2%:/fleet:ro}" ;; esac; shift 2 ;;
+    -e) case "$2" in *=*) export "$2" ;; esac; shift 2 ;;
+    -w) shift 2 ;;
+    *) break ;;
+  esac
+done
+echo "image=$1" >> "$HOME/docker-args"; shift
+cd "$W" && FLEET_BRIEF="$B/BRIEF.md" exec "$@"
+"""
+
+
+@needs_tmux
+def test_container_lane_runs_the_command_in_the_image(worker, tmp_path, monkeypatch):
+    home = tmp_path / "hosts" / "w1"
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    (fake / "docker").write_text(FAKE_DOCKER)
+    (fake / "docker").chmod(0o755)
+    # Lanes run a login shell: zsh -l on macOS (reads ~/.zprofile after path_helper), bash -l where there's no zsh.
+    for profile in (".zprofile", ".bash_profile"):
+        (home / profile).write_text(f'export PATH="{fake}:$PATH"\n')
+    monkeypatch.delenv("ZDOTDIR", raising=False)
+    brief = tmp_path / "b.md"
+    brief.write_text("from the brief")
+    cfg = config.load()
+    job = {"title": "c", "repo": str(worker), "brief": str(brief), "needs": {"image": "python:3.12-slim"},
+           "command": "cp \"$FLEET_BRIEF\" out.txt && echo \"it's in $FLEET_WORKTREE\""}
+    lanes.dispatch(cfg, job, "w1", "test", "c1")
+    done = _wait(cfg, "c1", {"done", "failed"})
+    log = lanes.lane_log("c1")
+    assert done["state"] == "done", log
+    args = (home / "docker-args").read_text()
+    assert args.startswith("run --rm --init -v ") and ":/work -w /work -e FLEET_LANE -e FLEET_WORKTREE=/work" in args
+    assert ":/fleet:ro -e FLEET_BRIEF=/fleet/BRIEF.md python:3.12-slim sh -c" in args and "image=python:3.12-slim" in args
+    assert "it's in /work" in log
+    lanes.collect(cfg, "c1", clean=True)  # the runner committed what the container left in the mounted worktree
+    shown = subprocess.run(["git", "-C", str(worker), "show", "lane/c1:out.txt"], capture_output=True, text=True).stdout
+    assert shown == "from the brief"
+    assert lanes.get("c1")["command"] == job["command"]  # the lease keeps what you asked for
+
+
+def test_container_lane_wraps_the_agent_command_and_skips_worker_tools(tmp_path):
+    brief = tmp_path / "b.md"
+    brief.write_text("do it")
+    job_file = tmp_path / "job.toml"
+    job_file.write_text('brief = "b.md"\n[agent]\npermission_mode = "acceptEdits"\nallowed_tools = ["Edit"]\n'
+                        '[needs]\nimage = "ghcr.io/acme/agent:1"\n')
+    job = lanes.load_job(job_file)
+    cmd = lanes.lane_command(job)
+    assert job["command"].startswith("claude -p ")
+    assert cmd.splitlines()[-1].startswith("\"$@\" ghcr.io/acme/agent:1 sh -c ") and "claude -p" in cmd.splitlines()[-1]
+    needs = Needs.from_dict(job["needs"])
+    assert "claude" in needs.tools and needs.docker
+    d = place(needs, [view("noclaude", tools={"claude": False})])
+    assert d.host == "noclaude"  # the CLI is in the image, not on the worker

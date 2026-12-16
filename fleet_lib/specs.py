@@ -77,6 +77,7 @@ class Profile:
     pm: str = "brew"  # brew or macports
     warnings: list[str] = field(default_factory=list)
     manual: list[str] = field(default_factory=list)
+    setup: list[dict] = field(default_factory=list)  # per-repo .fleet/worker-setup.sh results (fleet_lib/worker_setup.py)
 
 
 def _int(v: str | None) -> int:
