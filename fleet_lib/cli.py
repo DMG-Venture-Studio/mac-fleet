@@ -535,11 +535,16 @@ def cmd_audit(args: argparse.Namespace) -> int:
           ("" if cached else " (run `fleet probe` for capacity)"))
     rows = [("VERDICT", "SCORE", "KIND", "EST", "WHAT", "FROM")]
     for c in r["candidates"]:
-        est = f"{c['est_min']:g}m" if c.get("est_min") is not None else "-"
+        est = "-" if c.get("est_min") is None else f"{'~' if c.get('est_guess') else ''}{c['est_min']:g}m"
         rows.append((c["verdict"], str(c["score"]), c["kind"], est, c["title"][:44], c["source"][:40]))
     if len(rows) > 1:
         print()
         _table(rows)
+        if any(c.get("est_guess") for c in r["candidates"]):
+            print("~ = guessed from GitHub Actions timings (a CI runner, not a fleet worker); fleet lanes replace it once one runs.")
+    if s.get("skipped_unexpanded"):
+        print(f"\nLeft out {s['skipped_unexpanded']} CI job(s) whose commands still hold ${{{{ ... }}}} values only GitHub "
+              "knows (see `skipped` in --json).")
     for c in r["candidates"]:
         if c["blockers"] and c["verdict"] != "no":
             print(f"\n{c['title']}:")

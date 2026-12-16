@@ -68,17 +68,25 @@ Run `fleet audit` in a repo. It reads the commands the repo already defines and 
 |---|---|
 | `package.json` scripts | `pnpm run test:e2e`, `pnpm run build` |
 | `pyproject.toml` / `tests/` | `uv run pytest -q`, `uv run ruff check .`, `uv run mypy .` |
-| `Makefile`, `justfile` | `make test`, `just bench` |
-| `.github/workflows/*.yml` | each job's `run:` steps, with service containers and secrets flagged |
+| `Makefile`, `justfile` | `make test`, `just bench` at the root; `make -C pipeline check` for check, test, lint and build targets in subfolders up to 4 levels down (skipping hidden, vendored and git-ignored folders) |
+| `.github/workflows/*.yml` | each job's `run:` steps in their `working-directory`, one candidate per matrix combination with `${{ matrix.* }}` filled in, service containers, secrets and `$GITHUB_OUTPUT`-style files flagged |
 | `Dockerfile` | `docker build` |
 | GitHub issues (`--issues`) | agent tasks that need a brief |
 
 Each candidate gets guessed needs (tools, Docker, RAM) and blockers:
 
 - **Not offloadable:** watch, serve and dev commands, interactive UIs, deploys.
-- **Needs work first:** GitHub secrets, CI actions with no local equivalent.
+- **Needs work first:** GitHub secrets, CI actions with no local equivalent, steps that write to files only a GitHub runner has.
 
-Durations come from earlier lanes, or from GitHub Actions medians when `gh` is set up. `fleet audit --write .fleet/jobs` writes a job file for each good candidate.
+A CI job whose command still holds a `${{ ... }}` after the matrix is filled in (`${{ github.sha }}`, a matrix built by an expression) can't run as written. It's left out and counted in `summary.skipped_unexpanded`, with the list under `skipped` in `--json`.
+
+Durations come from, in order of trust:
+
+1. this repo's earlier fleet lanes that ran the same command and finished,
+2. GitHub Actions timings for that job (or the median of its matrix legs), when `gh` is set up,
+3. the GitHub Actions median for the whole workflow.
+
+Each estimate names its source in `est_source`. The CI-derived ones are marked `est_guess: true` and shown as `~12m`, because a CI runner isn't a fleet worker and a workflow's median includes runs where the job was skipped. `fleet audit --write .fleet/jobs` writes a job file for each good candidate.
 
 The `fleet-audit` skill does the judgment part. It weighs the candidates against free capacity and what you're working on, then proposes a plan. Nothing runs until you approve it.
 
@@ -365,7 +373,7 @@ Yes. The contract is the CLI, which outputs JSON, plus an event stream.
 
 | Command | Output | Exit codes |
 |---|---|---|
-| `fleet audit --json` | candidates with needs, blockers, durations, verdicts | |
+| `fleet audit --json` | candidates with needs, blockers, durations (with `est_source`, `est_guess`), verdicts, and the CI jobs left out (`skipped`) | |
 | `fleet probe --json` | live state per machine | |
 | `fleet place job.toml --json` | `{host, reason, ranked, rejected}`; host is a name, `"local"` or `null` | 0 placed, 2 nothing fits |
 | `fleet run job.toml --json` | `{dispatched, lane}` | 0 started, 3 stay local, 2 nothing fits, 1 error |
