@@ -19,7 +19,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config, discover, lanes, logs, mesh, probe, remote
+from . import config, discover, lanes, logs, mesh, pins, probe, remote
+from . import worker_setup as ws
 
 SEVERITY = {"error": 0, "warn": 1, "info": 2}
 AUTH_RE = re.compile(
@@ -163,6 +164,15 @@ def check_hosts(cfg: config.Config, views: list[dict], since: float) -> list[Fin
                 add("info", "provisioning", w)
             for m in prof.get("manual", []):
                 add("info", "manual step", m)
+            for r in prof.get("setup", []):
+                if r.get("ok"):
+                    continue
+                if r.get("error"):
+                    add("warn", "worker setup", f"{r['repo']}: not run: {r['error']}", f"Fix that, then `fleet up --only {n}`")
+                else:
+                    last = (r.get("output") or [""])[-1][:160]
+                    add("warn", "worker setup", f"{r['repo']}'s {ws.SCRIPT} failed (exit {r.get('rc')})" + (f": {last}" if last else ""),
+                        f"Read {r.get('log')}, fix the script in {r['repo']}, commit it, then `fleet up --only {n}`")
         if "orbstack" in prof_casks and not v.get("docker"):
             add("warn", "docker", "OrbStack is installed but not running, so there's no Docker engine", "Open OrbStack once on that Mac")
         if (v.get("link") or {}).get("class") == "relay":
@@ -348,6 +358,76 @@ def check_agent_auth(cfg: config.Config, views: list[dict]) -> list[Finding]:
     return out
 
 
+def _pin_finding(repo: str, pin: pins.Pin, host: str, ctxs: list[str], seen: pins.Seen) -> Finding | None:
+    where = " and ".join(pins.CONTEXTS[c] for c in ctxs)
+    want = f"{pin.tool} {pins.describe(pin)} ({pin.source})"
+    script = f"{repo}'s {ws.SCRIPT}"
+    if not seen.path:
+        return Finding("warn", "pins", "version pins", f"{repo} pins {want}, but {where} there is no {pin.tool} on PATH",
+                       f"Install it from {script} (so `fleet up` keeps it pinned), into a folder ~/.zshenv puts on PATH", host)
+    ok = pins.satisfies(seen.version, pin)
+    if ok:
+        return None
+    if ok is None:
+        return Finding("info", "pins", "version pins", f"{repo} pins {want}; {where} {seen.path} says “{seen.version[:80]}”, "
+                       "which fleet can't compare", "", host)
+    ver = pins.parse_version(seen.version)
+    got = ".".join(map(str, ver)) if ver else seen.version
+    good = [p for p, v in seen.alts if pins.satisfies(v, pin)]
+    detail = f"{repo} pins {want}, but {where} {seen.path} ({got}) wins"
+    others = ", ".join(f"{p} ({'.'.join(map(str, pins.parse_version(v) or ())) or '?'})" for p, v in seen.alts)
+    if others:
+        detail += f"; also on PATH: {others}"
+    if good:
+        fix = (f"Put {os.path.dirname(good[0])} ahead of {os.path.dirname(seen.path)} on PATH in ~/.zshenv (SSH commands and lanes "
+               f"read it; they never read ~/.zshrc), or do that from {script}")
+    else:
+        fix = f"Install {pin.tool} {pins.describe(pin)} from {script}, into a folder that comes first on PATH in ~/.zshenv"
+    return Finding("warn", "pins", "version pins", detail, fix, host)
+
+
+def check_pins(cfg: config.Config, views: list[dict]) -> list[Finding]:
+    """Each configured repo's tool pins against what each worker's SSH and lane shells find first on PATH."""
+    out: list[Finding] = []
+    repo_pins: list[tuple[str, pins.Pin]] = []
+    for r in ws.configured(cfg):
+        if r.path is None:
+            continue
+        if not r.path.is_dir():
+            out.append(Finding("warn", "driver", "repo path", f"[repos.{r.name}] path {r.raw_path} doesn't exist on this Mac",
+                               "Fix the path in fleet.toml"))
+            continue
+        repo_pins += [(r.name, p) for p in pins.read_pins(r.path)]
+    hosts = [v["name"] for v in views if v.get("reachable")]
+    if not repo_pins or not hosts:
+        return out
+    tools = sorted({p.tool for _, p in repo_pins})
+    script = pins.probe_script(tools)
+
+    def ask(h: str) -> tuple[str, dict | None]:
+        try:
+            res = remote.run_script(h, script, timeout=45)
+        except (subprocess.TimeoutExpired, OSError):
+            return h, None
+        return h, pins.parse_probe(res.stdout.decode(errors="replace"))
+
+    for h, seen in remote.parallel(ask, hosts):
+        if seen is None:
+            continue
+        for repo, pin in repo_pins:
+            groups: dict[tuple[str, str], tuple[list[str], pins.Seen]] = {}
+            for ctx in pins.CONTEXTS:
+                sv = seen.get(ctx, {}).get(pin.tool)
+                if sv is None:
+                    continue
+                groups.setdefault((sv.path, sv.version), ([], sv))[0].append(ctx)
+            for ctxs, sv in groups.values():
+                f = _pin_finding(repo, pin, h, ctxs, sv)
+                if f:
+                    out.append(f)
+    return out
+
+
 def run(cfg: config.Config, hours: float = 24 * 7, fresh: bool = True, engines_check: bool = True) -> dict:
     since = time.time() - hours * 3600
     views = probe.probe_all(cfg) if fresh else (probe.cached(cfg, 10**9) or [])
@@ -355,6 +435,7 @@ def run(cfg: config.Config, hours: float = 24 * 7, fresh: bool = True, engines_c
     findings += check_agent_auth(cfg, views)
     if engines_check:
         findings += check_engines(cfg, views)
+    findings += check_pins(cfg, views)
     findings.sort(key=lambda f: (SEVERITY[f.severity], f.host or "", f.check))
     counts = {s: sum(f.severity == s for f in findings) for s in SEVERITY}
     report = {"ts": int(time.time()), "window_hours": hours, "counts": counts,

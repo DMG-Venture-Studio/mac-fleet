@@ -19,6 +19,7 @@ description: Diagnose mac-fleet problems from checks and locally collected logs,
    | `fleet.jsonl` | every fleet command: arguments, exit code, duration, error |
    | `probe.jsonl` | every probe; use it for trends like flapping, throttling or memory |
    | `up-*.log` | full provisioning output |
+   | `setup/<machine>/<repo>.log` | output of a repo's `.fleet/worker-setup.sh` on that machine, from the last `fleet up` |
    | `workers/<name>.txt` | latest worker snapshot (`--collect`) |
    | `notify.log`, `cmux.log`, `watch.log` | notifier and watcher output |
 
@@ -29,6 +30,8 @@ description: Diagnose mac-fleet problems from checks and locally collected logs,
    - `fleet collect <id>`: recover a finished lane's branch. Safe.
    - `fleet stop <id>`: stop a stuck lane. Interrupts work, so confirm.
    - `adapters/cmux/fleet-cmux doctor`, run from the fleet checkout: shows which cmux calls work on the user's version. Safe.
+
+   Version pin and worker setup findings are fixed in the repo's committed `.fleet/worker-setup.sh` (or `fleet.toml` for packages that need root), followed by `fleet up --only <name>`, not by editing the worker's shell files over SSH. Suggest the change to the repo's own session; don't edit another repo.
 
    Anything that needs hands on a worker (logging in an agent CLI, opening OrbStack, plugging in power, Tailscale login, Remote Login) goes to the user as a clear instruction.
 5. **Verify** by running `fleet doctor --json` again and showing what changed.
@@ -42,6 +45,8 @@ description: Diagnose mac-fleet problems from checks and locally collected logs,
 | Mac never chosen | On battery, Docker down, no free lanes, missing tool, or a relayed link for heavy jobs | `fleet place <job> --json` → `rejected` |
 | Mac unreachable | Asleep, Tailscale off, or Remote Login off | `tailscale status` on the driver |
 | cmux not updating | No watcher running, or cmux calls failing | the `watcher` and `cmux calls failing` findings |
+| Lane fails with the wrong tool version, or "uv/node not found" | The worker's SSH or lane shell finds a different binary than the repo pins (for example MacPorts' uv ahead of `~/.local/bin`, or a PATH fix only in `~/.zshrc`) | the `version pins` findings name the binary that wins in each shell and any matching copy further down PATH |
+| A repo's tools are missing on one worker | Its `.fleet/worker-setup.sh` failed or wasn't committed | the `worker setup` finding, `state/logs/setup/<machine>/<repo>.log` |
 | Containers "missing" or the wrong engine answers | Docker Desktop and OrbStack both running, or the context still on `desktop-linux` | the `two docker engines` and `docker context` findings; use the `fleet-orbstack` skill |
 
 ## Slow rather than broken

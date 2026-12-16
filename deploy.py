@@ -15,6 +15,7 @@ from pyinfra.facts.server import Command  # noqa: E402
 from pyinfra.operations import brew, files, python, server  # noqa: E402
 
 from fleet_lib import apps, config, mesh  # noqa: E402
+from fleet_lib import worker_setup as ws  # noqa: E402
 from fleet_lib import specs as sp  # noqa: E402
 
 cfg = config.load()
@@ -163,11 +164,40 @@ else:
     )
     server.shell(name="Include ~/.ssh/config.d in ~/.ssh/config", commands=[mesh.include_sh(home)])
 
+    # Per-repo setup: each [repos.<name>] with setup = true ships its committed .fleet/worker-setup.sh
+    # and runs it here as this user, with a clean env and the lanes' login shell. Never with sudo.
+    setups = []
+    for repo in ws.setup_repos(cfg):
+        try:
+            sha, text = ws.read_script(repo)
+        except ws.SetupError as e:
+            logger.warning(f"{name}: {e}")
+            p.setup.append({"repo": repo.name, "sha": "", "rc": None, "ok": False, "error": str(e), "output": []})
+            continue
+        d = ws.remote_dir(home, repo.name)
+        files.directory(name=f"~/.fleet/setup/{repo.name}", path=d, mode="700")
+        files.put(name=f"Setup script for {repo.name} @{sha[:7]}", src=StringIO(text), dest=f"{d}/worker-setup.sh", mode="700")
+        # Timeout enforced here on the driver (pyinfra's per-command timeout); a failure or timeout
+        # is recorded, not fatal, so the rest of this Mac's provisioning still runs.
+        op = server.shell(name=f"Worker setup for {repo.name}",
+                          commands=[ws.run_command(home, s.user or host.data.ssh_user, repo.name, name, sha)],
+                          _timeout=repo.setup_timeout, _ignore_errors=True)
+        setups.append((repo.name, sha, op, repo.setup_timeout))
+
     # Health, then record everything on the driver.
     health = server.shell(name="Health check", commands=[sp.HEALTH_SCRIPT])
 
     def record_state() -> None:
         h = sp.parse_kv(health.stdout)
+        for repo_name, sha, op, timeout in setups:
+            try:
+                out = op.stdout
+            except Exception:  # timed out: pyinfra keeps no output for the command
+                out = ""
+            rec = ws.record(repo_name, sha, out, name, timeout=timeout)
+            if not rec["ok"]:
+                logger.warning(f"{name}: " + ws.summary_lines(rec)[0] + f"; see {rec['log']}")
+            p.setup.append(rec)
         profile = sp.to_dict(p)
         if "orbstack" in p.casks and h.get("docker", "none") == "none":
             profile["manual"].append("Open OrbStack once on this Mac to finish its setup, then rerun `fleet up`.")

@@ -26,6 +26,7 @@ max_turns = 60                                    # --max-turns: works, but hidd
 ram_gb = 6                    # free memory the job needs
 tools = []                    # binaries that must exist on the worker; [agent] adds its cli
 docker = false
+# image = "python:3.12-slim"  # run the command inside this Docker image, worktree mounted at /work (implies docker = true)
 arch = "any"                  # any | x86_64 | arm64
 data = "light"                # heavy = never over a relayed (DERP) link
 est_min = 40                  # under local_below_min it stays on this machine

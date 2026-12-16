@@ -10,6 +10,7 @@ import re
 from dataclasses import asdict, dataclass, field
 
 LINK_POINTS = {"lan": 10, "direct": 5, "unknown": 3, "relay": 0}
+IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@+-]*$")
 
 
 @dataclass
@@ -22,6 +23,7 @@ class Needs:
     est_min: float | None = None
     interactive: bool = False
     repo: str | None = None  # repo name, used to prefer hosts that already have it
+    image: str | None = None  # run the lane command inside this Docker image; implies docker = true
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "Needs":
@@ -34,6 +36,10 @@ class Needs:
             raise ValueError(f"needs.arch must be any, x86_64 or arm64, not {n.arch!r}")
         if n.data not in ("light", "heavy"):
             raise ValueError(f"needs.data must be light or heavy, not {n.data!r}")
+        if n.image is not None:
+            if not isinstance(n.image, str) or not IMAGE_RE.match(n.image):
+                raise ValueError(f"needs.image must be a Docker image reference like python:3.12-slim, not {n.image!r}")
+            n.docker = True
         return n
 
 
@@ -118,7 +124,8 @@ def _reject(view: dict, needs: Needs, pending: int) -> str | None:
         return "on battery"
     if needs.docker and not view.get("docker"):
         return "OrbStack (Docker engine) isn't running"
-    missing = [t for t in needs.tools if not view.get("tools", {}).get(t)]
+    # In a container lane the tools come from the image, not the worker.
+    missing = [] if needs.image else [t for t in needs.tools if not view.get("tools", {}).get(t)]
     if missing:
         return f"missing {', '.join(missing)}"
     free_lanes = view.get("lanes_capacity", 0) - view.get("lanes_running", 0) - pending

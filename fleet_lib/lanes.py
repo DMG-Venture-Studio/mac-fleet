@@ -205,6 +205,22 @@ def hand_off(repo: str, name: str, host: str, sha: str, ref: str) -> None:
         raise LaneError(f"hand-off to {host}: {err or f'exit {res.returncode}'}")
 
 
+def container_command(command: str, image: str) -> str:
+    """cmd.sh for a lane that runs inside a Docker image: the worktree is mounted at /work, the brief read-only."""
+    from .place import IMAGE_RE
+    if not IMAGE_RE.match(image):
+        raise LaneError(f"bad image reference {image!r}")
+    q = shlex.quote
+    return "\n".join([
+        f"# fleet: runs inside {image}. Your command: {command.splitlines()[0][:200] if command.strip() else ''}",
+        'set -- docker run --rm --init -v "$FLEET_WORKTREE:/work" -w /work -e FLEET_LANE -e FLEET_WORKTREE=/work',
+        'if [ -n "${FLEET_BRIEF:-}" ]; then',
+        '  set -- "$@" -v "$(dirname "$FLEET_BRIEF"):/fleet:ro" -e FLEET_BRIEF=/fleet/BRIEF.md',
+        "fi",
+        f'"$@" {q(image)} sh -c {q(command.rstrip())}',
+    ])
+
+
 def _payload(command: str, brief: str | None) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
@@ -227,6 +243,11 @@ def _check(res: subprocess.CompletedProcess, what: str) -> str:
 
 # ---------- operations ----------
 
+def lane_command(job: dict) -> str:
+    image = (job.get("needs") or {}).get("image")
+    return container_command(job["command"], image) if image else job["command"]
+
+
 def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id: str | None = None) -> dict:
     if os.environ.get("FLEET_LANE"):
         raise LaneError("this is already a lane; lanes don't start lanes (hand the work back to the driver instead)")
@@ -246,7 +267,7 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
     hand_off(repo, name, host, sha, f"refs/fleet/base/{lane_id}")
     _check(
         remote.run(host, [config.LANE_BIN, "start", lane_id, name, f"refs/fleet/base/{lane_id}", branch],
-                   stdin=_payload(job["command"], job.get("brief"))),
+                   stdin=_payload(lane_command(job), job.get("brief"))),
         f"{host}: start lane",
     )
     now = time.time()

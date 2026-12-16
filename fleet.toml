@@ -55,10 +55,13 @@ agents = ["claude", "codex", "aider", "gemini", "opencode", "cursor-agent"]
 # When true, the background watcher starts approved queue items as lanes free up.
 auto_drain = false
 
-# Per-repo limits for `fleet drain`, keyed by repo folder name.
+# Per-repo settings, keyed by repo folder name.
 # [repos.web-app]
-# max_lanes = 6     # never more than this many lanes at once for this repo
-# priority = 2      # higher goes first when lanes are scarce (default 1)
+# max_lanes = 6            # `fleet drain`: never more than this many lanes at once for this repo
+# priority = 2             # `fleet drain`: higher goes first when lanes are scarce (default 1)
+# path = "~/Dev/web-app"   # where the repo is on this Mac; `fleet doctor` checks workers against its tool pins
+# setup = true             # `fleet up` runs the repo's committed .fleet/worker-setup.sh on every worker
+# setup_timeout = 600      # seconds `fleet up` waits for that script on each worker (default 600)
 
 [macports]
 # Homebrew name = MacPorts name, where they differ. The base packages share names.

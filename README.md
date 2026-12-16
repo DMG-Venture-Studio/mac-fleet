@@ -182,6 +182,63 @@ priority = 2
 
 **Why not let sessions coordinate in conversation?** Each agent session only sees itself, and the conversation is gone when it ends. The board is on disk on the main Mac, so every session reads the same state. That includes which repos have live agent sessions on the main Mac right now: `fleet board` finds running `claude`, `codex`, `aider` and similar processes and maps each to its git repo.
 
+## How do I get a worker ready for a repo without sitting at it?
+
+Each repo says what its workers need, and `fleet up` does it on every worker over SSH. Nobody logs in to a worker to install a toolchain or fix its PATH.
+
+**1. Commit a setup script in the repo** at `.fleet/worker-setup.sh`:
+
+```sh
+#!/bin/sh
+set -eu
+# Pinned uv, installed per user, so it doesn't depend on MacPorts' version.
+want=0.12.0
+[ "$(uv --version 2>/dev/null | cut -d' ' -f2)" = "$want" ] || \
+  curl -LsSf "https://astral.sh/uv/$want/install.sh" | env UV_NO_MODIFY_PATH=1 sh
+```
+
+**2. Point `fleet.toml` at the repo:**
+
+```toml
+[repos.prove-land]
+path = "~/Dev/prove-land"   # where it is on the driver
+setup = true
+# setup_timeout = 600       # seconds to wait for the script on each worker (default 600)
+```
+
+`fleet up --plan` lists each repo's script and the commit it comes from. `fleet up` copies the script to every worker and runs it there. The report shows `setup <repo> @<sha>: ok` under each machine, or the failure with the script's last lines. The full output is saved in `state/logs/setup/<machine>/<repo>.log`, and `fleet doctor` keeps showing a failed setup until a later `fleet up` succeeds.
+
+The contract for the script:
+
+| | |
+|---|---|
+| What ships | the script as committed at `HEAD` (`git show HEAD:.fleet/worker-setup.sh`). Uncommitted edits never ship. |
+| Who runs it | the worker's normal SSH user, never root. fleet refuses a script that calls `sudo`. |
+| Environment | cleared, then the same login shell lanes use (`zsh -l`, which reads `~/.zshenv` and `~/.zprofile`). stdin is closed, so nothing can prompt. |
+| Variables | `FLEET_REPO` (the repo name), `FLEET_MACHINE` (the worker's short name), `FLEET_REPO_SHA` (the commit the script came from), `FLEET_SETUP_DIR` (`~/.fleet/setup/<repo>`, its working directory, kept between runs), `FLEET_REPO_GIT` (the worker's copy of the repo, `~/.fleet/repos/<repo>.git`, present once a lane has run there) |
+| When | on every `fleet up`, so it must be idempotent: check, then change only what's missing. |
+| How long | `setup_timeout` seconds (default 600), enforced on the driver through the SSH call, so the worker needs no `timeout` command. A script that runs out of time is reported as failed, and the rest of `fleet up` carries on. |
+| Root | packages that need root (GDAL, Postgres) go in `fleet.toml` under `[base]`, `[roles.*]` or `[machines]`, which `fleet up` installs and asks for the password once, from the driver. |
+
+A setup script installs tools. It doesn't need to clone the repo: every lane gets a fresh worktree of your last commit.
+
+**3. `fleet doctor` checks the pins.** For each repo with a `path`, it reads the versions the repo pins: `[tool.uv] required-version` in `pyproject.toml`, `.tool-versions`, `.nvmrc`, `.node-version` and `engines.node` in `package.json`. Then it asks every worker which binary wins and what version it reports, in two shells: the one plain `ssh <mac> <command>` gets, and the one lanes get. Neither reads `~/.zshrc`. A mismatch is a warning that names the binary that wins and any matching copy further down `PATH`:
+
+```
+WARN  version pins [i9b]: prove-land pins uv ==0.12.0 (pyproject.toml [tool.uv] required-version), but over SSH
+      /opt/local/bin/uv (0.13.10) wins; also on PATH: /Users/me/.local/bin/uv (0.12.0)
+      fix: Put /Users/me/.local/bin ahead of /opt/local/bin on PATH in ~/.zshenv ...
+```
+
+**Or skip the worker's toolchain altogether.** A job can run inside a Docker image:
+
+```toml
+[needs]
+image = "ghcr.io/acme/ci:2026-12"   # implies docker = true
+```
+
+The lane runs the command with `sh -c` inside that image. That's the job's `command`, or the `claude -p ...` command fleet builds from `[agent]`, so the image must contain the agent CLI for agent jobs. The job's `tools` are then looked for in the image, not on the worker. The worktree is mounted at `/work`, which is the working directory and `$FLEET_WORKTREE`, and the brief is at `/fleet/BRIEF.md`. Whatever the command leaves in `/work` is committed to the lane's branch as usual. The worker needs only OrbStack, and placement only picks Macs where it's running. The image must run on the worker's architecture: Intel workers need `linux/amd64` images, so use multi-arch images or set `arch`.
+
 ## Is there a live view?
 
 `fleet top` is an interactive, auto-refreshing board in your terminal:
@@ -273,6 +330,7 @@ Everything doctor reads is stored on the driver under `state/logs/`:
 | `fleet.jsonl` | every command: arguments, exit code, duration, error |
 | `probe.jsonl` | every probe, for trends like flapping, throttling or memory |
 | `up-*.log` | full provisioning output |
+| `setup/<machine>/<repo>.log` | output of each repo's `.fleet/worker-setup.sh` from the last `fleet up` |
 | `workers/<name>.txt` | worker snapshots: lanes, tmux, disk, power, tools, failed-lane tails |
 | `notify.log`, `cmux.log`, `watch.log` | notifier and watcher output |
 
@@ -285,6 +343,8 @@ It catches, among other things:
 - thermal throttling, OrbStack not running, low disk, and Macs on battery
 - Docker Desktop and OrbStack running at the same time, or a docker context still pointing at Docker Desktop
 - stuck or lost lanes and failing notifiers
+- a repo's pinned tool versions (uv, Node and others) that a worker's SSH or lane shell doesn't match, naming the binary that wins
+- a repo's `.fleet/worker-setup.sh` that failed or wasn't committed
 
 ## How does mac-fleet compare to other options?
 
@@ -371,7 +431,7 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 - **Package managers:** MacPorts on Intel (macOS 13 to 26) and Homebrew on Apple Silicon, chosen per Mac. Set `package_manager` in `fleet.toml` to use one everywhere or to override a single machine.
 - **Docker engine:** wherever mac-fleet says Docker, it means the Docker engine, and that engine is [OrbStack](https://orbstack.dev). `fleet up` installs OrbStack on workers, a job's `docker = true` means "only Macs where OrbStack is running", and remote contexts talk to each worker's OrbStack.
 - **OrbStack license:** OrbStack is [free for personal use and $8 per user per month for business, commercial or freelance use](https://docs.orbstack.dev/faq), with one license per person across their Macs. If that doesn't fit, remove `orbstack` from the roles in `fleet.toml` and install another engine yourself. Placement only needs a working `docker` socket.
-- **Tests:** the suite (`uv run --group dev pytest`) drives the real lane runner end to end against simulated workers: done, failed, stopped, lost and collected, and `fleet run --wait` with each of its exit codes. It also covers fair drain across two repos, auto-drain, the board, insights from synthetic logs, placement, audit, doctor, the Docker Desktop to OrbStack migration against fake `docker` and `orb` commands, MacPorts provisioning and checksum-verified app installs against fake `port`, `curl` and `hdiutil` commands, the cmux adapter against a fake cmux, and the plugin layout. The plugin and marketplace pass `claude plugin validate`.
+- **Tests:** the suite (`uv run --group dev pytest`) drives the real lane runner end to end against simulated workers: done, failed, stopped, lost and collected, and `fleet run --wait` with each of its exit codes. It also covers fair drain across two repos, auto-drain, the board, insights from synthetic logs, placement, audit, doctor, the Docker Desktop to OrbStack migration against fake `docker` and `orb` commands, MacPorts provisioning and checksum-verified app installs against fake `port`, `curl` and `hdiutil` commands, per-repo worker setup scripts, version pin checks in both worker shells, container lanes against a fake `docker`, the cmux adapter against a fake cmux, and the plugin layout. The plugin and marketplace pass `claude plugin validate`.
 - **Not yet covered:** broad testing on real hardware, including a real MacPorts install on an Intel Mac. The cmux adapter is built from cmux's documentation, so check it with its `doctor` command. Reports from real fleets are welcome.
 
 ## Security
@@ -381,6 +441,7 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 - On MacPorts Macs, app downloads are checked against the SHA-256 in their Homebrew cask (or the one you pin) before anything is copied. `bootstrap.sh` installs the MacPorts package only after it passes Gatekeeper.
 - Every fleet Mac trusts every other fleet Mac over SSH. `fleet rm <name>` followed by `fleet up` revokes a machine.
 - Lane commands run as your user on the worker, with whatever that machine's agent CLI is allowed to do.
+- A repo's `.fleet/worker-setup.sh` runs as your user on every worker, with no sudo and no terminal. Only what's committed at `HEAD` ships, so review it like any other code in the repo.
 
 ## Project layout
 
@@ -388,7 +449,8 @@ Not yet. Provisioning is macOS-specific, though the lane runner is portable bash
 bootstrap.sh            run once on each worker Mac
 fleet                   CLI entry point (uv)
 fleet.toml              packages, roles, lanes, offload thresholds, notifiers
-fleet_lib/              init, roles, audit, probe, place, lanes, queue, drain, board, top, insights, engines, doctor, logs, events
+fleet_lib/              init, roles, audit, probe, place, lanes, queue, drain, board, top, insights, engines,
+                        doctor, worker_setup, pins, logs, events
 inventory.py, deploy.py pyinfra provisioning
 worker/lane             lane runner installed on workers (bash 3.2)
 adapters/cmux/          cmux notifier

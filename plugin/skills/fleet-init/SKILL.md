@@ -40,6 +40,25 @@ On an Intel Mac, bootstrap installs MacPorts and the base ports rather than Home
 
 Run `fleet up --only <name>` to provision one machine, or `fleet up --dry` to preview changes.
 
+## 3b. Get workers ready for a repo
+
+A worker should never need someone at its keyboard to get a repo's toolchain. If a repo needs pinned tools on the workers (a uv or Node version, a cache, a clone of a sibling repo), set it up through fleet, not by hand on the worker:
+
+1. The repo commits `.fleet/worker-setup.sh`. That repo's own session writes it; don't add it to a repo you weren't asked to change. It must be idempotent and must not use sudo. It runs with a clean environment in the login shell lanes use, with `FLEET_REPO`, `FLEET_MACHINE`, `FLEET_REPO_SHA`, `FLEET_SETUP_DIR` and `FLEET_REPO_GIT` set and stdin closed.
+2. With the user's go-ahead, add the repo to `fleet.toml` in the fleet checkout:
+   ```toml
+   [repos.<name>]
+   path = "~/Dev/<name>"   # where the repo is on this Mac
+   setup = true
+   # setup_timeout = 600   # seconds per worker, default 600
+   ```
+3. `fleet up --plan` lists each repo's script and the commit it comes from. Only what's committed at HEAD ships.
+4. After `fleet up`, each machine's report shows `setup <repo> @<sha>: ok` or the failure with the script's last lines. Full output is in `state/logs/setup/<machine>/<repo>.log`.
+
+Packages that need root (GDAL, Postgres) go in `fleet.toml` under `[base]`, `[roles.*]` or `[machines]`, never in the script; fleet refuses a script that calls sudo. `fleet doctor` then compares the repo's pins with what each worker's SSH and lane shells actually find on PATH.
+
+If the job would rather not depend on the worker's tools at all, its job file can set `[needs] image = "..."` so the lane runs inside that Docker image.
+
 ## 4. Verify
 
 Run `fleet doctor --json` and walk through the findings with the `fleet-doctor` skill. Setup is done when there are no `error` findings and every worker shows reachable.
@@ -57,5 +76,6 @@ Confirm first, then run `fleet rm <name>` followed by `fleet up`. The second run
 ## Don't
 
 - Don't run `bootstrap.sh` over SSH. It needs the local user at the keyboard.
+- Don't fix a worker's PATH or tools by hand in an SSH session. Put the fix in the repo's `.fleet/worker-setup.sh` or in `fleet.toml`, then `fleet up`, so the next worker gets it too.
 - Don't run `fleet up` or `fleet rm` without the user's go-ahead.
 - Don't read, copy or print anything in `state/keys/`.

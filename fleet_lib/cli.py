@@ -17,6 +17,7 @@ from . import board as board_mod
 from . import config, discover, doctor, drain, engines, events, insights, lanes, logs, mesh, probe, queue, wait
 from . import init as init_mod
 from . import roles as roles_mod
+from . import worker_setup as ws
 from .config import ADMIN_KEY, HOSTS, KEYS, RETIRED, ROOT, STATE, TARGETS
 from .place import Needs, place
 
@@ -148,10 +149,28 @@ def print_table() -> None:
     for h in hosts:
         p = h.get("profile") or {}
         items = ([h["error"]] if h.get("error") else []) + p.get("warnings", []) + p.get("manual", [])
-        if items:
+        setup = [ws.summary_lines(r) for r in p.get("setup", [])]
+        if items or setup:
             print(f"\n{h['name']}:")
             for i in items:
                 print(f"  - {i}")
+            for lines in setup:
+                print(f"  - {lines[0]}")
+                for x in lines[1:]:
+                    print(f"  {x}")
+
+
+def _setup_plan(cfg: config.Config) -> None:
+    """Print which repos' .fleet/worker-setup.sh `fleet up` will run on each worker."""
+    repos = ws.setup_repos(cfg)
+    if repos:
+        print("\nWorker setup (each repo's committed .fleet/worker-setup.sh, run on every worker):")
+    for r in repos:
+        try:
+            sha, _ = ws.read_script(r)
+            print(f"  {r.name:<16} @{sha[:7]}  from {r.raw_path}")
+        except ws.SetupError as e:
+            print(f"  {r.name:<16} skipped: {e}")
 
 
 def cmd_up(args: argparse.Namespace) -> int:
@@ -184,6 +203,7 @@ def cmd_up(args: argparse.Namespace) -> int:
 
     targets = [{"name": p.name, "hostname": p.hostname, "ip": p.ip, "user": known[p.name]["user"]} for p in online]
     TARGETS.write_text(json.dumps(targets, indent=2) + "\n")
+    _setup_plan(cfg)
     if args.plan:
         print(f"\nPlan: provision {', '.join(t['name'] for t in targets)}. Wrote {TARGETS}.")
         return 0

@@ -48,6 +48,7 @@ max_turns = 60
 ram_gb = 6            # free memory required on the worker
 tools = []            # binaries that must exist there; [agent] adds claude, otherwise list the command's binary
 docker = false        # true if the job needs a running Docker engine
+# image = "python:3.12-slim"  # run the command inside this image (implies docker = true); then tools are the image's, not the worker's
 arch = "any"          # any | x86_64 | arm64
 data = "light"        # heavy = big transfers; never placed on a relayed link
 est_min = 40          # under the configured threshold (3 min default), placement says stay local
@@ -56,7 +57,7 @@ interactive = false   # true always stays local
 
 **Agent work on a worker is always a headless lane.** Workers don't host interactive sessions: never ask the user to open a session on a worker, and never relay requests to one. Put the agent's permissions in `[agent]` so they're reviewed and committed with the job. With `[agent]` and no `command`, fleet runs `claude -p "$(cat "$FLEET_BRIEF")"` with `--permission-mode`, `--allowedTools`, `--disallowedTools`, `--max-turns`, `--max-budget-usd` and `--model` from the table. Allow only the tools the job needs. fleet refuses `bypassPermissions` and `--dangerously-skip-permissions` unless the job sets `allow_bypass = true` under `[agent]`; add that only if the user asks.
 
-For anything else, drop `[agent]` and set `command`. It runs in a login shell inside the lane's worktree, with `$FLEET_LANE` (the ID), `$FLEET_WORKTREE` and `$FLEET_BRIEF` set. It can be any CLI, such as `codex exec ...`, `uv run pytest -x` or `make build`.
+For anything else, drop `[agent]` and set `command`. It runs in a login shell inside the lane's worktree, with `$FLEET_LANE` (the ID), `$FLEET_WORKTREE` and `$FLEET_BRIEF` set. It can be any CLI, such as `codex exec ...`, `uv run pytest -x` or `make build`. With `[needs] image`, the command (yours, or the one `[agent]` builds) runs as `sh -c` inside that image instead, with the worktree mounted at `/work` (the working directory and `$FLEET_WORKTREE`) and the brief at `/fleet/BRIEF.md`; the worker needs only OrbStack, and the image must run on its architecture (and contain the agent CLI, for `[agent]` jobs).
 
 The agent CLI must already be signed in on the worker; `fleet doctor` checks that over SSH and says how to sign in from the driver. If a lane fails at once with an auth error, use the `fleet-doctor` skill.
 
