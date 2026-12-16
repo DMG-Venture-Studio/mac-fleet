@@ -43,6 +43,15 @@ def test_plugin_cli_is_symlinks_into_this_repo():
     assert os.access(cli_dir / "fleet", os.X_OK)
 
 
+def test_plugin_does_not_ship_vendored_contributor_guides():
+    """vendor/ (better-cli) is contributor tooling: no link in plugin/ may reach it, so plugin users don't get it."""
+    vendor = ROOT / "vendor"
+    for p in PLUGIN.rglob("*"):
+        if p.is_symlink():
+            target = p.resolve()
+            assert target != vendor and vendor not in target.parents, p
+
+
 def test_a_dereferenced_copy_runs_without_a_checkout(tmp_path):
     """What the plugin cache holds: plugin/ with every link replaced by its target. It runs from there,
     keeps nothing in its own folder, and creates the per-user fleet.toml on first run."""

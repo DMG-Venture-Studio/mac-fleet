@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **`fleet update` fixes from the first real run.** The token prompt failed when a pasted token arrived wrapped across lines or wrapped in bracketed-paste markers, and gave no second try. It now reads the paste visibly (the token is already on screen), joins wrapped lines, strips paste markers and escape codes, checks for `sk-ant-`, and allows 3 tries. The lock-screen step gives up to 3 tries after a wrong password, then points at System Settings > Lock Screen.
+- **Contributors: `vendor/better-cli/`.** [better-cli](https://github.com/yogin16/better-cli) (Apache-2.0, commit `11bde57`), a guide to CLIs that work for humans and agents, is vendored unmodified for anyone changing fleet's CLI; the README points at it. `NOTICE` carries the attribution and `vendor/better-cli/VENDORED.md` says how to refresh it. It isn't part of the plugin.
 
 ## 0.8.0 (2026-12-16)
 

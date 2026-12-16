@@ -61,6 +61,8 @@ cd ~/code/mac-fleet && ./fleet init --link
 ```
 `./fleet` records where the checkout is, and the plugin's `fleet` then runs the checkout's code instead of its own copy. It uses the same per-user home.
 
+**Changing fleet's CLI** (a command, flag, exit code, `--json` field or message that sessions read): follow [vendor/better-cli/SKILL.md](vendor/better-cli/SKILL.md), a vendored guide to CLIs for humans and agents. Keep existing `--json` fields and exit codes as they are; the skills and the SessionStart hook depend on them.
+
 **Upgrading from a checkout-only setup.** Older versions kept `state/` and `fleet.toml` in the checkout. Until you move them, a checkout that still has `state/` keeps using it (fleet says so once, and `fleet doctor` notes it). To move them:
 ```sh
 fleet migrate-home --dry-run   # what would move where
@@ -737,8 +739,11 @@ plugin/                 Claude Code plugin: seven skills (with their scripts), a
 examples/               job.toml ([agent] lane) + brief.md; agents.toml (a repo's agent policy);
                         warm-slots/ (lane hooks and a path-hashed compose stack)
 llms.txt                short overview for AI tools
+vendor/better-cli/      contributor guide for CLI changes (Apache-2.0, not shipped in the plugin)
 ```
 
 ## License and maintainers
 
 MIT. Built and maintained by [DMG Studio](https://github.com/DMG-Venture-Studio), an agent-native venture studio. Issues and pull requests are welcome. See [CHANGELOG.md](CHANGELOG.md) for what changed.
+
+`vendor/better-cli/` is [better-cli](https://github.com/yogin16/better-cli) by yogin, Apache-2.0, copied unmodified for contributors (see [NOTICE](NOTICE) and [VENDORED.md](vendor/better-cli/VENDORED.md)). It isn't part of the plugin.
