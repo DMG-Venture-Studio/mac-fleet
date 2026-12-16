@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (2026-12-16)
 
 - **Plugin-only install (#20).** The Claude Code plugin now carries the `fleet` CLI, so `/plugin install fleet@mac-fleet` is all a driver needs (plus uv); no clone of mac-fleet and no `FLEET_HOME`. `plugin/cli/` holds relative links to the CLI's files, which Claude Code replaces with the files when it copies the plugin into its cache. The plugin's copy keeps its virtualenv in `~/.cache/fleet` and uses the shipped `uv.lock` as is (`uv run --frozen`), so nothing is written into the plugin cache. Its `bin/fleet` runs, in order: a checkout named by `FLEET_HOME`, a checkout recorded by `./fleet` (contributors), nothing on a worker Mac (workers never drive), else the bundled CLI.
 - **Per-user home.** Config and state moved out of the checkout: `${XDG_CONFIG_HOME:-~/.config}/fleet/fleet.toml` (copied from the shipped defaults on first run) and `${XDG_DATA_HOME:-~/.local/share}/fleet/state`, or `$FLEET_HOME/fleet.toml` and `$FLEET_HOME/state`. `FLEET_STATE` and `FLEET_CONFIG` still override one at a time. A checkout that still has its own `state/` keeps using it until the per-user state exists, says once how to migrate, and `fleet doctor` notes it. `fleet init --json` reports the paths under `home`.

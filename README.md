@@ -2,7 +2,7 @@
 
 **mac-fleet is an open-source command-line tool and Claude Code plugin that turns spare Macs into a build and agent farm.** It provisions each Mac over Tailscale, finds work in your repo worth offloading, picks the Mac with room for each job, runs the job in a git worktree there, and brings the result back as a branch you review.
 
-*Last updated: December 15, 2026 · v0.6.0 · MIT license · maintained by [DMG Studio](https://github.com/DMG-Venture-Studio)*
+*Last updated: December 16, 2026 · v0.7.0 · MIT license · maintained by [DMG Studio](https://github.com/DMG-Venture-Studio)*
 
 ```sh
 fleet init                      # check this Mac
