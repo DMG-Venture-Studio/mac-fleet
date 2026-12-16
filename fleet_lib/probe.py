@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -143,12 +144,20 @@ def _tailscale() -> str | None:
     return shutil.which("tailscale") or (discover.APP_CLI if Path(discover.APP_CLI).exists() else None)
 
 
-def link(ip: str) -> dict:
+# Placement before `fleet exec` / `run --wait` probes with these: a worker that's off, or a driver
+# with no network, costs a few seconds, not a minute. A dead SSH ControlMaster can't hang it either:
+# the whole SSH call is bounded, not just the connect.
+FAST = {"connect": 3, "script": 5, "ping": 1}
+FULL = {"connect": 6, "script": 15, "ping": 3}
+
+
+def link(ip: str, ping_s: int = 3) -> dict:
     exe = _tailscale()
     if not exe or remote._local():
         return {"class": "unknown", "ms": None}
     try:
-        out = subprocess.run([exe, "ping", "-c", "1", "--timeout", "3s", ip], capture_output=True, text=True, timeout=8)
+        out = subprocess.run([exe, "ping", "-c", "1", "--timeout", f"{ping_s}s", ip], capture_output=True, text=True,
+                             timeout=ping_s + 2)
         return classify_ping(out.stdout + out.stderr)
     except (subprocess.TimeoutExpired, OSError):
         return {"class": "unknown", "ms": None}
@@ -163,14 +172,15 @@ def _capacity(name: str) -> tuple[int, str | None]:
     return int(prof.get("lanes", 0)), prof.get("role")
 
 
-def probe_host(name: str, cfg: config.Config, secrets: list[str] | None = None) -> dict:
+def probe_host(name: str, cfg: config.Config, secrets: list[str] | None = None, fast: bool = False) -> dict:
+    t = FAST if fast else FULL
     known = mesh.load_known().get(name, {})
     view: dict = {"name": name, "hostname": known.get("hostname"), "ip": known.get("ip")}
     cap, role = _capacity(name)
     view.update(lanes_capacity=cap, role=role, provisioned=role is not None)
     script = PROBE_SCRIPT.replace("__TOOLS__", " ".join(cfg.tools) or "true") + secrets_script(cfg, secrets or [])
     try:
-        res = remote.run_script(name, script, timeout=15)
+        res = remote.run_script(name, script, timeout=t["script"], connect_timeout=t["connect"])
         ok = res.returncode == 0
     except (subprocess.TimeoutExpired, OSError):
         ok, res = False, None
@@ -179,18 +189,21 @@ def probe_host(name: str, cfg: config.Config, secrets: list[str] | None = None) 
         view.update(reachable=False, error=err, ts=int(time.time()))
         return view
     view.update(reachable=True, **parse_probe(res.stdout.decode(errors="replace"), cfg.tools, cfg))
-    view["link"] = link(view["ip"]) if view.get("ip") else {"class": "unknown", "ms": None}
+    view["link"] = link(view["ip"], t["ping"]) if view.get("ip") else {"class": "unknown", "ms": None}
     return view
 
 
-def probe_all(cfg: config.Config, names: list[str] | None = None, secrets: list[str] | None = None) -> list[dict]:
+def probe_all(cfg: config.Config, names: list[str] | None = None, secrets: list[str] | None = None,
+              fast: bool = False) -> list[dict]:
     from . import local, queue  # local imports keep probe usable on its own
     names = names or sorted(mesh.load_known())
     wanted = secret_names(cfg, secrets)
-    views = remote.parallel(lambda n: probe_host(n, cfg, wanted), names)
+    views = remote.parallel(lambda n: probe_host(n, cfg, wanted, fast), names, workers=16)
     driver = local.probe_driver(cfg)
     config.PROBE.parent.mkdir(parents=True, exist_ok=True)
-    config.PROBE.write_text(json.dumps({"ts": int(time.time()), "hosts": views, "driver": driver}, indent=2) + "\n")
+    tmp = config.PROBE.with_name(f".probe.{os.getpid()}.tmp")  # parallel `fleet exec`s may probe at once
+    tmp.write_text(json.dumps({"ts": int(time.time()), "hosts": views, "driver": driver}, indent=2) + "\n")
+    tmp.replace(config.PROBE)
     logs.probe(views, driver, queue.waiting_by_repo())
     return views
 
@@ -205,6 +218,26 @@ def cached_driver() -> dict | None:
     if not config.PROBE.exists():
         return None
     return json.loads(config.PROBE.read_text()).get("driver")
+
+
+def mark_unreachable(name: str, error: str) -> None:
+    """A hand-off just failed to reach `name`: say so in the cached probe, so the next placement
+    doesn't pick it again and wait out another SSH timeout."""
+    if not config.PROBE.exists():
+        return
+    try:
+        data = json.loads(config.PROBE.read_text())
+    except ValueError:
+        return
+    hit = False
+    for v in data.get("hosts", []):
+        if v.get("name") == name and v.get("reachable"):
+            v.update(reachable=False, error=error[:200])
+            hit = True
+    if hit:
+        tmp = config.PROBE.with_name(f".probe.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        tmp.replace(config.PROBE)
 
 
 def cached(cfg: config.Config, max_age: int | None = None) -> list[dict] | None:

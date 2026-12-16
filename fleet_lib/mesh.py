@@ -16,6 +16,8 @@ from pathlib import Path
 from .config import ADMIN_KEY, KEYS, KNOWN, RETIRED
 
 INCLUDE = "Include ~/.ssh/config.d/*"
+CONTROL_PATH = "~/.ssh/fleet-%C"
+SOCKET_MAX = 104  # sun_path on macOS, NUL included
 HEADER = "# Managed by fleet. Regenerated on every `fleet up`; edits here are overwritten.\n"
 
 
@@ -63,7 +65,13 @@ def host_block(name: str, hostname: str, ip: str, user: str, identity: str) -> s
         f"  IdentityFile {identity}\n"
         "  IdentitiesOnly yes\n"
         "  StrictHostKeyChecking accept-new\n"
-        "  ServerAliveInterval 30\n"
+        "  ServerAliveInterval 15\n"
+        "  ServerAliveCountMax 2\n"
+        # One TCP+auth handshake per worker, reused by every fleet call for 10 minutes. %C is a 40-char
+        # hash, so the socket path stays well under the 104-byte limit for unix sockets on macOS.
+        "  ControlMaster auto\n"
+        f"  ControlPath {CONTROL_PATH}\n"
+        "  ControlPersist 10m\n"
     )
 
 

@@ -11,7 +11,7 @@ When the session start said `fleet ready` (or `fleet stale`) and you are about t
 
 1. **Audit, quickly.** `fleet audit --json --no-gh` (seconds) names the repo's real suites and targets with estimates. Skip it if you already know the command.
 2. **Plan, silently.** Pick what goes out: over the threshold from the session start (3 min by default), headless, finishes by itself. Split splittable suites into at most the free lanes (`fleet status --brief`). Keep the rest local. Don't present a table or wait for approval.
-3. **Run** with the `fleet-offload` skill: preflight, then `fleet exec --local-ok` per job, in parallel.
+3. **Run** with the `fleet-offload` skill: preflight, then `fleet exec` per job, in parallel.
 4. **On any fleet failure,** run that work locally and carry on. Never stop to ask the user to fix the fleet; mention it once at the end.
 
 Everything below (proposing to the shared queue, agent tasks, work that comes back as branches) changes what other sessions see or spends agent time, so it still waits for the user.

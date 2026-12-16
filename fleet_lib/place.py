@@ -18,6 +18,7 @@ IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@+-]*$")
 @dataclass
 class Needs:
     ram_gb: float = 0
+    cpus: int = 1  # CPU threads the job uses; placement counts them against the worker's hw threads
     arch: str = "any"  # any | x86_64 | arm64
     docker: bool = False
     tools: list[str] = field(default_factory=list)
@@ -37,6 +38,8 @@ class Needs:
         n = cls(**known)
         if n.arch not in ("any", "x86_64", "arm64"):
             raise ValueError(f"needs.arch must be any, x86_64 or arm64, not {n.arch!r}")
+        if isinstance(n.cpus, bool) or not isinstance(n.cpus, int) or n.cpus < 1:
+            raise ValueError(f"needs.cpus must be a whole number of at least 1, not {n.cpus!r}")
         if n.data not in ("light", "heavy"):
             raise ValueError(f"needs.data must be light or heavy, not {n.data!r}")
         if n.image is not None:
@@ -115,7 +118,7 @@ class Decision:
         return asdict(self)
 
 
-def _reject(view: dict, needs: Needs, pending: int) -> str | None:
+def _reject(view: dict, needs: Needs, pending: int, cpu_used: int = 0) -> str | None:
     if not view.get("provisioned"):
         return "not provisioned; run `fleet up`"
     if not view.get("reachable"):
@@ -139,6 +142,13 @@ def _reject(view: dict, needs: Needs, pending: int) -> str | None:
     free_lanes = view.get("lanes_capacity", 0) - view.get("lanes_running", 0) - pending
     if free_lanes < 1:
         return f"no free lanes ({view.get('lanes_running', 0)} running, {pending} starting, capacity {view.get('lanes_capacity', 0)})"
+    threads = view.get("cpus") or 0
+    if threads:
+        if needs.cpus > threads:
+            return f"{threads} CPU threads, job needs {needs.cpus}"
+        busy = cpu_busy(view, pending, cpu_used)
+        if threads - busy < needs.cpus:
+            return f"{max(0, threads - busy)} of {threads} CPU threads free, job needs {needs.cpus}"
     free_gb = view.get("mem_total_gb", 0) * view.get("mem_free_pct", 0) / 100
     if needs.ram_gb and free_gb < needs.ram_gb:
         return f"{free_gb:.0f} GB free, job needs {needs.ram_gb:g}"
@@ -160,39 +170,58 @@ def secrets_gap(view: dict, names: list[str]) -> str | None:
     return None
 
 
-def score(view: dict, needs: Needs, pending: int) -> tuple[float, str]:
+def cpu_busy(view: dict, pending: int, cpu_used: int = 0) -> int:
+    """CPU threads taken on a worker: what this driver's lanes asked for, and at least one per running lane."""
+    return max(cpu_used, view.get("lanes_running", 0) + pending)
+
+
+def score(view: dict, needs: Needs, pending: int, cpu_used: int = 0) -> tuple[float, str]:
     cap = max(1, view.get("lanes_capacity", 1))
     free = cap - view.get("lanes_running", 0) - pending
+    threads = view.get("cpus") or 0
+    cpu_free = max(0, threads - cpu_busy(view, pending, cpu_used)) if threads else 0
     mem = view.get("mem_free_pct", 0) / 100
     warm = bool(needs.repo and needs.repo in view.get("repos", []))
     link = view.get("link", {}) or {}
     load = min(1.0, view.get("load1", 0) / max(1, view.get("cpus", 1)))
     speed = view.get("cpu_speed_limit", 100) / 100
     s = 40 * free / cap + 20 * mem + (15 if warm else 0) + LINK_POINTS.get(link.get("class", "unknown"), 3) + 10 * speed - 15 * load
+    if threads:
+        s += 10 * cpu_free / threads
     ms = f" {link['ms']:g}ms" if link.get("ms") is not None else ""
     why = (
-        f"{free}/{cap} lanes free, {view.get('mem_free_pct', 0):.0f}% mem free, "
+        f"{free}/{cap} lanes free, " + (f"{cpu_free}/{threads} CPU threads free, " if threads else "")
+        + f"{view.get('mem_free_pct', 0):.0f}% mem free, "
         f"{'repo warm, ' if warm else ''}{link.get('class', 'unknown')}{ms}, load {view.get('load1', 0):.1f}"
         + (f", CPU limited to {view.get('cpu_speed_limit'):.0f}%" if speed < 1 else "")
     )
     return round(s, 1), why
 
 
-def place(needs: Needs, views: list[dict], pending: dict[str, int] | None = None, local_below_min: float = 3) -> Decision:
+def place(needs: Needs, views: list[dict], pending: dict[str, int] | None = None, local_below_min: float = 3,
+          cpu_used: dict[str, int] | None = None) -> Decision:
+    """Pick a host. `pending` counts lanes started since the probe (it couldn't see them); `cpu_used`
+    is the CPU threads this driver's active lanes asked for, per host (lanes.cpus_by_host).
+
+    Ties go to the host with fewer lanes running or starting, so equal workers share parallel jobs."""
     pending = pending or {}
+    cpu_used = cpu_used or {}
     if needs.interactive:
         return Decision("local", "interactive work stays on this machine")
     if needs.est_min is not None and needs.est_min < local_below_min:
         return Decision("local", f"estimated {needs.est_min:g} min; under {local_below_min:g} min the hand-off costs more than it saves")
     ranked, rejected = [], {}
     for v in views:
-        why_not = _reject(v, needs, pending.get(v["name"], 0))
+        p, c = pending.get(v["name"], 0), cpu_used.get(v["name"], 0)
+        why_not = _reject(v, needs, p, c)
         if why_not:
             rejected[v["name"]] = why_not
             continue
-        s, why = score(v, needs, pending.get(v["name"], 0))
-        ranked.append({"host": v["name"], "score": s, "why": why})
-    ranked.sort(key=lambda r: (-r["score"], r["host"]))
+        s, why = score(v, needs, p, c)
+        ranked.append({"host": v["name"], "score": s, "why": why, "busy": v.get("lanes_running", 0) + p})
+    ranked.sort(key=lambda r: (-r["score"], r["busy"], r["host"]))
+    for r in ranked:
+        del r["busy"]
     if not ranked:
         return Decision(None, "no host fits; run it here or wait", ranked, rejected)
     top = ranked[0]

@@ -96,7 +96,11 @@ def drain(cfg: config.Config, dry: bool = False, limit: int | None = None, views
         pending = lanes.pending_by_host(probe_ts)
         for h, n in extra_pending.items():
             pending[h] = pending.get(h, 0) + n
-        d = place(needs, views, pending, cfg.local_below_min)
+        cpu_used = lanes.cpus_by_host()
+        for lz in leases:  # dry-run placements this pass, which aren't lease files
+            if lz["id"].startswith("(dry)"):
+                cpu_used[lz["host"]] = cpu_used.get(lz["host"], 0) + lanes.lease_cpus(lz)
+        d = place(needs, views, pending, cfg.local_below_min, cpu_used)
         logs.placement({"source": "drain", "proposal": p["id"], "repo": p["repo_name"], "title": job["title"],
                         "host": d.host, "reason": d.reason, "rejected": d.rejected})
         if d.host in (None, "local"):
@@ -109,7 +113,7 @@ def drain(cfg: config.Config, dry: bool = False, limit: int | None = None, views
             report["dispatched"].append({"proposal": p["id"], "repo": p["repo_name"], "host": d.host, "reason": d.reason})
             extra_pending[d.host] = extra_pending.get(d.host, 0) + 1
             leases.append({"id": f"(dry){p['id']}", "state": "starting", "repo_name": p["repo_name"],
-                           "touches": job.get("touches") or [], "host": d.host})
+                           "touches": job.get("touches") or [], "host": d.host, "needs": job.get("needs") or {}})
             continue
         try:
             lease = lanes.dispatch(cfg, job, d.host, d.reason)

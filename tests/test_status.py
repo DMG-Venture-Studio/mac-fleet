@@ -142,7 +142,8 @@ def test_hook_text_is_at_most_six_lines_and_says_when_to_fall_back(home):
     lines = text.strip().splitlines()
     assert 1 < len(lines) <= 6
     assert lines[0].startswith("fleet ready: 2 workers, 10 lanes free")
-    assert "fleet exec --local-ok" in text and "run it locally" in text and "don't ask" in text
+    assert "fleet exec -- <cmd>" in text and "--local-ok" not in text and "FLEET-ERROR" in text
+    assert "run it locally" in text and "don't ask" in text
 
 
 def test_status_never_contacts_workers(home, monkeypatch):
@@ -356,3 +357,39 @@ def test_preflight_times_out_a_stuck_worker(fake_workers, monkeypatch):
     monkeypatch.setattr(preflight, "_ssh", stuck)
     r = preflight.run(timeout=0.5)
     assert r["ok"] == [] and all("no answer within 0.5s" in w["why"] for w in r["workers"])
+
+
+def test_hook_runs_on_resume_too():
+    hooks = json.loads((ROOT / "plugin" / "hooks" / "hooks.json").read_text())
+    assert set(hooks["hooks"]["SessionStart"][0]["matcher"].split("|")) >= {"startup", "resume", "clear", "compact"}
+
+
+def _wait_for(pred, secs=6.0):
+    end = time.monotonic() + secs
+    while time.monotonic() < end and not pred():
+        time.sleep(0.1)
+    return pred()
+
+
+def test_slow_status_warms_up_in_the_background_once(home, tmp_path):
+    calls = tmp_path / "calls"
+    slow = _fake_fleet(tmp_path, f'echo "$*" >> "{calls}"; sleep 2.5; echo "fleet ready"')
+    lock = home / "home" / ".cache" / "fleet" / "hook-warm.lock"
+    env = {"XDG_CACHE_HOME": str(home / "home" / ".cache")}
+    res, secs = run_hook(home, slow, **env)
+    assert (res.returncode, res.stdout, res.stderr) == (0, "", "") and secs < 2.2
+    assert _wait_for(lambda: calls.exists() and len(calls.read_text().splitlines()) == 2)
+    assert lock.is_dir()  # the warm-up holds it while it runs
+    run_hook(home, slow, **env)  # a second slow session while it runs: no second warm-up
+    assert _wait_for(lambda: not lock.exists())
+    assert len(calls.read_text().splitlines()) == 3  # two hook runs + one warm-up
+
+
+def test_hook_refresh_off_starts_nothing(home, tmp_path):
+    calls = tmp_path / "calls"
+    slow = _fake_fleet(tmp_path, f'echo "$FLEET_STATUS_REFRESH" >> "{calls}"; sleep 2.5')
+    res, _ = run_hook(home, slow, FLEET_HOOK_REFRESH="0", XDG_CACHE_HOME=str(home / "home" / ".cache"))
+    assert res.returncode == 0 and res.stdout == ""
+    time.sleep(1.5)
+    assert calls.read_text().splitlines() == ["0"]
+    assert not (home / "home" / ".cache" / "fleet" / "hook-warm.lock").exists()
