@@ -22,6 +22,14 @@
   - CI jobs that write to `$GITHUB_OUTPUT`, `$GITHUB_STEP_SUMMARY` and the like are marked maybe. Env var names CI sets are listed in the notes.
   - Makefiles and justfiles in subfolders (up to 4 levels, skipping hidden, vendored and git-ignored folders) add their check, test, lint and build targets as `make -C <dir> <target>`. `check`, `test`, `ci` and `verify` targets count as test suites.
   - Durations: this repo's finished fleet lanes for the same command first, then per-job GitHub Actions timings, then the whole-workflow median. Every estimate names its source; CI-derived ones are marked `est_guess` and shown as `~12m`.
+- **Secrets for lanes without the login Keychain (#4).** Jobs list the environment variable names they need in `[needs] secrets`. Each probe reports which of those names a worker can provide over plain SSH (names and source only, never values), from `~/.fleet/secrets.env` (mode 600, written by you, loaded by `~/.fleet/env`) or from Doppler.
+  - `[secrets]` in `fleet.toml`: `provider = "doppler"`, optional `project` and `config`, and `names` to check on every probe. The Doppler service token lives only in each worker's `~/.fleet/secrets.env`.
+  - `fleet place` and `fleet drain` skip a worker missing a needed secret and say which. A cached probe that never checked a needed name is refreshed.
+  - The lane runner fetches names that aren't already set with `doppler run --no-fallback --only-secrets ...`; without a provider it fails at once with exit code 78, naming the missing variables.
+  - `fleet doctor` warns per job and worker when a named secret can't be read over SSH (from `[secrets] names`, queued jobs, and `--job <file>`), and flags a readable `secrets.env` or a Doppler CLI that is missing or can't list names.
+  - Secret values never go into `state/`, logs, events or lane payloads. The README explains why the login Keychain doesn't work over SSH.
+  - Container lanes (`[needs] image`) get the named secrets as `docker run -e NAME` (names only; docker reads the values from the lane's environment). `[agent]` lanes can name `CLAUDE_CODE_OAUTH_TOKEN`, and doctor's sign-in fix now points to `~/.fleet/secrets.env` for it, so there's one documented route.
+- **Unattended reboot check (#5).** `fleet doctor` gives each worker a verdict, "comes back unattended after reboot: yes/no", with reasons and fixes, from FileVault, `fdesetup supportsauthrestart`, automatic login, and whether Tailscale runs as a boot-time daemon or only as the app. `pmset` autorestart off on a desktop is a note (it matters after a power cut, not a reboot). `--no-reboot` skips it.
 
 ## 0.6.0 (2026-12-15)
 

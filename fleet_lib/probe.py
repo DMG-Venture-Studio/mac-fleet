@@ -34,6 +34,62 @@ else echo lane_runner=0; echo lanes_running=0; echo repos=; fi
 for t in __TOOLS__; do if command -v "$t" >/dev/null 2>&1; then echo "tool_$t=1"; else echo "tool_$t=0"; fi; done
 """
 
+# Appended when any secret names are to be checked. Prints which names the worker can provide
+# to a lane over non-interactive SSH, and from where. Values are never printed or kept.
+SECRETS_SCRIPT = r"""
+for f in "$HOME/.fleet/env" "$HOME/.fleet/secrets.env"; do if [ -f "$f" ]; then . "$f" >/dev/null 2>&1; fi; done
+SF="$HOME/.fleet/secrets.env"
+if [ -f "$SF" ]; then echo "secrets_file_mode=$(stat -c %a "$SF" 2>/dev/null || stat -f %Lp "$SF" 2>/dev/null)"; else echo secrets_file_mode=; fi
+DN=
+if [ "__PROVIDER__" = doppler ]; then
+  if ! command -v doppler >/dev/null 2>&1; then echo secrets_provider=missing
+  elif DN=$(doppler secrets --only-names --json __DARGS__ 2>/dev/null); then DN=$(printf %s "$DN" | tr -d " \t\r\n"); echo secrets_provider=ok
+  else DN=; echo secrets_provider=failed; fi
+fi
+for s in __SECRETS__; do
+  eval "v=\${$s:-}"
+  if [ -n "$v" ]; then echo "secret_$s=env"
+  else case "$DN" in *"\"$s\":"*) echo "secret_$s=__PROVIDER__" ;; *) echo "secret_$s=" ;; esac; fi
+done
+v=; DN=
+"""
+
+
+def secrets_script(cfg: config.Config, names: list[str]) -> str:
+    """The secrets part of the probe for these names. Names and scope are validated before they get here."""
+    names = config.check_secret_names(names)
+    if not names:
+        return ""
+    sec = cfg.secrets
+    dargs = " ".join(f"--{k} {v}" for k, v in (("project", sec.project), ("config", sec.config)) if v)
+    return (SECRETS_SCRIPT.replace("__PROVIDER__", sec.provider or "none")
+            .replace("__DARGS__", dargs).replace("__SECRETS__", " ".join(names)))
+
+
+def secret_names(cfg: config.Config, extra: list[str] | None = None) -> list[str]:
+    """Names each probe checks: [secrets] names, the needs of every open queue item, and any extra."""
+    from . import queue
+    names = list(cfg.secrets.names)
+    for p in queue.all_proposals(queue.OPEN):
+        names += list(((p.get("job") or {}).get("needs") or {}).get("secrets") or [])
+    names += list(extra or [])
+    return [n for n in dict.fromkeys(names) if config.SECRET_RE.match(str(n))]
+
+
+def parse_secrets(d: dict[str, str], cfg: config.Config | None = None) -> dict:
+    """{"secrets": {NAME: "env" | "doppler" | ""}, ...} from parsed probe output. Only names and sources."""
+    out: dict = {}
+    names = {k[len("secret_"):]: v for k, v in d.items() if k.startswith("secret_")}
+    if not names and "secrets_provider" not in d and "secrets_file_mode" not in d:
+        return out
+    out["secrets"] = names
+    out["secrets_file_mode"] = d.get("secrets_file_mode", "")
+    if "secrets_provider" in d:
+        out["secrets_provider"] = d["secrets_provider"]
+    if cfg is not None and cfg.secrets.provider:
+        out["secrets_via"] = cfg.secrets.provider.capitalize()
+    return out
+
 
 def _f(v: str | None, default: float = 0.0) -> float:
     try:
@@ -42,9 +98,9 @@ def _f(v: str | None, default: float = 0.0) -> float:
         return default
 
 
-def parse_probe(text: str, tools: list[str]) -> dict:
+def parse_probe(text: str, tools: list[str], cfg: config.Config | None = None) -> dict:
     d = parse_kv(text)
-    return {
+    return {**parse_secrets(d, cfg),
         "ts": int(_f(d.get("ts"), time.time())),
         "arch": d.get("arch", ""),
         "cpus": int(_f(d.get("cpus"), 1)) or 1,
@@ -107,12 +163,12 @@ def _capacity(name: str) -> tuple[int, str | None]:
     return int(prof.get("lanes", 0)), prof.get("role")
 
 
-def probe_host(name: str, cfg: config.Config) -> dict:
+def probe_host(name: str, cfg: config.Config, secrets: list[str] | None = None) -> dict:
     known = mesh.load_known().get(name, {})
     view: dict = {"name": name, "hostname": known.get("hostname"), "ip": known.get("ip")}
     cap, role = _capacity(name)
     view.update(lanes_capacity=cap, role=role, provisioned=role is not None)
-    script = PROBE_SCRIPT.replace("__TOOLS__", " ".join(cfg.tools) or "true")
+    script = PROBE_SCRIPT.replace("__TOOLS__", " ".join(cfg.tools) or "true") + secrets_script(cfg, secrets or [])
     try:
         res = remote.run_script(name, script, timeout=15)
         ok = res.returncode == 0
@@ -122,15 +178,16 @@ def probe_host(name: str, cfg: config.Config) -> dict:
         err = (res.stderr.decode(errors="replace").strip().splitlines() or ["timeout"])[-1] if res else "timeout"
         view.update(reachable=False, error=err, ts=int(time.time()))
         return view
-    view.update(reachable=True, **parse_probe(res.stdout.decode(errors="replace"), cfg.tools))
+    view.update(reachable=True, **parse_probe(res.stdout.decode(errors="replace"), cfg.tools, cfg))
     view["link"] = link(view["ip"]) if view.get("ip") else {"class": "unknown", "ms": None}
     return view
 
 
-def probe_all(cfg: config.Config, names: list[str] | None = None) -> list[dict]:
+def probe_all(cfg: config.Config, names: list[str] | None = None, secrets: list[str] | None = None) -> list[dict]:
     from . import local, queue  # local imports keep probe usable on its own
     names = names or sorted(mesh.load_known())
-    views = remote.parallel(lambda n: probe_host(n, cfg), names)
+    wanted = secret_names(cfg, secrets)
+    views = remote.parallel(lambda n: probe_host(n, cfg, wanted), names)
     driver = local.probe_driver(cfg)
     config.PROBE.parent.mkdir(parents=True, exist_ok=True)
     config.PROBE.write_text(json.dumps({"ts": int(time.time()), "hosts": views, "driver": driver}, indent=2) + "\n")

@@ -101,6 +101,9 @@ for d in /opt/homebrew/bin /usr/local/bin /opt/local/sbin /opt/local/bin "$HOME/
   case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$d:$PATH" ;; esac
 done
 export PATH
+# Secrets for lanes: `export NAME=value` lines (for example DOPPLER_TOKEN) in ~/.fleet/secrets.env, mode 600.
+# You write that file; fleet never writes it or reads its values, it only checks which names are set.
+if [ -f "$HOME/.fleet/secrets.env" ]; then . "$HOME/.fleet/secrets.env"; fi
 EOF
 grep -qxF 'source ~/.fleet/env' "$HOME/.zshenv" 2>/dev/null || echo 'source ~/.fleet/env' >> "$HOME/.zshenv"
 

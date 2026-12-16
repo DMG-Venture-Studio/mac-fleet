@@ -30,3 +30,4 @@ docker = false
 arch = "any"                  # any | x86_64 | arm64
 data = "light"                # heavy = never over a relayed (DERP) link
 est_min = 40                  # under local_below_min it stays on this machine
+# secrets = ["GH_TOKEN"]      # env var names the worker must provide over SSH (~/.fleet/secrets.env or Doppler)

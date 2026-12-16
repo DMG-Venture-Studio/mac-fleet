@@ -205,15 +205,18 @@ def hand_off(repo: str, name: str, host: str, sha: str, ref: str) -> None:
         raise LaneError(f"hand-off to {host}: {err or f'exit {res.returncode}'}")
 
 
-def container_command(command: str, image: str) -> str:
-    """cmd.sh for a lane that runs inside a Docker image: the worktree is mounted at /work, the brief read-only."""
+def container_command(command: str, image: str, secret_names: list[str] | None = None) -> str:
+    """cmd.sh for a lane that runs inside a Docker image: the worktree is mounted at /work, the brief read-only.
+
+    Named secrets pass through as `-e NAME` (name only: docker reads the value from the lane's environment)."""
     from .place import IMAGE_RE
     if not IMAGE_RE.match(image):
         raise LaneError(f"bad image reference {image!r}")
     q = shlex.quote
     return "\n".join([
         f"# fleet: runs inside {image}. Your command: {command.splitlines()[0][:200] if command.strip() else ''}",
-        'set -- docker run --rm --init -v "$FLEET_WORKTREE:/work" -w /work -e FLEET_LANE -e FLEET_WORKTREE=/work',
+        'set -- docker run --rm --init -v "$FLEET_WORKTREE:/work" -w /work -e FLEET_LANE -e FLEET_WORKTREE=/work'
+        + "".join(f" -e {n}" for n in config.check_secret_names(secret_names, "needs.secrets")),
         'if [ -n "${FLEET_BRIEF:-}" ]; then',
         '  set -- "$@" -v "$(dirname "$FLEET_BRIEF"):/fleet:ro" -e FLEET_BRIEF=/fleet/BRIEF.md',
         "fi",
@@ -221,7 +224,8 @@ def container_command(command: str, image: str) -> str:
     ])
 
 
-def _payload(command: str, brief: str | None) -> bytes:
+def _payload(command: str, brief: str | None, secrets: list[str] | None = None, cfg: config.Config | None = None) -> bytes:
+    """cmd.sh, BRIEF.md, and for jobs with needs.secrets the secret NAMES and where to fetch missing ones. Never values."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         def add(name: str, data: bytes) -> None:
@@ -231,6 +235,11 @@ def _payload(command: str, brief: str | None) -> bytes:
         add("cmd.sh", (command.rstrip() + "\n").encode())
         if brief:
             add("BRIEF.md", Path(brief).read_bytes())
+        if secrets:
+            add("secrets", ("\n".join(config.check_secret_names(secrets, "needs.secrets")) + "\n").encode())
+            sec = cfg.secrets if cfg else config.Secrets()
+            if sec.provider:
+                add("secrets-provider", f"provider={sec.provider}\nproject={sec.project}\nconfig={sec.config}\n".encode())
     return buf.getvalue()
 
 
@@ -243,9 +252,9 @@ def _check(res: subprocess.CompletedProcess, what: str) -> str:
 
 # ---------- operations ----------
 
-def lane_command(job: dict) -> str:
+def lane_command(job: dict, secret_names: list[str] | None = None) -> str:
     image = (job.get("needs") or {}).get("image")
-    return container_command(job["command"], image) if image else job["command"]
+    return container_command(job["command"], image, secret_names) if image else job["command"]
 
 
 def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id: str | None = None) -> dict:
@@ -262,12 +271,16 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
     sha = _git(repo, "rev-parse", f"{ref}^{{commit}}")
     dirty = bool(_git(repo, "status", "--porcelain"))
     branch = job.get("branch") or f"lane/{lane_id}"
+    try:
+        secret_names = config.check_secret_names(((job.get("needs") or {}).get("secrets")), "needs.secrets")
+    except ValueError as e:
+        raise LaneError(str(e)) from e
 
     _check(remote.run(host, [config.LANE_BIN, "prepare", name]), f"{host}: prepare {name}")
     hand_off(repo, name, host, sha, f"refs/fleet/base/{lane_id}")
     _check(
         remote.run(host, [config.LANE_BIN, "start", lane_id, name, f"refs/fleet/base/{lane_id}", branch],
-                   stdin=_payload(lane_command(job), job.get("brief"))),
+                   stdin=_payload(lane_command(job, secret_names), job.get("brief"), secret_names, cfg)),
         f"{host}: start lane",
     )
     now = time.time()

@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 
+from .config import check_secret_names
+
 LINK_POINTS = {"lan": 10, "direct": 5, "unknown": 3, "relay": 0}
 IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@+-]*$")
 
@@ -24,6 +26,7 @@ class Needs:
     interactive: bool = False
     repo: str | None = None  # repo name, used to prefer hosts that already have it
     image: str | None = None  # run the lane command inside this Docker image; implies docker = true
+    secrets: list[str] = field(default_factory=list)  # env var names the worker must provide over plain SSH
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "Needs":
@@ -40,6 +43,7 @@ class Needs:
             if not isinstance(n.image, str) or not IMAGE_RE.match(n.image):
                 raise ValueError(f"needs.image must be a Docker image reference like python:3.12-slim, not {n.image!r}")
             n.docker = True
+        n.secrets = check_secret_names(n.secrets, "needs.secrets")
         return n
 
 
@@ -128,6 +132,10 @@ def _reject(view: dict, needs: Needs, pending: int) -> str | None:
     missing = [] if needs.image else [t for t in needs.tools if not view.get("tools", {}).get(t)]
     if missing:
         return f"missing {', '.join(missing)}"
+    if needs.secrets:
+        why = secrets_gap(view, needs.secrets)
+        if why:
+            return why
     free_lanes = view.get("lanes_capacity", 0) - view.get("lanes_running", 0) - pending
     if free_lanes < 1:
         return f"no free lanes ({view.get('lanes_running', 0)} running, {pending} starting, capacity {view.get('lanes_capacity', 0)})"
@@ -136,6 +144,19 @@ def _reject(view: dict, needs: Needs, pending: int) -> str | None:
         return f"{free_gb:.0f} GB free, job needs {needs.ram_gb:g}"
     if needs.data == "heavy" and view.get("link", {}).get("class") == "relay":
         return "relayed link; heavy-data jobs need a direct path"
+    return None
+
+
+def secrets_gap(view: dict, names: list[str]) -> str | None:
+    """Why this worker can't hand these secrets to a lane, or None. The probe reports names only, never values."""
+    have = view.get("secrets") or {}
+    missing = [s for s in names if s in have and not have[s]]
+    if missing:
+        return f"can't read secret {', '.join(missing)} over SSH (not in ~/.fleet/secrets.env" + (
+            f" or {view['secrets_via']})" if view.get("secrets_via") else ")")
+    unchecked = [s for s in names if s not in have]
+    if unchecked:
+        return f"secret {', '.join(unchecked)} not checked by the last probe; probe again with --fresh"
     return None
 
 

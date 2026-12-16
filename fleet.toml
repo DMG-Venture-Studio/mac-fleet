@@ -53,6 +53,15 @@ watch_interval_s = 15
 # Binaries each probe looks for. Jobs can require them with needs.tools.
 tools = ["claude", "codex", "docker", "uv", "git"]
 
+[secrets]
+# Where lanes get the secrets a job names in [needs] secrets. Fleet handles names only, never values.
+# Every worker reads ~/.fleet/secrets.env (export NAME=value, mode 600; you write it, fleet never does).
+# provider = "doppler" also fetches missing names with the doppler CLI, using DOPPLER_TOKEN from that file.
+# provider = "doppler"
+# project = "my-app"     # leave project and config unset with a service token
+# config = "ci"
+# names = ["GH_TOKEN"]   # checked on every probe, so `fleet doctor` warns early
+
 [board]
 # Processes counted as agent sessions on this Mac, per repo, on `fleet board` and `fleet top`.
 agents = ["claude", "codex", "aider", "gemini", "opencode", "cursor-agent"]
