@@ -30,8 +30,9 @@ def _wait(*argv, capsys):
 @pytest.fixture
 def nowhere(worker, monkeypatch):  # noqa: F811
     """No worker at all: a detached job must run here."""
-    from fleet_lib import mesh
+    from fleet_lib import mesh, probe
     mesh.save_known({})
+    monkeypatch.setattr(probe, "cached", lambda *a, **k: [])  # another test's probe file must not place it
     monkeypatch.chdir(worker)
     return worker
 
