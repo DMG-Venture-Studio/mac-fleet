@@ -24,6 +24,7 @@ def _git_repo(path: Path) -> Path:
 
 @pytest.fixture
 def clean_state(monkeypatch):
+    monkeypatch.setattr(local, "_ps", lambda: "")  # not the real agent sessions running on this Mac
     monkeypatch.setenv("FLEET_NOTIFY", "0")
     monkeypatch.setenv("FLEET_NO_WATCH", "1")
     for d in (config.LANES, config.HOSTS, config.QUEUE, config.LOGS):
