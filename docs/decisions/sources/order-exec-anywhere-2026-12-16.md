@@ -1,6 +1,6 @@
 # Order brief: build until exec-anywhere
 
-Date: 2026-12-16. Confirmed by Fili: "<their words, filled in once they confirm>"
+Date: 2026-12-16. Confirmed by Fili: "Yes, build until exec-anywhere" (and headless sessions run with bypassPermissions)
 
 Recommendation: drive the whole turbo stage unattended. Every gate is a technical change to Fili's own tooling with
 nothing to judge by feel, Fili chose agent demos with one stage demo, and each gate is attacked by the red lane
