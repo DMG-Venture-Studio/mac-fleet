@@ -21,6 +21,39 @@ Forks: what a detached job does with no worker reachable: run locally in the bac
 handle (recommended: the fleet stays optional) or refuse.
 Cost: none
 
+## fair-test-placement
+
+Added 2026-12-17 at Fili's request (a bug report from the prove-land repo, pasted by Fili): a second test run found
+every worker CPU thread claimed by the first, and ran an 8,218-test suite on the main Mac in one process.
+Finished output. Product: test runs share the workers and never swamp the main Mac. Technical: wait for a lane
+with a visible line and a time limit; run here only with no worker reachable or on a flag, and then split
+locally with a first-line notice; cap one run's thread share while another waits; summary says where and why.
+Architecture: changes the test runner's placement and fallback.
+Demo by: agent (placement and timings are measured)
+Forks: the share cap, settled by measurement (recommended: half the free threads per waiting run).
+Cost: none
+
+## driver-load-guard
+
+Added 2026-12-17 at Fili's direction, relayed by the prove-land session, whose roadmaps are to finish by
+2026-12-31 with many gates in parallel. Finished output. Product: callers can read how many lanes to take and
+whether the main Mac can take another local driver or stack; fleet never runs work on a busy main Mac.
+Technical: lane figure and safe-to-start answer in `fleet status` and an exit-code check; fleet's local runs
+check load first; fleet's main-Mac folders under a Spotlight-skipped folder, and docs for callers' clones.
+Architecture: status, the local fallback paths, and where the state folder puts run trees.
+Demo by: agent (figures and thresholds are measured)
+Forks: the load threshold, settled by measurement.
+Cost: none
+
+## lane-env-hygiene
+
+Added 2026-12-17 from the same report. Finished output. Product: test lanes see the same world CI does.
+Technical: DOCKER_HOST from the worker's active Docker context; a port range per shard; past test times kept
+per repository, not per checkout folder. Architecture: lane runner environment and the duration store.
+Demo by: agent (exact, checkable behaviour)
+Forks: none
+Cost: none
+
 ## pg-template
 
 Finished output. Product: a repository's test lanes each get a fresh, already-migrated PostGIS database in
