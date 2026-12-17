@@ -252,6 +252,8 @@ case "$*" in
      echo '{"workspace":{"ref":"workspace:7","id":"11111111-2222-3333-4444-555555555555"}}' ;;
   *new-workspace*) echo '{"workspace":{"ref":"workspace:7","id":"11111111-2222-3333-4444-555555555555"}}' ;;
   *current-workspace*) echo '{"workspace":{"id":"99999999-8888-7777-6666-555555555555"}}' ;;
+  *list-workspaces*) if [ -n "$WS" ] && [ -f "$WS" ]; then printf '{"workspaces":%s}' "$(cat "$WS")"; else echo '{"workspaces":[]}'; fi ;;
+  *close-workspace*) [ -n "$WS" ] && python3 -c "import json,sys; p=sys.argv[1]; r=sys.argv[2]; w=json.load(open(p)); json.dump([x for x in w if x['ref']!=r], open(p,'w'))" "$WS" "$(echo "$*" | sed 's/.*--workspace //')"; echo OK ;;
   *"workspace.group.list"*) echo '{"groups":[]}' ;;
   *"workspace.group.create"*) echo '{"group":{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","name":"fleet · i9a"}}' ;;
   *) echo OK ;;
@@ -269,12 +271,19 @@ def test_cmux_adapter_groups_lane_workspaces(tmp_path, no_focus):
            "FLEET_BIN": "/x/fleet", "NO_FOCUS": "1" if no_focus else ""}
     adapter = ROOT / "adapters" / "cmux" / "fleet-cmux"
     lane = {"id": "1215-ab12", "host": "i9a", "title": "Stream export", "repo_path": str(tmp_path), "rc": ""}
+    ws_file = tmp_path / "ws.json"
+    env["WS"] = str(ws_file)
     for t in ("lane.dispatched", "lane.running", "lane.done"):
+        if t == "lane.done":  # cmux has renumbered: the saved ref workspace:7 is now someone else's
+            ws_file.write_text(json.dumps([
+                {"ref": "workspace:7", "title": "Fleet", "description": None},
+                {"ref": "workspace:9", "title": "⇢ i9a · Stream export", "description": "fleet lane 1215-ab12"}]))
         ev = {"v": 1, "type": t, "host": "i9a", "text": f"{t}", "lane": {**lane, "rc": "0" if t == "lane.done" else ""}}
         subprocess.run([sys.executable, str(adapter)], input=json.dumps(ev).encode(), env=env, check=True)
     log = calls.read_text().splitlines()
     ws = [line for line in log if "new-workspace" in line]
     assert "--command /x/fleet attach 1215-ab12" in ws[-1] and "⇢ i9a · Stream export" in ws[-1]
+    assert "--description fleet lane 1215-ab12" in ws[-1]
     assert ("--focus false" in ws[0]) and (len(ws) == (2 if no_focus else 1))
     create = next(i for i, line in enumerate(log) if "workspace.group.create" in line)
     assert "fleet · i9a" in log[create]
@@ -283,9 +292,61 @@ def test_cmux_adapter_groups_lane_workspaces(tmp_path, no_focus):
     pills = [line for line in log if line.startswith("set-status fleet")]
     assert pills[0].startswith("set-status fleet starting on i9a") and "--workspace workspace:7" in pills[0]
     assert pills[1].startswith("set-status fleet running on i9a")
-    assert pills[2].startswith("set-status fleet done · i9a") and "#30D158" in pills[2]
-    assert any(line.startswith("log --level success") for line in log)
-    assert any(line.startswith("notify --title Lane 1215-ab12 done") for line in log)
+    assert len(pills) == 2  # an ended lane gets no pill: its workspace closes
+    done = next(i for i, line in enumerate(log) if line.startswith("notify --title Lane 1215-ab12 done"))
+    assert "fleet log 1215-ab12" in log[done]
+    closes = [line for line in log if line.startswith("close-workspace")]
+    assert closes == ["close-workspace --workspace workspace:9"] and log.index(closes[0]) > done
+    assert json.loads((tmp_path / "state" / "cmux.json").read_text())["lanes"] == {}
+
+
+@pytest.mark.parametrize("event", ["lane.failed", "lane.stopped", "lane.lost", "lane.collected"])
+def test_cmux_adapter_closes_the_workspace_whenever_a_lane_ends(tmp_path, event):
+    fake = tmp_path / "cmux"
+    fake.write_text(FAKE_CMUX)
+    fake.chmod(0o755)
+    calls = tmp_path / "calls"
+    env = {**os.environ, "CMUX_BIN": str(fake), "CALLS": str(calls), "FLEET_STATE": str(tmp_path / "state"),
+           "FLEET_BIN": "/x/fleet", "NO_FOCUS": ""}
+    adapter = ROOT / "adapters" / "cmux" / "fleet-cmux"
+    lane = {"id": "1215-cd34", "host": "i9b", "title": "Suite", "repo_path": str(tmp_path), "rc": "1"}
+    ws_file = tmp_path / "ws.json"
+    ws_file.write_text(json.dumps([{"ref": "workspace:3", "title": "⇢ i9b · Suite", "description": "fleet lane 1215-cd34"}]))
+    env["WS"] = str(ws_file)
+    for t in ("lane.dispatched", event, event):  # a repeated end event closes nothing twice
+        ev = {"v": 1, "type": t, "host": "i9b", "text": t, "lane": lane}
+        subprocess.run([sys.executable, str(adapter)], input=json.dumps(ev).encode(), env=env, check=True)
+    closes = [line for line in calls.read_text().splitlines() if line.startswith("close-workspace")]
+    assert len(closes) == 1
+
+
+def test_cmux_cleanup_closes_only_ended_lanes(tmp_path):
+    fake = tmp_path / "cmux"
+    fake.write_text(FAKE_CMUX)
+    fake.chmod(0o755)
+    calls = tmp_path / "calls"
+    state = tmp_path / "state"
+    (state / "lanes").mkdir(parents=True)
+    lanes = {"a": ("collected", "A"), "b": ("running", "B"), "c": ("failed", "C"), "e": ("running", "E")}
+    for lid, (st, title) in lanes.items():
+        (state / "lanes" / f"{lid}.json").write_text(json.dumps({"id": lid, "state": st, "host": "i9a", "title": title}))
+    ws = [
+        {"ref": "workspace:1", "title": "⇢ i9a · A", "description": "fleet lane a"},  # ended: close
+        {"ref": "workspace:2", "title": "⇢ i9a · B", "description": "fleet lane b"},  # running: keep
+        {"ref": "workspace:3", "title": "⇢ i9a · C", "description": "fleet lane c"},  # ended: close
+        {"ref": "workspace:4", "title": "⇢ i9a · gone", "description": "fleet lane d"},  # record gone: close
+        {"ref": "workspace:5", "title": "⇢ i9a · E", "description": None},  # untagged, a live lane's name: keep
+        {"ref": "workspace:6", "title": "⇢ i9a · old", "description": None},  # untagged, no live lane: close
+        {"ref": "workspace:7", "title": "Fleet", "description": None},  # not fleet's: never touched
+    ]
+    ws_file = tmp_path / "ws.json"
+    ws_file.write_text(json.dumps(ws))
+    env = {**os.environ, "CMUX_BIN": str(fake), "CALLS": str(calls), "FLEET_STATE": str(state), "WS": str(ws_file)}
+    res = subprocess.run([sys.executable, str(ROOT / "adapters" / "cmux" / "fleet-cmux"), "cleanup"],
+                         env=env, capture_output=True, text=True, check=True)
+    closed = [line.split()[-1] for line in calls.read_text().splitlines() if line.startswith("close-workspace")]
+    assert sorted(closed) == ["workspace:1", "workspace:3", "workspace:4", "workspace:6"]
+    assert "closed 4" in res.stdout and "kept 2" in res.stdout
 
 
 def test_cmux_adapter_is_silent_without_cmux(tmp_path):
