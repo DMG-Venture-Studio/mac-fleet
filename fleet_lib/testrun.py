@@ -178,20 +178,40 @@ def strip_positionals(args: list[str], positionals: list[str]) -> list[str]:
 # ---------- the collection cache ----------
 # Why it is keyed this way, and what it misses on purpose: docs/tech/architecture.md.
 
-CONFIG_NAMES = {"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "uv.lock", "poetry.lock"}
+# Every file pytest reads its configuration from (pytest 9 adds the three dotted and .toml ones), and
+# the lock files that decide which plugins are installed.
+CONFIG_NAMES = {"pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml", "setup.cfg", "tox.ini",
+                "uv.lock", "poetry.lock"}
 _REQUIREMENTS = re.compile(r"requirements.*\.txt")
+
+
+def _named_files(tree: dict[str, str], pyargs: list[str], rel: str) -> dict[str, str]:
+    """Files of the snapshot the pytest arguments name (`-c ci.ini`, `--config-file=ci.toml`, a test file)."""
+    out = {}
+    for a in pyargs:
+        for tok in (a, a.partition("=")[2]):
+            if tok and not tok.startswith("-"):
+                p = posixpath.normpath(posixpath.join(rel or ".", tok.partition("::")[0]))
+                if p in tree:
+                    out[p] = tree[p]
+    return out
 
 
 def collection_key(tree: dict[str, str], runner: list[str], pyargs: list[str], rel: str,
                    serial_markers: list[str], plugin_hash: str) -> str:
     """The cache key: what decides which tests exist that a source edit cannot change.
 
-    `tree` maps each path of the snapshot to its blob id. Test modules and conftests are not in the
-    key (they are in the entry, checked by blob id), so adding or removing a `.py` file changes the
-    key and editing a test module does not."""
+    `tree` maps each path of the snapshot to its blob id. The configuration files and any file the
+    arguments name are in it by content. Every path is in it by name, whatever its type: pytest
+    collects more than `.py` files (`test*.txt` doctests by default, any `doctest_glob`, a plugin's
+    own files), so adding, removing or renaming any file collects afresh. Test modules and conftests
+    are not in the key by content (they are in the entry, checked by blob id), so editing one, or a
+    source file, does not change the key. Bytecode under `__pycache__`, which pytest never collects
+    and a repository may not ignore, is left out, or every run would change the key of the next."""
     configs = {p: b for p, b in tree.items()
                if posixpath.basename(p) in CONFIG_NAMES or _REQUIREMENTS.fullmatch(posixpath.basename(p))}
-    parts = {"configs": sorted(configs.items()), "py": sorted(p for p in tree if p.endswith(".py")),
+    configs.update(_named_files(tree, pyargs, rel))
+    parts = {"configs": sorted(configs.items()), "paths": sorted(p for p in tree if "__pycache__" not in p.split("/")),
              "runner": runner, "args": pyargs, "rel": rel, "serial": serial_markers, "plugin": plugin_hash}
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:32]
 

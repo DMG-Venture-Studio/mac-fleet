@@ -423,6 +423,42 @@ def test_collection_key_changes_with_each_input(change):
 def test_collection_key_ignores_what_a_source_or_test_edit_changes():
     edited = {**TREE, "src/app.py": "new", "tests/test_a.py": "new", "tests/conftest.py": "new", "README.md": "new"}
     assert _key(edited) == _key()
+    assert _key({**TREE, "tests/__pycache__/test_a.cpython-312.pyc": "x"}) == _key()  # a run's own bytecode
+
+
+# Every change that can alter which tests pytest finds, and so must miss the cache.
+_CONFIGS = ["pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml", "setup.cfg", "tox.ini",
+            "sub/pytest.toml", "uv.lock", "poetry.lock", "requirements-dev.txt"]
+_NEW_FILES = ["tests/test_notes.txt", "docs/guide.rst", "tests/cases.yaml", "tests/.hidden", "tests/test_x.py",
+              "README"]
+
+
+@pytest.mark.parametrize("args,named", [
+    (("-c", "ci/pytest.ini"), "ci/pytest.ini"), (("--config-file=ci/pytest.ini",), "ci/pytest.ini"),
+    (("--rootdir", ".", "-c", "ci/pytest.ini"), "ci/pytest.ini"), (("tests/test_a.py",), "tests/test_a.py"),
+    (("tests/test_a.py::test_one",), "tests/test_a.py"),
+])
+def test_collection_key_follows_a_file_the_arguments_name(args, named):
+    tree = {**TREE, "ci/pytest.ini": "c1"}
+    assert _key({**tree, named: "edited"}, args=args) != _key(tree, args=args)
+
+
+@pytest.mark.parametrize("name", _CONFIGS)
+@pytest.mark.parametrize("change", ["edit", "add", "remove"])
+def test_collection_key_follows_every_config_file(name, change):
+    base = {**TREE, name: "c1"} if change != "add" else {k: v for k, v in TREE.items() if k != name}
+    after = ({**base, name: "c2"} if change == "edit" else {**base, name: "c1"} if change == "add"
+             else {k: v for k, v in base.items() if k != name})
+    assert _key(after) != _key(base)
+
+
+@pytest.mark.parametrize("name", _NEW_FILES)
+@pytest.mark.parametrize("change", ["add", "remove", "rename"])
+def test_collection_key_follows_every_file_name(name, change):
+    base = {**TREE, name: "n1"} if change != "add" else TREE
+    after = ({**TREE, name: "n1"} if change == "add" else TREE if change == "remove"
+             else {**TREE, name + ".moved": "n1"})
+    assert _key(after) != _key(base)
 
 
 def test_entry_validity_follows_each_recorded_file():
@@ -494,6 +530,24 @@ def test_a_test_added_to_a_file_with_every_test_deselected_collects_afresh(suite
     r = json.loads(out)
     assert r["collection"] == "collected" and r["counts"]["passed"] >= 1
     assert not r["not_run"]
+
+
+@needs_tmux
+@pytest.mark.parametrize("config,text,name", [
+    ("pytest.ini", None, "pkg/tests/test_notes.txt"),
+    (".pytest.ini", "[pytest]\nmarkers =\n    serial: s\n    slow: s\naddopts = --doctest-glob=*.rst\n", "pkg/tests/guide.rst"),
+    ("pytest.toml", '[pytest]\nmarkers = ["serial: s", "slow: s"]\naddopts = ["--doctest-glob=*.md"]\n', "pkg/tests/guide.md"),
+])
+def test_a_new_file_pytest_collects_runs_after_a_cached_collection(suite, capsys, config, text, name):
+    if text:
+        (suite / "pytest.ini").unlink()
+        (suite / config).write_text(text)
+        _commit(suite, config)
+    assert _run(capsys)[1]["collection"] == "collected"
+    (suite / name).write_text(">>> 1 + 1\n3\n")
+    r = _run(capsys)[1]
+    rel = name.removeprefix("pkg/")
+    assert r["collection"] == "collected" and any(f["id"].startswith(f"pkg/{rel}") for f in r["failures"]), (r["failures"], r["counts"])
 
 
 @needs_tmux
