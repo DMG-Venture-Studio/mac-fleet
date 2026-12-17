@@ -186,10 +186,15 @@ _REQUIREMENTS = re.compile(r"requirements.*\.txt")
 
 
 def _named_files(tree: dict[str, str], pyargs: list[str], rel: str) -> dict[str, str]:
-    """Files of the snapshot the pytest arguments name (`-c ci.ini`, `--config-file=ci.toml`, a test file)."""
+    """Files of the snapshot the pytest arguments name (`-c ci.ini`, `-cci.ini`, `-qc=ci.ini`,
+    `--config-file=ci.toml`, a test file)."""
     out = {}
     for a in pyargs:
-        for tok in (a, a.partition("=")[2]):
+        toks = [a, a.partition("=")[2]]
+        if a.startswith("-") and not a.startswith("--"):
+            # A short option takes its value attached, after any flags bundled before it (`-qcci.ini`).
+            toks += [a[i:] for i in range(2, len(a))]
+        for tok in toks:
             if tok and not tok.startswith("-"):
                 p = posixpath.normpath(posixpath.join(rel or ".", tok.partition("::")[0]))
                 if p in tree:

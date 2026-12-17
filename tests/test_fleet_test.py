@@ -437,9 +437,13 @@ _NEW_FILES = ["tests/test_notes.txt", "docs/guide.rst", "tests/cases.yaml", "tes
     (("-c", "ci/pytest.ini"), "ci/pytest.ini"), (("--config-file=ci/pytest.ini",), "ci/pytest.ini"),
     (("--rootdir", ".", "-c", "ci/pytest.ini"), "ci/pytest.ini"), (("tests/test_a.py",), "tests/test_a.py"),
     (("tests/test_a.py::test_one",), "tests/test_a.py"),
+    # every way the option parser lets an option carry its value, for a file no config name covers
+    (("-c", "ci/ci.ini"), "ci/ci.ini"), (("-cci/ci.ini",), "ci/ci.ini"), (("-c=ci/ci.ini",), "ci/ci.ini"),
+    (("-qcci/ci.ini",), "ci/ci.ini"), (("-qc", "ci/ci.ini"), "ci/ci.ini"), (("-qc=ci/ci.ini",), "ci/ci.ini"),
+    (("--config-file=ci/ci.ini",), "ci/ci.ini"), (("--config-file", "ci/ci.ini"), "ci/ci.ini"),
 ])
 def test_collection_key_follows_a_file_the_arguments_name(args, named):
-    tree = {**TREE, "ci/pytest.ini": "c1"}
+    tree = {**TREE, "ci/pytest.ini": "c1", "ci/ci.ini": "c1"}
     assert _key({**tree, named: "edited"}, args=args) != _key(tree, args=args)
 
 
