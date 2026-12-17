@@ -436,6 +436,8 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
         return result["exit"]
 
     def here(job: dict, d, why: str | None = None) -> int:
+        if getattr(args, "detach", False):
+            return detached_here(job)
         local = job.get("local") or {}
         rc = wait.run_local(job, out=sys.stderr if args.json else sys.stdout, cwd=local.get("cwd"),
                             command=local.get("command"))
@@ -454,6 +456,28 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
                          **(d.to_dict() if d else {})})
         note(f"{why}; running here instead")
         return here(job, d, why)
+
+    def detached(handle: str, where: str, **extra) -> int:
+        if args.json:
+            _json({"dispatched": where != "here", "state": "detached", "exit": 0, "handle": handle, **extra})
+        else:
+            print(handle, flush=True)
+        return 0
+
+    def detached_here(job: dict) -> int:
+        from . import detach
+        try:
+            sha, _ = exec_snapshot(job)
+            detach.start_local(lid, job, job["repo"], sha, args.keep)
+        except (lanes.LaneError, OSError, subprocess.SubprocessError) as e:
+            note(f"dispatch failed: {e}")
+            return done({"dispatched": False, "state": "dispatch_error", "exit": wait.DISPATCH_ERROR, "error": str(e)})
+        out.info(f"running {lid} here in the background on a copy of your working tree as it is now")
+        return detached(lid, "here")
+
+    def exec_snapshot(job: dict):
+        from . import exec_
+        return exec_.snapshot(job["repo"], f"fleet exec snapshot: {job['title']}")
 
     lid = None
     try:
@@ -519,6 +543,15 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
         lanes.save(lease)
     lanes.ensure_watcher()  # keeps lane events flowing if this process dies
     lid = lease["id"]
+    if getattr(args, "detach", False):
+        from . import detach
+        try:
+            detach.record_lane(lid, job, host, args.keep)
+        except (lanes.LaneError, OSError) as e:
+            note(f"lane {lid} started on {host} but its handle could not be written: {e}. `fleet stop {lid}` ends it")
+            return done({"dispatched": True, "state": "dispatch_error", "exit": wait.DISPATCH_ERROR, "error": str(e)})
+        out.info(f"lane {lid} → {host} ({reason}); detached: fleet wait {lid}")
+        return detached(lid, "worker", host=host)
     out.info(f"lane {lid} → {host} ({reason}); waiting" + (f" up to {args.timeout}" if timeout else ""))
     if lease["dirty_at_dispatch"] and not job.get("exec"):
         note("you have uncommitted changes; the lane got the last commit only")
@@ -552,6 +585,12 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
 def cmd_exec(args: argparse.Namespace) -> int:
     """`fleet exec -- <command...>`: run a command on a worker against the working tree, exit with its status."""
     from . import exec_
+
+    if args.detach:
+        for flag, on in (("--pull", args.pull), ("--timeout", args.timeout)):
+            if on:
+                raise ValueError(f"--detach can't be used with {flag}: it needs someone waiting. "
+                                 "Use `fleet wait <handle>` to collect the result")
 
     def make_job(cfg: config.Config) -> dict:
         job = exec_.build_job(args.command, secrets=args.secret, cpus=args.cpus, docker=args.docker)
@@ -625,6 +664,13 @@ def cmd_exec(args: argparse.Namespace) -> int:
         result["lane"] = lanes.get(result["lane"]["id"])
 
     return _blocking(args, make_job, prepare=prepare, after=after)
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    """`fleet wait <handle>...`: collect detached jobs."""
+    from . import detach
+    timeout = wait.parse_duration(args.timeout) if args.timeout else None
+    return detach.wait_main(args.handles, any_=args.any, timeout=timeout, interval=args.interval)
 
 
 def cmd_test(args: argparse.Namespace) -> int:
@@ -1079,7 +1125,12 @@ EXAMPLES: dict[str, list[tuple[str, str]]] = {
              ("fleet exec -q -- uv run pytest -x", "the same without fleet's progress lines on stderr"),
              ("fleet exec --docker -- make check", "a worker with a Docker engine"),
              ("fleet exec --pull -- ./scripts/codegen.sh", "bring what the command changed back into your working tree"),
-             ("fleet exec --json --fields exit,state,log_tail -- make lint", "a short result for a script")],
+             ("fleet exec --json --fields exit,state,log_tail -- make lint", "a short result for a script"),
+             ("h=$(fleet exec --detach -q -- make test)", "start it and keep going; the handle is all it prints"),
+             ("fleet wait --any $h1 $h2", "the first of them to end: its output, then its exit status")],
+    "wait": [("fleet wait $h", "wait for one detached job; its output, then its exit status"),
+             ("fleet wait --any $h1 $h2 $h3", "return as each ends; call again on the rest"),
+             ("fleet wait --timeout 10m $h", "stop waiting after ten minutes (exit 124); the job keeps running")],
     "test": [("fleet test -- -x tests/", "shard the suite by test id across every free lane; one summary back"),
              ("fleet test --rerun-failed", "only what failed in this repo's last run"),
              ("fleet test --docker --secret DATABASE_URL -- tests/integration", "workers with Docker and that secret"),
@@ -1128,6 +1179,8 @@ EXIT_CODES: dict[str, str] = {
     "exec": "the command's own status; " + _FLEET_CODES,
     "run": "without --wait: 0 started, 1 error, 2 nothing fits, 3 it should stay on this Mac. "
            "With --wait: the job's own status; " + _FLEET_CODES,
+    "wait": "the job's own status (the first non-zero one when waiting for several); 125 FLEET-ERROR when no handle is "
+            "known; 121, 122, 124 as for exec. " + "Each ended job also prints `fleet: <handle> <state> rc=<n>`.",
     "test": "0 all passed, 1 test failures, pytest's own 2-5 when a shard's pytest couldn't run; "
             "121, 122, 124, 125 with a `fleet: FLEET-ERROR` line; 130 Ctrl-C.",
     "place": "0 placed, 2 nothing fits.",
@@ -1430,6 +1483,8 @@ def main(argv: list[str] | None = None) -> int:
                     "compose or buildx)")
     ex.add_argument("--keep", action="store_true",
                     help="keep the lane's checkout on the worker (by default it's released unless the command failed)")
+    ex.add_argument("--detach", action="store_true",
+                    help="start it and return at once, printing a handle for `fleet wait` (not with --pull or --timeout)")
     ex.add_argument("--fresh", action="store_true", help="probe now instead of using a recent probe")
     ex.add_argument("-q", "--quiet", action="store_true",
                     help="drop fleet's progress lines on stderr (FLEET_QUIET=1 too); warnings, fallbacks and "
@@ -1437,6 +1492,11 @@ def main(argv: list[str] | None = None) -> int:
     ex.add_argument("--id", help=argparse.SUPPRESS)
     ex.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)
     ex.add_argument("command", nargs=argparse.REMAINDER, help="-- then the command, e.g. -- make test")
+    wt = add("wait", cmd_wait, "wait for detached jobs by handle; print each one's output and exit with its status")
+    wt.add_argument("handles", nargs="+", metavar="HANDLE", help="what `fleet exec --detach` printed")
+    wt.add_argument("--any", action="store_true", help="return as soon as the first one ends; the rest stay waitable")
+    wt.add_argument("--timeout", metavar="DURATION", help="stop waiting after e.g. 90s, 30m, 2h (exit 124); jobs keep running")
+    wt.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)
     te = add("test", cmd_test, "run a pytest suite sharded by test id across every free lane; one result back", True)
     te.add_argument("--shards", default="auto", metavar="N|auto",
                     help="shards to split into (default auto: enough that the slowest shard is about the slowest "

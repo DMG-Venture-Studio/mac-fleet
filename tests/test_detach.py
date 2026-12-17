@@ -1,0 +1,194 @@
+"""`fleet exec --detach` and `fleet wait`: handles, the local run on a snapshot, every wait rule."""
+
+import json
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from fleet_lib import cli, config, detach, lanes
+from test_exec import git
+from test_offload import needs_tmux, worker  # noqa: F401  (fixture)
+
+
+def _detach(*argv, capsys):
+    capsys.readouterr()
+    rc = cli.main(["exec", "--detach", "-q", "--interval", "0.2", *argv])
+    out, err = capsys.readouterr()
+    return rc, out, err
+
+
+def _wait(*argv, capsys):
+    capsys.readouterr()
+    rc = cli.main(["wait", "--interval", "0.2", *argv])
+    out, err = capsys.readouterr()
+    return rc, out, err
+
+
+@pytest.fixture
+def nowhere(worker, monkeypatch):  # noqa: F811
+    """No worker at all: a detached job must run here."""
+    from fleet_lib import mesh
+    mesh.save_known({})
+    monkeypatch.chdir(worker)
+    return worker
+
+
+@needs_tmux
+def test_detach_prints_only_the_handle_and_wait_returns_output_and_code(worker, monkeypatch, capsys):
+    monkeypatch.chdir(worker)
+    rc, out, err = _detach("--host", "w1", "--id", "d1", "--", "echo hi; exit 3", capsys=capsys)
+    assert (rc, out) == (0, "d1\n")
+    rc, out, err = _wait("d1", capsys=capsys)
+    assert (rc, out) == (3, "hi\n") and "fleet: d1 failed rc=3" in err
+    # asked again, with the worker's lane directory gone: the same output and code
+    shutil.rmtree(config.HOSTS, ignore_errors=True)
+    rc2, out2, _ = _wait("d1", capsys=capsys)
+    assert (rc2, out2) == (3, "hi\n")
+
+
+@needs_tmux
+def test_wait_any_returns_in_finishing_order_and_names_unknown_handles(worker, monkeypatch, capsys):
+    monkeypatch.chdir(worker)
+    for h, cmd in (("slow", "sleep 3; echo slow"), ("fast", "echo fast; exit 5")):
+        assert _detach("--host", "w1", "--id", h, "--", cmd, capsys=capsys)[0] == 0
+    rc, out, err = _wait("--any", "nope", "slow", "fast", capsys=capsys)
+    assert (rc, out) == (5, "fast\n") and "unknown handle nope" in err
+    assert "FLEET-ERROR" not in err
+    rc, out, err = _wait("--any", "slow", capsys=capsys)
+    assert (rc, out) == (0, "slow\n")
+
+
+def test_only_unknown_handles_is_125(worker, capsys):  # noqa: F811
+    rc, out, err = _wait("nope", capsys=capsys)
+    assert rc == 125 and "fleet: FLEET-ERROR 125 dispatch_error: unknown handle nope" in err and out == ""
+
+
+@pytest.mark.parametrize("bad", ["", "../x", "a b", "a;b", ".", "..", "$(x)", "a\n"])
+def test_made_up_handles_are_refused(worker, bad, capsys):  # noqa: F811
+    rc, _, err = _wait(bad, capsys=capsys)
+    assert rc == 125 and "unknown handle" in err
+
+
+@needs_tmux
+def test_a_run_lane_is_not_a_handle(worker, monkeypatch, capsys):
+    monkeypatch.chdir(worker)
+    assert cli.main(["exec", "-q", "--host", "w1", "--id", "plain", "--", "true"]) == 0
+    assert detach.record("plain") is None
+    rc, _, err = _wait("plain", capsys=capsys)
+    assert rc == 125
+
+
+@needs_tmux
+def test_duplicate_handle_counts_once(worker, monkeypatch, capsys):
+    monkeypatch.chdir(worker)
+    _detach("--host", "w1", "--id", "dup", "--", "echo once", capsys=capsys)
+    rc, out, _ = _wait("dup", "dup", capsys=capsys)
+    assert (rc, out) == (0, "once\n")
+    rc, out, _ = _wait("--any", "dup", "dup", capsys=capsys)
+    assert (rc, out) == (0, "once\n")
+
+
+@needs_tmux
+def test_wait_without_any_gathers_all_and_exits_with_first_failure(worker, monkeypatch, capsys):
+    monkeypatch.chdir(worker)
+    _detach("--host", "w1", "--id", "g1", "--", "echo a", capsys=capsys)
+    _detach("--host", "w1", "--id", "g2", "--", "echo b; exit 4", capsys=capsys)
+    rc, out, err = _wait("g1", "g2", capsys=capsys)
+    assert rc == 4 and out == "a\nb\n" and "g1 done rc=0" in err and "g2 failed rc=4" in err
+
+
+@needs_tmux
+def test_timeout_is_124_and_leaves_the_job_running(worker, monkeypatch, capsys):
+    monkeypatch.chdir(worker)
+    _detach("--host", "w1", "--id", "t1", "--", "sleep 20; echo done", capsys=capsys)
+    rc, out, err = _wait("--timeout", "1", "t1", capsys=capsys)
+    assert rc == 124 and "FLEET-ERROR 124" in err
+    assert lanes.get("t1")["state"] in lanes.ACTIVE
+    cli.main(["stop", "t1"])
+
+
+@needs_tmux
+def test_a_lost_lane_ends_with_122_and_counts_first(worker, monkeypatch, capsys):
+    monkeypatch.chdir(worker)
+    _detach("--host", "w1", "--id", "l1", "--", "sleep 30", capsys=capsys)
+    time.sleep(1)
+    subprocess.run(["tmux", "kill-server"], capture_output=True)
+    shutil.rmtree(config.HOSTS / "w1" / ".fleet" / "lanes", ignore_errors=True)
+    rc, _, err = _wait("--any", "l1", capsys=capsys)
+    assert rc == 122 and "FLEET-ERROR 122 lost: lane l1 lost on w1" in err
+
+
+@pytest.mark.parametrize("flag", [["--pull"], ["--timeout", "5s"]])
+def test_detach_refuses_what_needs_a_waiter(worker, flag, monkeypatch, capsys):  # noqa: F811
+    monkeypatch.chdir(worker)
+    assert cli.main(["exec", "--detach", *flag, "--", "true"]) != 0
+    assert "--detach can't be used with" in capsys.readouterr().err
+
+
+def test_detach_remote_only_without_workers_is_120(nowhere, capsys):
+    rc, out, err = _detach("--remote-only", "--", "true", capsys=capsys)
+    assert rc == 120 and out == ""
+
+
+# ---------- no worker: runs here, on the snapshot ----------
+
+def _wait_local(h, capsys):
+    return _wait(h, capsys=capsys)
+
+
+def test_local_detach_runs_the_snapshot_not_the_live_tree(nowhere, capsys):
+    repo = nowhere
+    (repo / ".gitattributes").write_text("secret.txt export-ignore\n")
+    (repo / "secret.txt").write_text("present\n")
+    (repo / "a.txt").write_text("at detach\n")
+    git(repo, "add", ".gitattributes")
+    t0 = time.time()
+    rc, out, err = _detach("--id", "loc", "--", "sleep 1; cat a.txt secret.txt; exit 3", capsys=capsys)
+    assert rc == 0 and out == "loc\n" and time.time() - t0 < 5
+    assert "running here instead" in err
+    (repo / "a.txt").write_text("edited after\n")  # the live tree moves on; the job must not see it
+    rc, out, err = _wait("--any", "loc", capsys=capsys)
+    assert rc == 3 and out == "at detach\npresent\n" and "loc failed rc=3" in err
+    assert not (config.STATE / "detached" / "loc" / "tree").exists()
+    assert _wait("loc", capsys=capsys)[:2] == (3, "at detach\npresent\n")
+
+
+def test_local_job_runs_lane_pre_first(nowhere, capsys):
+    repo = nowhere
+    (repo / ".fleet").mkdir()
+    (repo / ".fleet" / "lane-pre.sh").write_text("echo pre-ran\n")
+    _detach("--id", "pre", "--", "echo cmd", capsys=capsys)
+    assert _wait("pre", capsys=capsys)[:2] == (0, "pre-ran\ncmd\n")
+
+
+def test_local_job_outlives_its_caller_and_is_lost_if_killed(nowhere, capsys):
+    import os
+    import signal
+    _detach("--id", "kill", "--", "sleep 30", capsys=capsys)
+    d = config.STATE / "detached" / "kill"
+    assert detach._local_state("kill") is None
+    out = subprocess.run(["pgrep", "-f", str(d)], capture_output=True, text=True).stdout.split()
+    assert out
+    for pid in out:
+        with __import__("contextlib").suppress(ProcessLookupError):
+            os.killpg(os.getpgid(int(pid)), signal.SIGKILL)
+    time.sleep(0.5)
+    rc, _, err = _wait("--any", "kill", capsys=capsys)
+    assert rc == 122 and "FLEET-ERROR 122 lost" in err
+
+
+def test_a_handle_in_use_is_refused(nowhere, capsys):
+    _detach("--id", "same", "--", "true", capsys=capsys)
+    rc, _, err = _detach("--id", "same", "--", "true", capsys=capsys)
+    assert rc == 125 and "already in use" in err
+    assert _wait("same", capsys=capsys)[0] == 0
+
+
+def test_detach_json(nowhere, capsys):
+    capsys.readouterr()
+    assert cli.main(["exec", "--detach", "-q", "--json", "--id", "js", "--", "true"]) == 0
+    assert json.loads(capsys.readouterr().out)["handle"] == "js"
+    _wait("js", capsys=capsys)
