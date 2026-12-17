@@ -1,5 +1,9 @@
 # detach-and-fast-tests
 
+Taken: collect-cache-outside-key: "accept it for this gate, because keying on every file's content throws the cache away on every edit; --recollect forces a fresh collection and CI's full run never uses the cache. Revisit in affected-tests, which records each test's inputs." Taken on its recommendation under the standing order of 2026-12-16; not answered by the owner, who may overrule it through /serial-build:intake.
+
+Taken: detached-unwaited-cleanup: "leave it to fleet gc and fleet collect --clean as for any lane, rather than adding a reaper the stage does not need." Taken on its recommendation under the standing order of 2026-12-16; not answered by the owner, who may overrule it through /serial-build:intake.
+
 Acceptance: An agent starts three detached `fleet exec` jobs of different lengths, and `fleet wait --any` hands each back in the order it finishes, with its output and exit code; a made-up handle beside a real one is refused by name while the real one still comes back; a second identical `fleet test` skips collection and its summary says the collection came from the cache. Fili can then say: "Sessions launch work on the fleet and keep going."
 
 Demo by: agent (command-line output with exact checks; nothing to judge by feel; `project-scope` chose agent demos)
