@@ -81,6 +81,7 @@ ADMIN_KEY = KEYS / "admin"
 LOGS = STATE / "logs"  # everything fleet-doctor reads lives here, on the driver
 LANE_LOGS = LOGS / "lanes"
 DURATIONS = STATE / "durations"  # `fleet test`: what each test took last time, per repo
+COLLECT_CACHE = STATE / "collect-cache"  # `fleet test`: each repo's collected test ids, by what they depend on
 TEST_RUNS = STATE / "test-runs"  # `fleet test`: each run's merged junit, shard logs and summary
 WORKER_LOGS = LOGS / "workers"
 CMD_LOG = LOGS / "fleet.jsonl"

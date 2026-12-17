@@ -12,6 +12,9 @@ part switches on with an environment variable, so loading it changes nothing by 
   FLEET_TEST_REPORT=<file>   at the end, write each test's outcome, duration (setup + call +
                              teardown) and, for failures, the error, as JSON
 
+FLEET_TEST_COLLECT's JSON also lists "modules": every file pytest collected tests from or tried
+to, deselected and empty ones included, so a cached collection can tell when one of them changes.
+
 Under pytest-xdist the controller sees every worker's reports, so only it writes the report.
 """
 
@@ -75,6 +78,20 @@ def pytest_configure(config):
     _T0[0] = time.time()
 
 
+_MODULES: set[str] = set()
+_ROOT: list[str] = []
+
+
+def pytest_collectreport(report):
+    nodeid = report.nodeid
+    if nodeid and "::" not in nodeid and _ROOT and os.path.isfile(os.path.join(_ROOT[0], nodeid)):
+        _MODULES.add(nodeid)
+
+
+def pytest_collection(session):
+    _ROOT[:] = [_rootdir(session.config)]
+
+
 def pytest_collection_finish(session):
     out = _env("FLEET_TEST_COLLECT")
     config = session.config
@@ -92,6 +109,7 @@ def pytest_collection_finish(session):
         "pytest": getattr(pytest, "__version__", ""),
         "args": [str(a) for a in (getattr(config.option, "file_or_dir", None) or [])],
         "rootdir": _rootdir(config),
+        "modules": sorted(as_typed(config, m) for m in _MODULES),
     }
     with open(out, "w", encoding="utf-8") as f:
         json.dump(data, f)

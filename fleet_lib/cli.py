@@ -1510,6 +1510,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="at most this many lines of failures in the summary (default 20)")
     te.add_argument("--junitxml", metavar="PATH",
                     help="write the merged junit here (default <state>/test-runs/<run>/junit.xml)")
+    te.add_argument("--recollect", action="store_true",
+                    help="collect the test ids afresh even if the last collection still matches, and store it")
     te.add_argument("--collect-local", action="store_true", help="collect the test ids here instead of in a lane")
     te.add_argument("--runner", metavar="CMD",
                     help="how pytest starts, e.g. \"uv run --group dev pytest\" (default: [repos.<repo>] test_runner, "

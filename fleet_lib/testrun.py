@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import io
 import json
 import math
@@ -51,6 +52,10 @@ EMA = 0.5  # weight of the newest timing in the store
 TESTS_FAILED = 1
 SUMMARY_LINES = 20
 _BAD = ("failed", "error")
+
+
+class StaleCollection(Exception):
+    """A shard of a run that used a cached collection could not find a test id it was given."""
 
 
 class TestRunError(Exception):
@@ -168,6 +173,79 @@ def strip_positionals(args: list[str], positionals: list[str]) -> list[str]:
                 del out[i]
                 break
     return out
+
+
+# ---------- the collection cache ----------
+# Why it is keyed this way, and what it misses on purpose: docs/tech/architecture.md.
+
+CONFIG_NAMES = {"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "uv.lock", "poetry.lock"}
+_REQUIREMENTS = re.compile(r"requirements.*\.txt")
+
+
+def collection_key(tree: dict[str, str], runner: list[str], pyargs: list[str], rel: str,
+                   serial_markers: list[str], plugin_hash: str) -> str:
+    """The cache key: what decides which tests exist that a source edit cannot change.
+
+    `tree` maps each path of the snapshot to its blob id. Test modules and conftests are not in the
+    key (they are in the entry, checked by blob id), so adding or removing a `.py` file changes the
+    key and editing a test module does not."""
+    configs = {p: b for p, b in tree.items()
+               if posixpath.basename(p) in CONFIG_NAMES or _REQUIREMENTS.fullmatch(posixpath.basename(p))}
+    parts = {"configs": sorted(configs.items()), "py": sorted(p for p in tree if p.endswith(".py")),
+             "runner": runner, "args": pyargs, "rel": rel, "serial": serial_markers, "plugin": plugin_hash}
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:32]
+
+
+def entry_files(tree: dict[str, str], rel: str, data: dict) -> dict[str, str] | None:
+    """Blob id of every conftest.py and every collected module, or None when one is not in the snapshot."""
+    names = [to_repo(rel, m) for m in data.get("modules") or []]
+    names += [p for p in tree if posixpath.basename(p) == "conftest.py"]
+    files = {}
+    for n in dict.fromkeys(names):
+        if n not in tree:
+            return None
+        files[n] = tree[n]
+    return files
+
+
+def entry_valid(entry, tree: dict[str, str]) -> bool:
+    """A stored entry still describes this snapshot: well formed, and every file it recorded unchanged."""
+    try:
+        data, files = entry["data"], entry["files"]
+        return (isinstance(data["items"], list) and bool(data["items"]) and isinstance(files, dict)
+                and all(tree.get(p) == b for p, b in files.items())
+                and {p for p in tree if posixpath.basename(p) == "conftest.py"} <= set(files))
+    except (KeyError, TypeError):
+        return False
+
+
+def snapshot_tree(repo: str, sha: str) -> dict[str, str]:
+    res = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "-z", sha], capture_output=True)
+    if res.returncode != 0:
+        raise lanes.LaneError(f"git ls-tree: {res.stderr.decode(errors='replace').strip()}")
+    tree = {}
+    for row in filter(None, res.stdout.decode(errors="surrogateescape").split("\0")):
+        meta, _, path = row.partition("\t")
+        tree[path] = meta.split()[2]
+    return tree
+
+
+def cache_file(name: str, key: str) -> Path:
+    return config.COLLECT_CACHE / name / f"{key}.json"
+
+
+def read_entry(path: Path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def write_entry(path: Path, entry: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(entry))
+    tmp.replace(path)  # atomic: two runs writing at once leave one whole entry
 
 
 # ---------- ids ----------
@@ -429,6 +507,9 @@ class Run:
         self.predicted = 0.0
         self.guessed = 0
         self.fallback: str | None = None
+        self.collection = "none"
+        self.collect_s: float | None = None
+        self.cache_path: Path | None = None
 
     # ----- helpers -----
 
@@ -498,6 +579,28 @@ class Run:
     # ----- 1. collect -----
 
     def collect(self) -> dict | None:
+        """The collection from the cache when the snapshot still matches it, else a fresh one."""
+        t0 = time.time()
+        self._snapshot()
+        tree = snapshot_tree(self.repo, self.sha)
+        key = collection_key(tree, self.runner, self.pyargs, self.rel, self.serial_markers,
+                             hashlib.sha256(PLUGIN.read_bytes()).hexdigest())
+        path = cache_file(self.name, key)
+        if not getattr(self.args, "recollect", False):
+            entry = read_entry(path)
+            if entry_valid(entry, tree):
+                self.collection, self.collect_s, self.cache_path = "cached", round(time.time() - t0, 2), path
+                return entry["data"]
+        data = self._collect_fresh()
+        self.collect_s = round(time.time() - t0, 2)
+        if data is not None:
+            self.collection = "collected"
+            files = entry_files(tree, self.rel, data)
+            if files is not None:
+                write_entry(path, {"data": data, "files": files})
+        return data
+
+    def _collect_fresh(self) -> dict | None:
         """{"items": [[typed id, pytest node id, serial]], "xdist", "args"}; None = no worker, run here."""
         text = script(self.rel, self.runner, self.pyargs, "collect", self.serial_markers)
         out = self.dir / "collect"
@@ -733,6 +836,16 @@ class Run:
 
     # ----- follow -----
 
+    def _check_stale(self) -> None:
+        """A shard that could not find an id it was given means the cached collection was wrong."""
+        if self.collection != "cached":
+            return
+        for s in self.shards:
+            if s.state in ("done", "failed") and s.rc == 4 and any("not found" in t for t in _tail(s.log, 40)):
+                if self.cache_path:
+                    self.cache_path.unlink(missing_ok=True)
+                raise StaleCollection(f"shard {s.index + 1} could not find a test the cached collection listed")
+
     def follow(self) -> None:
         delay = min(wait.FIRST_POLL, self.args.interval)
         while True:
@@ -769,6 +882,7 @@ class Run:
                 if state not in lanes.ACTIVE:
                     ended.append((s, lease, state))
             remote.parallel(lambda t: self._finish_remote(*t), ended)
+            self._check_stale()
             if self.deadline and time.time() >= self.deadline and any(s.state == "running" for s in self.shards):
                 raise TestRunError(f"--timeout {self.args.timeout} passed", wait.TIMEOUT, "timeout")
             time.sleep(delay)
@@ -877,7 +991,8 @@ class Run:
                    "state": s.state, "rc": s.rc, "log": str(s.log) if s.log else None,
                    **({"error": s.error} if s.error else {})} for s in self.shards]
         out = {
-            "run": self.id, "repo": self.name, "counts": counts, "wall_s": round(wall, 2),
+            "run": self.id, "repo": self.name, "collection": self.collection, "collect_s": self.collect_s,
+            "counts": counts, "wall_s": round(wall, 2),
             "predicted_makespan_s": round(self.predicted, 2) if self.predicted else None,
             "actual_makespan_s": round(max(actual), 2) if actual else None,
             "guessed_durations": self.guessed, "shards": shards, "failures": failures,
@@ -950,6 +1065,10 @@ def render(res: dict, lines: int = SUMMARY_LINES) -> str:
     span = ([f"predicted {p:.1f}s"] if p is not None else []) + ([f"actual {a:.1f}s"] if a is not None else [])
     if span:
         head += " · makespan " + ", ".join(span)
+    how = res.get("collection")
+    if how:
+        head += " · " + {"cached": "collection cached", "collected": f"collected in {res.get('collect_s') or 0:.1f}s",
+                         "none": "no collection" + (" (whole suite here)" if res.get("fallback") else "")}[how]
     out = [head]
     budget = max(0, lines)
     shown = 0
@@ -1037,6 +1156,11 @@ def main(args: argparse.Namespace) -> int:
             else:
                 run.start()
                 run.follow()
+    except StaleCollection as e:
+        run.stop_all()
+        note(f"{e}; the cached collection is dropped. Collecting afresh and running once more")
+        args.recollect = True
+        return main(args)
     except TestRunError as e:
         if e.state == "timeout":
             run.stop_all()

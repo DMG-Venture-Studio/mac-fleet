@@ -208,6 +208,7 @@ def suite(worker, monkeypatch, tmp_path):
     monkeypatch.chdir(worker / "pkg")
     shutil.rmtree(config.DURATIONS, ignore_errors=True)
     shutil.rmtree(config.TEST_RUNS, ignore_errors=True)
+    shutil.rmtree(config.COLLECT_CACHE, ignore_errors=True)
     return worker
 
 
@@ -395,3 +396,133 @@ def test_exec_docker_flag_and_auto_detect(worker, monkeypatch):
     assert exec_.build_job(["make", "check"], docker=True)["needs"]["docker"] is True
     for cmd in ("docker compose up -d", "docker-compose run t", "make build && docker buildx bake"):
         assert exec_.build_job([cmd])["needs"]["docker"] is True
+
+
+# ---------- the collection cache ----------
+
+TREE = {"pytest.ini": "b1", "uv.lock": "b2", "requirements-dev.txt": "b3", "src/app.py": "b4",
+        "tests/test_a.py": "b5", "tests/conftest.py": "b6", "README.md": "b7"}
+
+
+def _key(tree=None, runner=("pytest",), args=("-q",), rel="", markers=("serial",), plugin="p"):
+    return testrun.collection_key(tree or TREE, list(runner), list(args), rel, list(markers), plugin)
+
+
+@pytest.mark.parametrize("change", [
+    {"tree": {**TREE, "pytest.ini": "x"}},
+    {"tree": {**TREE, "uv.lock": "x"}},
+    {"tree": {**TREE, "requirements-dev.txt": "x"}},
+    {"tree": {**TREE, "tests/test_new.py": "x"}},
+    {"tree": {k: v for k, v in TREE.items() if k != "tests/test_a.py"}},
+    {"runner": ("uv", "run", "pytest")}, {"args": ("-q", "-k", "a")}, {"rel": "pkg"}, {"markers": ()}, {"plugin": "q"},
+])
+def test_collection_key_changes_with_each_input(change):
+    assert _key(**change) != _key()
+
+
+def test_collection_key_ignores_what_a_source_or_test_edit_changes():
+    edited = {**TREE, "src/app.py": "new", "tests/test_a.py": "new", "tests/conftest.py": "new", "README.md": "new"}
+    assert _key(edited) == _key()
+
+
+def test_entry_validity_follows_each_recorded_file():
+    entry = {"data": {"items": [["a", "a", False]]}, "files": {"tests/test_a.py": "b5", "tests/conftest.py": "b6"}}
+    assert testrun.entry_valid(entry, TREE)
+    assert not testrun.entry_valid(entry, {**TREE, "tests/test_a.py": "x"})
+    assert not testrun.entry_valid(entry, {**TREE, "tests/conftest.py": "x"})
+    assert not testrun.entry_valid(entry, {**TREE, "other/conftest.py": "x"})  # a conftest the entry never saw
+    assert not testrun.entry_valid(entry, {k: v for k, v in TREE.items() if k != "tests/test_a.py"})
+    for bad in (None, {}, {"data": {}, "files": {}}, {"data": {"items": []}, "files": {}}, {"data": {"items": [1]}, "files": []}):
+        assert not testrun.entry_valid(bad, TREE)
+
+
+def _run(capsys, *extra):
+    rc, out, err = _test(capsys, "--json", "--collect-local", "--shards", "1", *extra, "--", "-m", "not serial", "tests")
+    r = json.loads(out)
+    return rc, r, err
+
+
+def _commit(repo, msg="more"):
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", msg], check=True)
+
+
+def _entries():
+    return sorted(config.COLLECT_CACHE.rglob("*.json"))
+
+
+@needs_tmux
+def test_a_second_run_uses_the_cached_collection(suite, capsys):
+    rc, first, _ = _run(capsys)
+    assert first["collection"] == "collected" and first["collect_s"] is not None and len(_entries()) == 1
+    rc, second, _ = _run(capsys)
+    assert second["collection"] == "cached" and second["counts"] == first["counts"]
+    rc, third, _ = _run(capsys, "--recollect")
+    assert third["collection"] == "collected" and third["counts"] == first["counts"]
+    rc, out, err = _test(capsys, "--collect-local", "--shards", "1", "--", "-m", "not serial", "tests")
+    assert out.splitlines()[0].endswith("collection cached")
+
+
+@needs_tmux
+def test_a_source_edit_still_hits_but_test_and_file_changes_collect_afresh(suite, capsys):
+    (suite / "pkg" / "helper.py").write_text("X = 1\n")
+    _commit(suite)
+    assert _run(capsys)[1]["collection"] == "collected"
+    (suite / "pkg" / "helper.py").write_text("X = 2\n")
+    assert _run(capsys)[1]["collection"] == "cached"
+    math = suite / "pkg" / "tests" / "test_math.py"
+    math.write_text(math.read_text() + "\ndef test_added():\n    pass\n")
+    r = _run(capsys)[1]
+    assert r["collection"] == "collected" and r["counts"]["passed"] >= 1
+    (suite / "pkg" / "tests" / "test_extra.py").write_text("def test_extra():\n    pass\n")
+    assert _run(capsys)[1]["collection"] == "collected"
+    (suite / "pkg" / "tests" / "test_extra.py").unlink()
+    assert _run(capsys)[1]["collection"] == "cached"  # the tree is the one stored two runs ago
+    (suite / "pkg" / "tests" / "test_io.py").unlink()
+    assert _run(capsys)[1]["collection"] == "collected"
+
+
+@needs_tmux
+def test_a_test_added_to_a_file_with_every_test_deselected_collects_afresh(suite, capsys):
+    only_slow = suite / "pkg" / "tests" / "test_only_slow.py"
+    only_slow.write_text("import pytest\n\n@pytest.mark.slow\ndef test_s():\n    pass\n")
+    args = ("-m", "not slow and not serial")
+    rc, out, _ = _test(capsys, "--json", "--collect-local", "--shards", "1", "--", *args, "tests")
+    assert json.loads(out)["collection"] == "collected"
+    only_slow.write_text(only_slow.read_text() + "\ndef test_fast():\n    pass\n")
+    rc, out, _ = _test(capsys, "--json", "--collect-local", "--shards", "1", "--", *args, "tests")
+    r = json.loads(out)
+    assert r["collection"] == "collected" and r["counts"]["passed"] >= 1
+    assert not r["not_run"]
+
+
+@needs_tmux
+def test_a_corrupt_or_truncated_entry_is_a_miss(suite, capsys):
+    first = _run(capsys)[1]
+    (entry,) = _entries()
+    entry.write_text(entry.read_text()[:40])
+    again = _run(capsys)[1]
+    assert again["collection"] == "collected" and again["counts"] == first["counts"]
+    entry.write_text("[]")
+    assert _run(capsys)[1]["collection"] == "collected"
+
+
+@needs_tmux
+def test_ids_that_no_longer_exist_drop_the_entry_and_the_run_collects_afresh(suite, capsys):
+    first = _run(capsys)[1]
+    (entry,) = _entries()
+    data = json.loads(entry.read_text())
+    data["data"]["items"].append(["tests/test_math.py::test_gone", "pkg/tests/test_math.py::test_gone", False])
+    entry.write_text(json.dumps(data))
+    rc, r, err = _run(capsys)
+    assert r["collection"] == "collected" and r["counts"] == first["counts"] and rc == 1
+    assert "cached collection is dropped" in err and "Collecting afresh" in err
+    assert "test_gone" not in json.dumps(r["failures"]) and not r["not_run"]
+
+
+def test_the_summary_names_the_collection():
+    base = {"counts": {"passed": 1}, "wall_s": 1.0, "shards": [], "failures": [], "junit": "/r/junit.xml", "dir": "/r"}
+    line = lambda **kw: testrun.render({**base, **kw}).splitlines()[0]  # noqa: E731
+    assert line(collection="cached").endswith("collection cached")
+    assert line(collection="collected", collect_s=2.34).endswith("collected in 2.3s")
+    assert line(collection="none", fallback="no workers").endswith("no collection (whole suite here)")
