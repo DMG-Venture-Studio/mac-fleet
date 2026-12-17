@@ -565,11 +565,10 @@ class Run:
         if self.wait_max_text is None:
             self.wait_max_text = DEFAULT_WAIT_MAX
         try:
-            wait_max = wait.parse_duration(self.wait_max_text)
+            self.wait_max = wait.parse_duration(self.wait_max_text)
         except ValueError as e:
             raise ValueError(f"--wait-max: {e}") from None
         self.waited_s = float(getattr(args, "carried_waited_s", 0))  # a retry carries what the first try waited
-        self.wait_left = max(0.0, wait_max - self.waited_s)
         self.state = "placing"
         self.local = False  # set once the run is decided to run here: it then takes nothing from the fleet
         self.share_shards: int | None = None
@@ -600,17 +599,20 @@ class Run:
 
     def _until_room(self, attempt):
         """Call attempt(fresh) until it is not ("wait", why, reprobe_now); a waiting run holds nothing.
-        Returns the attempt's last answer, or raises when --wait-max or --timeout passes first."""
+        Returns the attempt's last answer, or raises when --wait-max or --timeout passes first. --wait-max
+        bounds the run's waiting in all: each wait gets only what earlier waits left (`waited_s`)."""
         fresh, t_wait, last_probe = getattr(self.args, "fresh", False), None, time.time()
         while True:
             res = attempt(fresh)
             if res[0] != "wait":
                 if t_wait is not None:
+                    self.waited_s = mark + time.time() - t_wait  # the last nap was waiting too
                     self.set_state("placing")
                 return res
             why = res[1]
             if t_wait is None:
-                if self.wait_left <= 0:
+                budget = self.wait_max - self.waited_s
+                if budget <= 0:
                     raise TestRunError(f"no lane came free within {self.wait_max_text} ({why})", wait.NOTHING_FITS,
                                        "nothing_fits")
                 t_wait, mark = time.time(), self.waited_s
@@ -618,13 +620,13 @@ class Run:
                 self.set_state("waiting")
             elapsed = time.time() - t_wait
             self.waited_s = mark + elapsed
-            if elapsed >= self.wait_left:
+            if elapsed >= budget:
                 raise TestRunError(f"no lane came free within {self.wait_max_text} ({why})", wait.NOTHING_FITS,
                                    "nothing_fits")
             left = self._left()
             if left is not None and left <= 0:
                 raise TestRunError(f"--timeout {self.args.timeout} passed", wait.TIMEOUT, "timeout")
-            nap = min(self.args.interval, self.wait_left - elapsed)
+            nap = min(self.args.interval, budget - elapsed)
             time.sleep(max(0.0, min(nap, left) if left is not None else nap))
             fresh = res[2] or time.time() - last_probe >= REPROBE_S
             if fresh:

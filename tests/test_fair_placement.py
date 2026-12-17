@@ -320,3 +320,56 @@ def test_two_runs_started_together_both_get_workers_and_neither_over_its_share(s
         par = [s for s in r["shards"] if not s["serial"]]
         assert r["share_shards"] == 2 and 1 <= len(par) <= 2 + 1, r["shards"]
     assert _active() == []
+
+
+# ---------- --wait-max bounds a run's waiting in all ----------
+
+class _Clock:
+    def __init__(self):
+        self.t = 1_000_000.0
+
+    def time(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += max(0.0, s)
+
+
+# (limit, carried from a stale-collection retry, each wait's seconds until room; None: never)
+WAIT_CASES = [
+    ("collection waits, then the shards never fit", 4, 0, [3, None]),
+    ("collection fits at once, the shards never", 4, 0, [0, None]),
+    ("two short waits, then one that never ends", 4, 0, [1, 1.5, None]),
+    ("a retry carries most of the limit", 4, 3, [None]),
+    ("a retry carries the whole limit", 4, 4, [None]),
+    ("a retry carries more than the limit", 4, 9, [None]),
+    ("collection alone outlasts the limit", 4, 0, [None]),
+    ("no waiting allowed", 0, 0, [None]),
+    ("no waiting allowed, collection fits", 0, 0, [0, None]),
+]
+
+
+@pytest.mark.parametrize("label,limit,carried,waits", WAIT_CASES, ids=[c[0] for c in WAIT_CASES])
+def test_wait_max_bounds_every_wait_of_a_run_together(suite, monkeypatch, label, limit, carried, waits):
+    import argparse
+    import types
+    args = argparse.Namespace(pytest_args=[], runner=RUNNER, junitxml=None, timeout=None, wait_max=f"{limit:g}s",
+                              interval=0.2, fresh=False, docker=False, secret=None, carried_waited_s=carried)
+    run = testrun.Run(args, note=lambda *a, **k: None)
+    clock = _Clock()
+    monkeypatch.setattr(testrun, "time", types.SimpleNamespace(time=clock.time, sleep=clock.sleep))
+    t0 = clock.t
+    with pytest.raises(testrun.TestRunError) as e:
+        for room_after in waits:
+            start = clock.t
+
+            def attempt(fresh, start=start, room_after=room_after):
+                if room_after is not None and clock.t - start >= room_after:
+                    return "ok", None, False
+                return "wait", "w1: no free lanes", False
+
+            assert run._until_room(attempt)[0] == "ok"
+    assert e.value.code == wait.NOTHING_FITS
+    assert run.waited_s <= max(limit, carried) + 1e-6, run.waited_s
+    assert clock.t - t0 <= max(0, limit - carried) + 1e-6
+    fairshare.remove(run.id)
