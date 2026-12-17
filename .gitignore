@@ -1,6 +1,6 @@
 # Private keys and per-run state live here. Never commit it.
 state/
-.venv/
+.venv
 __pycache__/
 .pytest_cache/
 # The inbox other sessions drop files into; handled items move to their home or are deleted.
