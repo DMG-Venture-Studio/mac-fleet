@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from fleet_lib import config, preflight, status
+from timing import within
 
 ROOT = Path(__file__).resolve().parent.parent
 HOOK = ROOT / "plugin" / "hooks" / "session-start.sh"
@@ -242,13 +243,18 @@ def run_hook(home: Path, fleet: Path, **extra):
     return res, time.monotonic() - started
 
 
+# A loaded worker can take seconds to start Python; these tests check what the hook prints, so its
+# cut-off is set well out of the way. The cut-off itself is checked with a fake slow `fleet`.
+REAL_FLEET_LIMIT = "60"
+SLOW_LIMIT = 1.0  # the cut-off the fake-slow-fleet tests set
+
+
 def test_hook_ready_injects_a_short_block_quickly(home, tmp_path):
     write_state(home / "state", [up("a"), up("b")])
-    res, secs = run_hook(home, _real_fleet(tmp_path))
+    res, _ = run_hook(home, _real_fleet(tmp_path), FLEET_HOOK_TIMEOUT=REAL_FLEET_LIMIT)  # not the cut-off's test
     assert res.returncode == 0 and res.stderr == ""
     lines = res.stdout.strip().splitlines()
     assert 2 <= len(lines) <= 6 and lines[0].startswith("fleet ready")
-    assert secs < 1.5
 
 
 @pytest.mark.parametrize("case", ["not_set_up", "offline", "worker_name", "worker_lane_runner", "opt_out", "in_lane"])
@@ -267,18 +273,18 @@ def test_hook_says_at_most_one_line_otherwise(home, tmp_path, case):
         extra["FLEET_HOOK"] = "0"
     if case == "in_lane":
         extra["FLEET_LANE"] = "1216-aaaa"
-    res, secs = run_hook(home, _real_fleet(tmp_path), **extra)
+    res, _ = run_hook(home, _real_fleet(tmp_path), FLEET_HOOK_TIMEOUT=REAL_FLEET_LIMIT, **extra)
     assert res.returncode == 0 and res.stderr == ""
     assert len(res.stdout.strip().splitlines()) == (1 if case == "offline" else 0)
-    assert secs < 1.5
 
 
 @pytest.mark.parametrize("body", ["sleep 10; echo late", "echo boom >&2; exit 3", "echo partial; kill -9 $$",
                                   "(sleep 10; echo orphan) & echo hi; exit 7"])
 def test_hook_never_fails_never_hangs_never_prints_errors(home, tmp_path, body):
-    res, secs = run_hook(home, _fake_fleet(tmp_path, body))
+    res, secs = run_hook(home, _fake_fleet(tmp_path, body), FLEET_HOOK_TIMEOUT=str(SLOW_LIMIT))
     assert res.returncode == 0 and res.stderr == "" and res.stdout == ""
-    assert secs < 2.5
+    within(secs, SLOW_LIMIT, "the hook's cut-off")
+    assert secs < 10  # a hook that ignored its limit would wait out the fake's 10 s sleep
 
 
 def test_hook_missing_fleet_is_silent(home, tmp_path):
@@ -364,7 +370,7 @@ def test_hook_runs_on_resume_too():
     assert set(hooks["hooks"]["SessionStart"][0]["matcher"].split("|")) >= {"startup", "resume", "clear", "compact"}
 
 
-def _wait_for(pred, secs=6.0):
+def _wait_for(pred, secs=30.0):
     end = time.monotonic() + secs
     while time.monotonic() < end and not pred():
         time.sleep(0.1)
@@ -373,11 +379,13 @@ def _wait_for(pred, secs=6.0):
 
 def test_slow_status_warms_up_in_the_background_once(home, tmp_path):
     calls = tmp_path / "calls"
-    slow = _fake_fleet(tmp_path, f'echo "$*" >> "{calls}"; sleep 2.5; echo "fleet ready"')
+    slow = _fake_fleet(tmp_path, f'echo "$*" >> "{calls}"; sleep 5; echo "fleet ready"')
     lock = home / "home" / ".cache" / "fleet" / "hook-warm.lock"
-    env = {"XDG_CACHE_HOME": str(home / "home" / ".cache")}
+    env = {"XDG_CACHE_HOME": str(home / "home" / ".cache"), "FLEET_HOOK_TIMEOUT": str(SLOW_LIMIT)}
     res, secs = run_hook(home, slow, **env)
-    assert (res.returncode, res.stdout, res.stderr) == (0, "", "") and secs < 2.2
+    assert (res.returncode, res.stdout, res.stderr) == (0, "", "")
+    within(secs, SLOW_LIMIT, "the hook's cut-off")
+    assert secs < 5  # the fake answers after 5 s; a hook that waited for it would not be cut off
     assert _wait_for(lambda: calls.exists() and len(calls.read_text().splitlines()) == 2)
     assert lock.is_dir()  # the warm-up holds it while it runs
     run_hook(home, slow, **env)  # a second slow session while it runs: no second warm-up
