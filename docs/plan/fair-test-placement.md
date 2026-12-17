@@ -50,8 +50,6 @@ Tried to break (the red lane attempts at least these):
 
 Blocking open questions: none
 
-New open questions (written to docs/open on approval):
-- wait-structural-misfit: when every reachable worker is a `misfit`, should `fleet test` run here or refuse? Recommendation: run here, split across local processes, with the first-line notice naming the misfit, because waiting cannot help and the local run is split, bounded and announced. It widens the roadmap's "runs here only when no worker is reachable or asked".
-- fair-share-cap-measurement: the measurement above cannot tell the two cap options apart: an unplanned run counts as an equal split, so both give the large run half the pool unless the small run has planned first, and a large run placed before the small run's record exists fails the small-run criterion under every option. Recommendation: decide max-min outright (it holds for any number of runs) and measure only that it meets the criterion with the small run planned first; a third review pass found this where pass 2 folded, so it is not folded again.
+New open questions (written to docs/open on approval, each with its recommendation, taken above): `wait-structural-misfit`, `fair-share-cap-measurement`.
 
 Review: three passes. Pass 1, 6 major; pass 2, 3 major; both folded. Pass 3, Fold and approve: 1 folded, 1 left as `fair-share-cap-measurement`.
