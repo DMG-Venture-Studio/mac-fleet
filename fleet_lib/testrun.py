@@ -202,6 +202,37 @@ def _named_files(tree: dict[str, str], pyargs: list[str], rel: str) -> dict[str,
     return out
 
 
+# pytest's short options that take no value, so another option's letter may follow one in the same token.
+_SHORT_FLAGS = set("xvqslhV")
+# pytest's short options that take a value: whatever follows one in the same token is that value.
+_SHORT_VALUED = set("kmorWn")
+
+
+def args_cacheable(pyargs: list[str]) -> bool:
+    """Whether a collection under these pytest arguments may be read from or written to the cache.
+
+    Only when they name no file of configuration or arguments and no plugin: no `-c` or
+    `--config-file`, no `@file` of more arguments, no `-p`. What such a file or module does to the
+    test list cannot be seen from the snapshot's names and configuration files, so a run that names
+    one always collects afresh. Every token is read as if it could be an option, and a short option
+    this does not know is read as a flag, so a doubtful spelling collects afresh rather than hits."""
+    for a in pyargs:
+        if a.startswith("@"):
+            return False
+        if a.startswith("--"):
+            name = a.partition("=")[0]
+            if len(name) >= len("--con") and "--config-file".startswith(name):
+                return False  # the option, or an abbreviation an option parser may accept
+        elif a.startswith("-"):
+            for ch in a[1:]:
+                if ch in "cp":
+                    return False
+                if ch in _SHORT_VALUED or ch == "=":
+                    break
+                # a flag, known (`_SHORT_FLAGS`) or not: the next letter may be another option
+    return True
+
+
 def collection_key(tree: dict[str, str], runner: list[str], pyargs: list[str], rel: str,
                    serial_markers: list[str], plugin_hash: str) -> str:
     """The cache key: what decides which tests exist that a source edit cannot change.
@@ -611,7 +642,8 @@ class Run:
         key = collection_key(tree, self.runner, self.pyargs, self.rel, self.serial_markers,
                              hashlib.sha256(PLUGIN.read_bytes()).hexdigest())
         path = cache_file(self.name, key)
-        if not getattr(self.args, "recollect", False):
+        cacheable = args_cacheable(self.pyargs)
+        if cacheable and not getattr(self.args, "recollect", False):
             entry = read_entry(path)
             if entry_valid(entry, tree):
                 self.collection, self.collect_s, self.cache_path = "cached", round(time.time() - t0, 2), path
@@ -621,7 +653,7 @@ class Run:
         if data is not None:
             self.collection = "collected"
             files = entry_files(tree, self.rel, data)
-            if files is not None:
+            if cacheable and files is not None:
                 write_entry(path, {"data": data, "files": files})
         return data
 
