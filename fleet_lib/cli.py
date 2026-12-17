@@ -393,7 +393,7 @@ def _why_nothing(d) -> str:
     """One short reason no worker took the job, for the fallback line."""
     if not d.rejected:
         return "no workers set up" if not d.ranked else d.reason
-    if all(r.startswith("unreachable") for r in d.rejected.values()):
+    if all(k == "unreachable" for k in d.rejected_kinds.values()):
         return "no worker reachable"
     return "no worker fits (" + "; ".join(f"{h}: {r}" for h, r in list(d.rejected.items())[:3]) + ")"
 

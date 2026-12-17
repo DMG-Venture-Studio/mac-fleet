@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field
 
 from .config import check_secret_names
 
+REJECT_KINDS = ("unreachable", "capacity", "misfit", "stale_probe")
 LINK_POINTS = {"lan": 10, "direct": 5, "unknown": 3, "relay": 0}
 IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@+-]*$")
 
@@ -115,49 +116,58 @@ class Decision:
     reason: str
     ranked: list[dict] = field(default_factory=list)
     rejected: dict[str, str] = field(default_factory=dict)
+    rejected_kinds: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
-def _reject(view: dict, needs: Needs, pending: int, cpu_used: int = 0) -> str | None:
+def _reject(view: dict, needs: Needs, pending: int, cpu_used: int = 0) -> tuple[str, str] | None:
+    """Why this worker can't take the job, as (reason, kind), or None. `capacity` means it would fit once
+    something frees up (or a relayed link turns direct); `misfit` never will; the kinds are REJECT_KINDS."""
     if not view.get("provisioned"):
-        return "not provisioned; run `fleet up`"
+        return "not provisioned; run `fleet up`", "misfit"
     if not view.get("reachable"):
-        return f"unreachable ({view.get('error', 'no answer')})"
+        return f"unreachable ({view.get('error', 'no answer')})", "unreachable"
     if not view.get("lane_runner"):
-        return "lane runner missing; run `fleet up`"
+        return "lane runner missing; run `fleet up`", "misfit"
     if needs.arch != "any" and view.get("arch") != needs.arch:
-        return f"arch is {view.get('arch')}, job needs {needs.arch}"
+        return f"arch is {view.get('arch')}, job needs {needs.arch}", "misfit"
     if not view.get("on_ac", True):
-        return "on battery"
+        return "on battery", "misfit"
     if needs.docker and not view.get("docker"):
-        return "OrbStack (Docker engine) isn't running"
+        return "OrbStack (Docker engine) isn't running", "misfit"
     # In a container lane the tools come from the image, not the worker.
     missing = [] if needs.image else [t for t in needs.tools if not view.get("tools", {}).get(t)]
     if missing:
-        return f"missing {', '.join(missing)}"
+        return f"missing {', '.join(missing)}", "misfit"
     if needs.scoped_secrets and view.get("lane_features") is not None and "scoped-secrets" not in view["lane_features"]:
-        return "lane runner predates scoped secrets for agent lanes; run `fleet up`"
+        return "lane runner predates scoped secrets for agent lanes; run `fleet up`", "misfit"
     if needs.secrets:
-        why = secrets_gap(view, needs.secrets)
-        if why:
-            return why
-    free_lanes = view.get("lanes_capacity", 0) - view.get("lanes_running", 0) - pending
-    if free_lanes < 1:
-        return f"no free lanes ({view.get('lanes_running', 0)} running, {pending} starting, capacity {view.get('lanes_capacity', 0)})"
+        gap = secrets_gap(view, needs.secrets)
+        if gap:
+            return gap, ("stale_probe" if "not checked by the last probe" in gap else "misfit")
+    capacity = view.get("lanes_capacity", 0)
     threads = view.get("cpus") or 0
+    total_gb = view.get("mem_total_gb", 0)
+    if capacity < 1:
+        return f"no lanes (capacity {capacity})", "misfit"
+    if threads and needs.cpus > threads:
+        return f"{threads} CPU threads, job needs {needs.cpus}", "misfit"
+    if needs.ram_gb and total_gb < needs.ram_gb:
+        return f"{total_gb:.0f} GB in total, job needs {needs.ram_gb:g}", "misfit"
+    free_lanes = capacity - view.get("lanes_running", 0) - pending
+    if free_lanes < 1:
+        return f"no free lanes ({view.get('lanes_running', 0)} running, {pending} starting, capacity {capacity})", "capacity"
     if threads:
-        if needs.cpus > threads:
-            return f"{threads} CPU threads, job needs {needs.cpus}"
         busy = cpu_busy(view, pending, cpu_used)
         if threads - busy < needs.cpus:
-            return f"{max(0, threads - busy)} of {threads} CPU threads free, job needs {needs.cpus}"
-    free_gb = view.get("mem_total_gb", 0) * view.get("mem_free_pct", 0) / 100
+            return f"{max(0, threads - busy)} of {threads} CPU threads free, job needs {needs.cpus}", "capacity"
+    free_gb = total_gb * view.get("mem_free_pct", 0) / 100
     if needs.ram_gb and free_gb < needs.ram_gb:
-        return f"{free_gb:.0f} GB free, job needs {needs.ram_gb:g}"
+        return f"{free_gb:.0f} GB free, job needs {needs.ram_gb:g}", "capacity"
     if needs.data == "heavy" and view.get("link", {}).get("class") == "relay":
-        return "relayed link; heavy-data jobs need a direct path"
+        return "relayed link; heavy-data jobs need a direct path", "capacity"
     return None
 
 
@@ -214,12 +224,12 @@ def place(needs: Needs, views: list[dict], pending: dict[str, int] | None = None
         return Decision("local", "interactive work stays on this machine")
     if needs.est_min is not None and needs.est_min < local_below_min:
         return Decision("local", f"estimated {needs.est_min:g} min; under {local_below_min:g} min the hand-off costs more than it saves")
-    ranked, rejected = [], {}
+    ranked, rejected, kinds = [], {}, {}
     for v in views:
         p, c = pending.get(v["name"], 0), cpu_used.get(v["name"], 0)
-        why_not = _reject(v, needs, p, c)
-        if why_not:
-            rejected[v["name"]] = why_not
+        no = _reject(v, needs, p, c)
+        if no:
+            rejected[v["name"]], kinds[v["name"]] = no
             continue
         s, why = score(v, needs, p, c)
         ranked.append({"host": v["name"], "score": s, "why": why, "busy": v.get("lanes_running", 0) + p})
@@ -227,6 +237,6 @@ def place(needs: Needs, views: list[dict], pending: dict[str, int] | None = None
     for r in ranked:
         del r["busy"]
     if not ranked:
-        return Decision(None, "no host fits; run it here or wait", ranked, rejected)
+        return Decision(None, "no host fits; run it here or wait", ranked, rejected, kinds)
     top = ranked[0]
-    return Decision(top["host"], top["why"], ranked, rejected)
+    return Decision(top["host"], top["why"], ranked, rejected, kinds)
