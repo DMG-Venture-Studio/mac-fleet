@@ -1,4 +1,11 @@
-## detach-and-fast-tests
+# Source: detach-and-fast-tests stopped passing its proof
+
+Recorded 2026-12-17 by the handoff. The done entry as it stood, then the failing output, verbatim.
+
+---
+
+## The done entry
+
 
 Date: 2026-12-17
 
@@ -25,3 +32,7 @@ Taken: collect-cache-outside-key: "accept it for this gate, because keying on ev
 Taken: detached-unwaited-cleanup: "leave it to fleet gc and fleet collect --clean as for any lane, rather than adding a reaper the stage does not need." Taken on its recommendation under the standing order of 2026-12-16; not answered by the owner, who may overrule it through /serial-build:intake.
 
 <!-- ship-gate 1362508736-5011 -->
+
+## The failing output
+
+    ./fleet test -q --timeout 10m -- tests: 1 failed, 921 passed. FAILED tests/test_red_detach_any_order.py::test_wait_any_returns_the_earliest_finisher_after_both_ended (tests/test_red_detach_any_order.py:30): AssertionError: could not make both jobs end inside one second (a timing-dependent test, on the workers, at 38b0599)
