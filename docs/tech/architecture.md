@@ -10,6 +10,10 @@ changes; the history is in `docs/decisions/`. Never holds status or plans.
 
 **Placement is reserved under a lock.** Parallel jobs spread across workers instead of piling onto one.
 
+**A detached job is a handle with a record.** `fleet exec --detach` writes a record under `<state>/detached/<handle>/` and `fleet wait` accepts only handles that have one, so it never touches a lane started by `fleet run` or a test shard. A job that ran on a worker is that lane; one no worker could take runs here, in the background, on a checkout of the snapshot (not the live tree, which the session keeps editing). Its state is files: the job is running while a lock file is held, ended when its exit-code file exists, lost when the lock is free and the file is missing, so nothing depends on a process id staying unique.
+
+**`fleet test` keeps each repository's collected test ids.** They are stored under `<state>/collect-cache/<repository>/`, so a second run skips the collection lane. The key is the snapshot's test configuration and lock files by content, the names of every Python file, the runner, the arguments and the plugin; each entry also records the content of every test module and `conftest.py`. A source edit still hits, because the key holds names and only tests and conftests are checked by content. A test list built from data outside those files can change without a miss; a shard that cannot find an id then drops the entry and the run collects afresh once. `--recollect` ignores the cache.
+
 ## Worker lane runner
 
 **A shell script, so a worker needs nothing installed.** It runs each lane in its own tmux session and records the outcome where the driver can read it.

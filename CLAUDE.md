@@ -50,5 +50,5 @@ Commit finished, proven work, push it and merge once CI is green, without asking
 ```
 uv run --group dev pytest -q                 # the whole suite here
 ./fleet test -q -- tests                      # the whole suite, split across the fleet
-shellcheck bootstrap.sh fleet worker/lane     # shell lint (in CI)
+shellcheck bootstrap.sh fleet worker/lane tests/proof_detach.sh tests/proof_collect_cache.sh  # shell lint (in CI)
 ```

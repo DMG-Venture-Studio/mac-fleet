@@ -20,6 +20,18 @@ fleet exec -q --cpus 8 -- 'uv run pytest -n $FLEET_CPUS'   # threads it may use;
 
 `fleet exec` sends the working tree as it is (uncommitted and untracked files included; nothing in the repo changes), picks a worker, runs the command in the same subfolder, streams the output and exits with the command's own status. When no worker fits or answers, or the hand-off fails before the command starts, it runs the command here instead, in your directory, and says so in one stderr line (`fleet: no worker reachable; running here instead`); you don't need to do anything. `--remote-only` turns that off; `--local-ok` is accepted and changes nothing. `$FLEET_CPUS` is the number of CPU threads the command was given (`--cpus N`, default 4): use it for `pytest -n`, `make -j` and the like. The command runs under sh rules (an unquoted `$var` splits into words, as in bash), with `~/.local/bin` first on `PATH`. Options go before `--`. `-q` drops fleet's own progress lines (sending the tree, which worker, the log path, cleanup), so a success shows only the command's output; warnings, the `running here instead` line, where a failed lane was kept and `FLEET-ERROR` still show. Leave it off when you want to watch where the job went. One argument is a shell line (`fleet exec -- 'make test && make lint'`); several are passed as exact words. Secrets go by name: `--secret NAME`. The command runs in a warm slot that keeps `.venv`, `node_modules` and the like from the last run on that repo, so repeated execs skip setup; the repo's `.fleet/lane-pre.sh` and `.fleet/lane-post.sh` run around it (see reference/lanes.md).
 
+**Keep working while it runs: `--detach`.** When you have other work to do, start the job and come back for it:
+
+```sh
+h1=$(fleet exec --detach -q -- make check)        # prints only the handle and returns at once
+h2=$(fleet exec --detach -q -- 'make docs')
+# ... edit, read, run quick local checks ...
+fleet wait --any "$h1" "$h2"        # the first to end: its output on stdout, `fleet: <handle> <state> rc=<n>` on stderr
+fleet wait "$h2"                    # the rest; several handles without --any wait for all
+```
+
+`fleet wait` exits with the job's own status; `--any` returns as soon as one ends and the others stay waitable, so call it again on what is left. Add `--timeout 10m` so a hung worker never holds you (exit 124, the jobs keep running). A handle that already ended returns the same output and status every time. An unknown handle is named on stderr (`fleet: unknown handle <x>`) and the others still come back; if none is known, `fleet: FLEET-ERROR 125` and exit 125, never read as the job's own code. `--detach` takes no `--pull` or `--timeout` (both need someone waiting). With no worker it runs here in the background on a copy of the tree as it was when you started it, so edits made afterwards are not seen, and the copy is cold: no `.git`, no ignored files, so the repo's `.fleet/lane-pre.sh` does the setup. Handles nobody waits on keep their slot on the worker until `fleet collect <handle> --clean` or `fleet gc`.
+
 **pytest suites: `fleet test`.** For a pytest suite, don't hand-shard: one command splits it by test id across every free lane and gives back one result.
 
 ```sh
@@ -30,7 +42,7 @@ fleet test -q --runner "uv run --group dev pytest" -- tests/   # when pytest nee
 fleet test -q --docker --secret DATABASE_URL -- tests/        # a suite that needs Docker or a secret on the worker
 ```
 
-It collects once, balances by learned per-test durations, runs each shard as a lane (`-n $FLEET_CPUS` with xdist), merges one junit and prints a short summary: counts, wall time, predicted vs actual makespan, the failures (node id and the first lines of the error) and where the full logs are. Read the summary, not the logs, unless a failure needs more. Exit 0 means all passed, 1 test failures (treat them like local failures: fix and `--rerun-failed`), 2-5 pytest couldn't run or collect (the stderr shows pytest's last lines). With no worker free it runs the whole suite here and says so in one line. `--json` gives the same as one object; `reference/test.md` has the details.
+It collects once (the next run with the same test files and arguments reuses that collection, and the summary's first line says `collection cached`; `--recollect` forces a fresh one), balances by learned per-test durations, runs each shard as a lane (`-n $FLEET_CPUS` with xdist), merges one junit and prints a short summary: counts, wall time, predicted vs actual makespan, the failures (node id and the first lines of the error) and where the full logs are. Read the summary, not the logs, unless a failure needs more. Exit 0 means all passed, 1 test failures (treat them like local failures: fix and `--rerun-failed`), 2-5 pytest couldn't run or collect (the stderr shows pytest's last lines). With no worker free it runs the whole suite here and says so in one line. `--json` gives the same as one object; `reference/test.md` has the details.
 
 **Splitting other work.** For other work that shards (`--shard i/n`, per-package builds, a test matrix, a non-pytest runner):
 
