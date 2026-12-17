@@ -164,7 +164,7 @@ echo "macOS:    $(sw_vers -productVersion)"
 echo "Packages: $([[ "$PM" == macports ]] && echo "MacPorts $("$PORT" version 2>/dev/null | awk '{print $2}')" || echo Homebrew)"
 echo "Account:  $(id -un)"
 echo "Tailnet:  ${HOST} ${TS_IP:-unknown}"
-if fdesetup status 2>/dev/null | grep -q "is On"; then
+if grep -q "is On" <<<"$(fdesetup status 2>/dev/null)"; then
   echo "Warning:  FileVault is on. After a reboot this Mac waits at the unlock screen and nothing runs"
   echo "          until someone types the password. Use 'sudo fdesetup authrestart' for planned reboots."
 fi
