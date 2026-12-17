@@ -21,3 +21,9 @@ Date: 2026-12-17. Decided under the owner's standing order to build until exec-a
 ## Reopens if
 
 Small runs started just after a large one must also finish in time: then a placed run would have to give lanes back as others arrive (a structural change to what a run holds), or a run would have to place only after a short settling pause.
+
+## Owner's answer
+
+Fili, 2026-12-17, on reading this decision: "can the fleet plugin quickly size up current + total capacity and divide from there? assume there's another project leveraging the workers, you'd want some mechanism to quickly say "ive sized up my runs, here's whats running right now, here's the capacity i've got" this would allow them to decide a big run can take up most capacity + their own small run, or if another session is leveraging compute it might wait until their big run is finished, start the small run, and then queue up the big run when capacity frees up."
+
+Max-min stays the floor fleet enforces between runs. The capacity view and queued starts he describes are scope for `driver-load-guard`, so a caller sees the whole picture and orders its own runs, and the small-run-after-large-run cost above is answered there.
