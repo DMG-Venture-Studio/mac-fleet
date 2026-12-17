@@ -1,5 +1,9 @@
 # fair-test-placement
 
+Taken: wait-structural-misfit: "run here, split across local processes, with the first-line notice naming the misfit, because waiting cannot help and the local run is split, bounded and announced. It widens the roadmap's "runs here only when no worker is reachable or asked"." Taken on its recommendation under the standing order of 2026-12-17; not answered by the owner, who may overrule it through /serial-build:intake.
+
+Taken: fair-share-cap-measurement: "decide max-min outright (it holds for any number of runs) and measure only that it meets the criterion with the small run planned first; a third review pass found this where pass 2 folded, so it is not folded again." Taken on its recommendation under the standing order of 2026-12-17; not answered by the owner, who may overrule it through /serial-build:intake.
+
 Acceptance: Two `fleet test` runs started in the same second from two checkouts, together wanting more than the fleet's free threads, both get worker shards before either's first shard ends, neither over its share, and both summaries say workers: "Test runs share the fleet and never swamp this Mac."
 
 Demo by: agent (a command-line gate with exact outputs; see `project-scope`)
