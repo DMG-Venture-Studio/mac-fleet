@@ -43,3 +43,279 @@ def test_each_reject_branch_has_its_kind(label, vkw, nkw, kind):
     assert d.host is None
     assert d.rejected_kinds == {"w": kind}
     assert kind in REJECT_KINDS and d.rejected["w"]
+
+
+# ---------- fair share, on its own ----------
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+from fleet_lib import cli, config, fairshare, lanes, probe, testrun, wait
+from fleet_lib.place import Decision
+from test_fleet_test import RUNNER, SUITE, _test, needs_tmux, suite, worker  # noqa: F401  (fixtures)
+from test_offload import ROOT
+
+
+def test_max_min_keeps_what_a_small_run_wants_and_splits_the_rest():
+    assert fairshare.max_min({"a": 1, "b": 20}, 10) == {"a": 1, "b": 9}
+    assert fairshare.max_min({"a": 20, "b": 20, "c": 20}, 9) == {"a": 3, "b": 3, "c": 3}
+    assert fairshare.max_min({"a": 2, "b": 3, "c": 20}, 10) == {"a": 2, "b": 3, "c": 5}
+
+
+def _rec(run, state="placing", shards=None):
+    return {"run": run, "pid": os.getpid(), "state": state, **({"shards": shards} if shards else {})}
+
+
+def test_shares_never_count_local_runs_and_an_unplanned_run_wants_an_equal_split():
+    assert fairshare.share_shards([_rec("me")], "me", 8) == 8
+    assert fairshare.share_shards([_rec("me"), _rec("o", "local", 99)], "me", 8) == 8
+    assert fairshare.share_shards([_rec("me"), _rec("o")], "me", 8) == 4
+    assert fairshare.share_shards([_rec("me", shards=16), _rec("o")], "me", 8) == 4
+
+
+def test_a_one_shard_run_planned_first_leaves_the_full_run_all_but_that_shard():
+    recs = [_rec("small", shards=1), _rec("full")]
+    assert fairshare.share_shards(recs, "full", 8) == 4  # not planned yet: an equal split
+    recs = [_rec("small", shards=1), _rec("full", shards=40)]
+    assert fairshare.share_shards(recs, "full", 8) == 7 and fairshare.share_shards(recs, "small", 8) == 1
+
+
+def test_records_of_dead_processes_are_dropped_and_one_process_counts_once(tmp_path):
+    with lanes.lock():
+        fairshare.write("old", "placing", locked=True)
+        p = config.TEST_RUNS / "active" / "old.json"
+        rec = json.loads(p.read_text())
+        rec["pid"] = 2 ** 22 + 12345  # no such process
+        p.write_text(json.dumps(rec))
+        fairshare.write("retry-a", "placing", locked=True)
+        fairshare.write("retry-b", "waiting", locked=True)
+        live = fairshare.records()
+    assert [r["run"] for r in live] == ["retry-b"] and not p.exists()
+    fairshare.remove("retry-b")
+    fairshare.remove("retry-a")
+
+
+# ---------- fleet test: waiting, running here, summaries ----------
+
+def _set_views(monkeypatch, make):
+    """probe.cached answers make(call number): the fake workers' state, one answer per look."""
+    calls = {"n": 0}
+
+    def cached(cfg, *a):
+        calls["n"] += 1
+        return make(calls["n"])
+
+    monkeypatch.setattr(probe, "cached", cached)
+    return calls
+
+
+def _w(name="w1", **kw):
+    from test_offload import view
+    return view(name, lanes_capacity=2, cpus=8, **{"lanes_running": 0, **kw})
+
+
+def _busy(n=0):
+    return [_w("w1", lanes_running=2), _w("w2", lanes_running=2)]
+
+
+def _free(n=0):
+    return [_w("w1"), _w("w2")]
+
+
+def _active():
+    d = config.TEST_RUNS / "active"
+    return sorted(d.glob("*.json")) if d.exists() else []
+
+
+@needs_tmux
+def test_busy_but_reachable_workers_mean_waiting_then_exit_120_with_nothing_here(suite, monkeypatch, capsys):
+    _set_views(monkeypatch, _busy)
+    t0 = time.time()
+    rc, out, err = _test(capsys, "-q", "--wait-max", "1s", "--", "tests/test_math.py")
+    assert rc == wait.NOTHING_FITS and time.time() - t0 < 30
+    lines = [x for x in err.strip().splitlines() if "created" not in x]  # the first run of a session makes fleet.toml
+    assert lines[0].startswith("fleet: waiting for a lane (w1: no free lanes")  # kept under -q, once
+    assert sum("waiting for a lane" in x for x in lines) == 1
+    assert lines[-1].startswith("fleet: FLEET-ERROR 120 nothing_fits: no lane came free within 1s (")
+    assert "running here" not in err and out == "" and lanes.all_leases() == [] and _active() == []
+
+
+@needs_tmux
+def test_wait_max_zero_does_not_wait_and_bad_values_are_refused_first(suite, monkeypatch, capsys):
+    _set_views(monkeypatch, _busy)
+    rc, out, err = _test(capsys, "--wait-max", "0", "--", "tests/test_math.py")
+    assert rc == wait.NOTHING_FITS and "waiting for a lane" not in err and "FLEET-ERROR 120" in err
+    for bad in ("-5m", "soon", ""):
+        rc, out, err = _test(capsys, "--wait-max", bad, "--", "tests/test_math.py")
+        assert rc == wait.DISPATCH_ERROR and "FLEET-ERROR 125 dispatch_error: --wait-max" in err, bad
+        assert lanes.all_leases() == []
+
+
+@needs_tmux
+def test_a_run_waits_for_a_lane_then_runs_on_the_workers(suite, monkeypatch, capsys):
+    _set_views(monkeypatch, lambda n: _busy() if n <= 3 else _free())
+    rc, out, err = _test(capsys, "-q", "--json", "--shards", "2", "--", "-m", "not serial", "tests/test_math.py")
+    r = json.loads(out)
+    assert rc == 1, err
+    assert sum("waiting for a lane" in x for x in err.splitlines()) == 1 and "running here" not in err
+    assert r["where"] == "workers" and r["waited_s"] > 0 and "fallback" not in r
+    assert {s["host"] for s in r["shards"]} <= {"w1", "w2"}
+    assert all(lanes.get(s["lane"]).get("test") == {"run": r["run"]} for s in r["shards"])
+    assert _active() == []
+
+
+@needs_tmux
+def test_shards_wait_when_the_collection_was_cached(suite, monkeypatch, capsys):
+    _set_views(monkeypatch, _free)
+    assert _test(capsys, "-q", "--shards", "1", "--", "tests/test_math.py")[0] == 1
+    _set_views(monkeypatch, _busy)
+    rc, out, err = _test(capsys, "-q", "--wait-max", "1s", "--shards", "2", "--", "tests/test_math.py")
+    assert rc == wait.NOTHING_FITS and "waiting for a lane" in err and "running here" not in err
+    assert lanes.all_leases() == [] or all(x["state"] not in lanes.ACTIVE for x in lanes.all_leases())
+
+
+@needs_tmux
+def test_a_worker_dropping_during_the_wait_sends_the_run_here(suite, monkeypatch, capsys):
+    down = [_w("w1", reachable=False, error="timeout"), _w("w2", reachable=False, error="timeout")]
+    _set_views(monkeypatch, lambda n: _busy() if n <= 2 else down)
+    rc, out, err = _test(capsys, "-q", "--json", "--shards", "2", "--", "-m", "not serial", "tests/test_math.py")
+    r = json.loads(out)
+    lines = err.strip().splitlines()
+    assert lines[0].startswith("fleet: waiting for a lane") and lines[1] == "fleet: running here: no worker reachable"
+    assert r["where"] == "here" and r["fallback"] == "no worker reachable" and rc == 1
+
+
+@needs_tmux
+def test_a_cancelled_wait_releases_everything_and_starts_nothing(suite, monkeypatch, capsys):
+    def make(n):
+        if n > 3:
+            raise KeyboardInterrupt
+        return _busy()
+
+    _set_views(monkeypatch, make)
+    rc, out, err = _test(capsys, "-q", "--shards", "2", "--", "-m", "not serial", "tests/test_math.py")
+    assert rc == wait.INTERRUPTED and "running here" not in err
+    assert lanes.all_leases() == [] and _active() == []
+
+
+@needs_tmux
+def test_here_runs_split_on_this_mac_even_with_free_workers_and_is_never_counted(suite, monkeypatch, capsys):
+    _set_views(monkeypatch, _free)
+    for extra in ((), ("--collect-local",)):
+        rc, out, err = _test(capsys, "-q", "--here", "--json", *extra, "--shards", "4", "--cpus", "2", "--",
+                             "-m", "not serial", "tests")
+        r = json.loads(out)
+        assert err.strip().splitlines()[0] == "fleet: running here: asked to with --here", err
+        assert r["where"] == "here" and r["fallback"] == "asked to with --here" and "share_shards" in r
+        assert {s["host"] for s in r["shards"]} == {"local"} and lanes.all_leases() == []
+        assert 1 < len(r["shards"]) <= max(1, (os.cpu_count() or 1) // 2) or (os.cpu_count() or 1) < 4
+        assert r["counts"]["passed"] >= 8
+    rc, out, err = _test(capsys, "--here", "--rerun-failed")
+    assert "running here: asked to with --here" in err and rc == 1
+
+
+@needs_tmux
+def test_a_run_inside_a_lane_runs_here_bounded_by_its_cpus(suite, monkeypatch, capsys):
+    _set_views(monkeypatch, _free)
+    monkeypatch.setenv("FLEET_LANE", "l1")
+    monkeypatch.setenv("FLEET_CPUS", "2")
+    rc, out, err = _test(capsys, "-q", "--json", "--shards", "4", "--cpus", "1", "--", "-m", "not serial", "tests")
+    r = json.loads(out)
+    assert err.strip().splitlines()[0] == "fleet: running here: this is a lane; lanes don't start lanes"
+    assert 1 <= len(r["shards"]) <= 2 and r["where"] == "here"
+
+
+@needs_tmux
+def test_every_worker_unreachable_or_a_misfit_runs_here_with_the_why(suite, monkeypatch, capsys):
+    _set_views(monkeypatch, lambda n: [_w("w1", docker=False), _w("w2", reachable=False, error="timeout")])
+    rc, out, err = _test(capsys, "-q", "--docker", "--shards", "3", "--cpus", "1", "--json", "--", "-m", "not serial",
+                         "tests/test_math.py")
+    r = json.loads(out)
+    assert err.strip().splitlines()[0].startswith("fleet: running here: no worker fits (w1: OrbStack")
+    assert r["where"] == "here" and r["waited_s"] == 0 and len(r["shards"]) >= 1
+
+
+@needs_tmux
+def test_a_misfit_beside_a_busy_worker_waits_for_the_busy_one(suite, monkeypatch, capsys):
+    _set_views(monkeypatch, lambda n: [_w("w1", lanes_running=2), _w("w2", docker=False)])
+    rc, out, err = _test(capsys, "-q", "--docker", "--wait-max", "1s", "--", "tests/test_math.py")
+    assert rc == wait.NOTHING_FITS and "waiting for a lane (w1:" in err and "running here" not in err
+
+
+@needs_tmux
+def test_a_local_split_never_exceeds_threads_over_cpus(suite, monkeypatch, capsys):
+    _set_views(monkeypatch, lambda n: [])
+    monkeypatch.setattr(os, "cpu_count", lambda: 4)
+    rc, out, err = _test(capsys, "-q", "--json", "--shards", "16", "--cpus", "2", "--", "-m", "not serial", "tests")
+    r = json.loads(out)
+    assert len(r["shards"]) == 2 and r["fallback"] == "no workers set up"
+    assert err.strip().splitlines()[0] == "fleet: running here: no workers set up"
+
+
+@needs_tmux
+def test_a_stale_collection_retry_does_not_count_twice_and_carries_the_wait(suite, monkeypatch, capsys):
+    _set_views(monkeypatch, _free)
+    assert _test(capsys, "-q", "--shards", "1", "--", "-m", "not serial", "tests")[0] == 1
+    (entry,) = sorted(config.COLLECT_CACHE.rglob("*.json"))
+    data = json.loads(entry.read_text())
+    data["data"]["items"].append(["tests/test_math.py::test_gone", "pkg/tests/test_math.py::test_gone", False])
+    entry.write_text(json.dumps(data))
+    seen = []
+    real = fairshare.records
+
+    def spy():
+        recs = real()
+        seen.append(len(recs))
+        return recs
+
+    monkeypatch.setattr(fairshare, "records", spy)
+    rc, out, err = _test(capsys, "-q", "--shards", "1", "--", "-m", "not serial", "tests")
+    assert "cached collection is dropped" in err and seen and max(seen) == 1 and _active() == []
+
+
+# ---------- two runs at once, in separate processes ----------
+
+BARRIER = """
+import sys, time
+sys.path.insert(0, {root!r})
+sys.path.insert(0, {tests!r})
+t = float(sys.argv[1])
+from fleet_lib import cli
+while time.time() < t:
+    time.sleep(0.005)
+sys.exit(cli.main(["test", "--interval", "0.2", "--runner", {runner!r}, "-q", "--json", "--shards", "4", "--cpus", "1",
+                   "--", "-m", "not serial", "tests"]))
+"""
+
+
+@needs_tmux
+def test_two_runs_started_together_both_get_workers_and_neither_over_its_share(suite, monkeypatch, tmp_path, capsys):
+    views = [_w("w1"), _w("w2")]  # 4 lanes in all, 16 threads: lane capacity is what limits
+    _set_views(monkeypatch, lambda n: views)
+    assert _test(capsys, "-q", "--shards", "1", "--", "-m", "not serial", "tests")[0] == 1  # caches the collection
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(suite), str(clone)], check=True)
+    (clone / "pkg").mkdir(exist_ok=True)
+    config.PROBE.write_text(json.dumps({"ts": time.time(), "hosts": views}))
+    cwds = [suite / "pkg", clone / "pkg"]
+    for c in cwds[1:]:  # warm the second checkout's own collection cache the same way
+        subprocess.run([sys.executable, "-c", BARRIER.format(root=str(ROOT), tests=str(ROOT / "tests"), runner=RUNNER)
+                        .replace('"--shards", "4"', '"--shards", "1"'), "0"], cwd=c, capture_output=True, check=False)
+    t = time.time() + 1.5
+    code = BARRIER.format(root=str(ROOT), tests=str(ROOT / "tests"), runner=RUNNER)
+    procs = [subprocess.Popen([sys.executable, "-c", code, str(t)], cwd=c, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) for c in cwds]
+    results = []
+    for p in procs:
+        o, e = p.communicate(timeout=240)
+        results.append((p.returncode, json.loads(o), e))
+    for rc, r, e in results:
+        assert rc in (0, 1), e
+        assert r["where"] == "workers" and "fallback" not in r, e
+        par = [s for s in r["shards"] if not s["serial"]]
+        assert r["share_shards"] == 2 and 1 <= len(par) <= 2 + 1, r["shards"]
+    assert _active() == []

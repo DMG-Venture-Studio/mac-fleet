@@ -558,7 +558,9 @@ class Run:
         self.dir = config.TEST_RUNS / self.id
         self.dir.mkdir(parents=True, exist_ok=True)
         self.deadline = self.t0 + wait.parse_duration(args.timeout) if args.timeout else None
-        self.wait_max_text = getattr(args, "wait_max", None) or DEFAULT_WAIT_MAX
+        self.wait_max_text = getattr(args, "wait_max", None)
+        if self.wait_max_text is None:
+            self.wait_max_text = DEFAULT_WAIT_MAX
         try:
             wait_max = wait.parse_duration(self.wait_max_text)
         except ValueError as e:
