@@ -147,8 +147,9 @@ def test_busy_but_reachable_workers_mean_waiting_then_exit_120_with_nothing_here
 @needs_tmux
 def test_wait_max_zero_does_not_wait_and_bad_values_are_refused_first(suite, monkeypatch, capsys):
     _set_views(monkeypatch, _busy)
-    rc, out, err = _test(capsys, "--wait-max", "0", "--", "tests/test_math.py")
+    rc, out, err = _test(capsys, "--json", "--wait-max", "0", "--shards", "2", "--", "tests/test_math.py")
     assert rc == wait.NOTHING_FITS and "waiting for a lane" not in err and "FLEET-ERROR 120" in err
+    assert "shards" not in json.loads(out) and json.loads(out)["exit"] == 120  # shards planned, none started
     for bad in ("-5m", "soon", ""):
         rc, out, err = _test(capsys, f"--wait-max={bad}", "--", "tests/test_math.py")
         assert rc == wait.DISPATCH_ERROR and "FLEET-ERROR 125 dispatch_error: --wait-max" in err, bad

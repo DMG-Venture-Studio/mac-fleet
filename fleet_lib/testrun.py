@@ -1373,7 +1373,7 @@ def _run(run: Run, args: argparse.Namespace) -> int:
     except TestRunError as e:
         if e.state == "timeout":
             run.stop_all()
-        res = run.results() if run.shards else None
+        res = run.results() if any(s.state != "planned" for s in run.shards) else None  # planned only: nothing ran
         if e.state is None and e.code != 130:
             print(f"fleet test: {e}", file=sys.stderr)
         return finish(res, e.code, e.state, str(e))
