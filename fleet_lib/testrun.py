@@ -607,7 +607,8 @@ class Run:
             if res[0] != "wait":
                 if t_wait is not None:
                     self.waited_s = mark + time.time() - t_wait  # the last nap was waiting too
-                    self.set_state("placing")
+                    if self.state == "waiting":  # a placing that succeeded has already left the counted states
+                        self.set_state("placing")
                 return res
             why = res[1]
             if t_wait is None:
@@ -874,18 +875,17 @@ class Run:
     # ----- 3. place and start -----
 
     def place(self) -> int:
-        """Reserve a worker for each shard the run's share allows, waiting when the workers are full; repack
-        to what was placed. Returns parallel shards placed; 0 means the run goes here (`self.local`)."""
+        """Reserve a worker for each shard the run's share allows, the serial shard included, waiting when the
+        workers are full; repack to what was placed. Returns parallel shards placed; 0 means the run goes
+        here (`self.local`)."""
         self._pack(self.wanted)
         targets = [s for s in self.shards if not s.serial] or self.shards[:1]
-        how, got, _ = self._until_room(lambda fresh: self._try_place(targets, fresh))
+        serial = next((s for s in self.shards if s.serial and s not in targets), None)
+        how, got, _ = self._until_room(lambda fresh: self._try_place(targets, serial, fresh))
         if how == "here":
-            for s in self.shards:
-                if s.lane:
-                    lanes.release(s.lane)
             self.go_local(got)
             return 0
-        placed = got
+        placed, serial_at = got
         if len(placed) < len(targets):
             self.info(f"{len(placed)} of {len(targets)} shards fit on the workers now; packing into {len(placed)}")
             self._pack(len(placed))  # the reservations stand; only which ids go where changes
@@ -893,29 +893,16 @@ class Run:
         for s, (lid, host, reason) in zip(par or self.shards[:1], placed):
             s.lane, s.host, s.reason, s.state = lid, host, reason, "reserved"
         serial = next((s for s in self.shards if s.serial and not s.lane), None)
-        if serial:
-            lid = f"{lanes.new_id()}-serial"
-            job = self._shard_job(serial, len(par))
-            try:
-                d = self._decide(job, lid)
-            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-                d = None
-            if d is not None and d.host not in (None, "local"):
-                serial.lane, serial.host, serial.reason = lid, d.host, d.reason
-            else:
-                if d is not None:
-                    lanes.release(lid)
-                host = placed[0][1]  # it is one lane on one CPU: squeeze it in next to a parallel shard
-                with lanes.lock():
-                    lanes.reserve(job, host, "serial shard, next to a parallel shard", lid)
-                serial.lane, serial.host, serial.reason = lid, host, "serial shard, next to a parallel shard"
+        if serial and serial_at:
+            serial.lane, serial.host, serial.reason = serial_at
             serial.state = "reserved"
-        self.set_state("placed")  # it never places again: what it holds is all it takes from the fleet
         return len(placed)
 
-    def _try_place(self, targets: list[Shard], fresh: bool):
-        """One attempt, as _until_room wants it: ("ok", [(lane, host, reason)], False) when the run's share
-        (or all it wants, if less) is reserved, else ("wait" | "here", why, reprobe_now) with nothing held."""
+    def _try_place(self, targets: list[Shard], serial: Shard | None, fresh: bool):
+        """One attempt, as _until_room wants it: ("ok", ([(lane, host, reason)], serial's or None), False) when
+        the run's share (or all it wants, if less) is reserved, the serial shard counted in it, else ("wait" |
+        "here", why, reprobe_now) with nothing held. On success the run's record leaves the counted states in
+        the same lock hold: it never places again, so what it holds is all it takes from the fleet."""
         from . import cli
         from .place import place as place_job
         first = self._shard_job(targets[0], len(targets))
@@ -927,9 +914,10 @@ class Run:
         placed: list[tuple[str, str, str]] = []
         d = None
         with lanes.lock():
-            share = fairshare.share_now(self.id, views, needs, ts)
+            # A run with serial tests needs two lanes at the least: one parallel shard and the serial one.
+            share = fairshare.share_now(self.id, views, needs, ts, least=2 if serial else 1)
             self.share_shards = share
-            target = min(len(targets), share)
+            target = min(len(targets), share - (1 if serial else 0))
             for s in targets[:target]:
                 lid = f"{lanes.new_id()}-{s.index + 1}"
                 job = self._shard_job(s, len(targets))
@@ -942,10 +930,29 @@ class Run:
             if len(placed) < target:
                 for lid, _, _ in placed:
                     lanes._path(lid).unlink(missing_ok=True)  # the lock is ours; release() would take it again
+            else:
+                serial_at = self._reserve_serial(serial, target, placed, views, ts) if serial else None
+                fairshare.write(self.id, "placed", locked=True)
+                self.state = "placed"
         if len(placed) == target:
-            return "ok", placed, False
+            return "ok", (placed, serial_at), False
         how, why = outcome(d) if d.host is None else ("here", d.reason)
         return how, why, "stale_probe" in d.rejected_kinds.values()
+
+    def _reserve_serial(self, serial: Shard, total: int, placed: list, views: list[dict], ts: float):
+        """The serial shard's lane, inside the share: a lane of its own where placement finds one, else squeezed
+        in next to a parallel shard (it is one process on one CPU). Call under lanes.lock()."""
+        from . import cli
+        from .place import place as place_job
+        lid = f"{lanes.new_id()}-serial"
+        job = self._shard_job(serial, total)
+        needs = cli._job_needs(job)
+        d = place_job(needs, views, lanes.pending_by_host(ts), self.cfg.local_below_min, lanes.cpus_by_host())
+        cli._log_placement(needs, job, d)
+        host, reason = (d.host, d.reason) if d.host not in (None, "local") else (
+            placed[0][1], "serial shard, next to a parallel shard")
+        lanes.reserve(job, host, reason, lid)
+        return lid, host, reason
 
     def run_local(self) -> None:
         """Split the suite across local processes, no more than this Mac's (or the lane's) threads divided by --cpus."""

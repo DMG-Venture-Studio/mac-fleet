@@ -470,3 +470,58 @@ def test_a_run_claims_only_what_it_holds_once_it_has_placed(label, state, shards
         for lid in ids:
             lanes._path(lid).unlink(missing_ok=True)
     assert got == share
+
+
+# ---------- a run never takes lanes beyond its share ----------
+
+# (label, workers of 2 lanes each, the other run's record: None, unplanned, or its planned lanes; serial tests?,
+#  shards wanted). Every run takes at most its share in lanes, its serial shard's included; a run with serial
+# tests has a share of at least two lanes, the least it can run on.
+BEYOND_CASES = [
+    ("alone, serial", 2, None, True, 4),
+    ("alone, no serial", 2, None, False, 4),
+    ("alone, serial, one shard wanted", 2, None, True, 1),
+    ("beside an unplanned run, serial", 2, "unplanned", True, 2),
+    ("beside an unplanned run, no serial", 2, "unplanned", False, 2),
+    ("beside a planned run, serial", 2, 4, True, 4),
+    ("beside a planned run, three workers, serial", 3, 4, True, 4),
+    ("one worker beside an unplanned run, serial", 1, "unplanned", True, 4),
+    ("one lane free in all, serial", 0, None, True, 4),
+]
+
+
+@pytest.mark.parametrize("label,workers,other,serial,k", BEYOND_CASES, ids=[c[0] for c in BEYOND_CASES])
+def test_a_run_takes_no_lane_beyond_its_share(suite, monkeypatch, label, workers, other, serial, k):
+    import argparse
+    views = [_w(f"w{i + 1}") for i in range(workers)] or [_w("w1", lanes_running=1)]  # one lane free
+    _set_views(monkeypatch, lambda n: views)
+    config.PROBE.parent.mkdir(parents=True, exist_ok=True)
+    config.PROBE.write_text(json.dumps({"ts": time.time() - 5, "hosts": views}))
+    active = config.TEST_RUNS / "active"
+    active.mkdir(parents=True, exist_ok=True)
+    if other is not None:
+        (active / "other.json").write_text(json.dumps({"run": "other", "pid": os.getppid(), "state": "placing",
+                                                       "ts": time.time(), **({} if other == "unplanned" else
+                                                                             {"shards": other, "lanes": other})}))
+    args = argparse.Namespace(pytest_args=[], runner=RUNNER, junitxml=None, timeout=None, wait_max="0",
+                              interval=0.2, fresh=False, docker=False, secret=None, cpus=1, shards=str(k), by="id")
+    run = testrun.Run(args, note=lambda *a, **kw: None)
+    items = [[f"tests/test_x.py::test_{i}", f"pkg/tests/test_x.py::test_{i}", False] for i in range(8)]
+    if serial:
+        items.append(["tests/test_x.py::test_serial", "pkg/tests/test_x.py::test_serial", True])
+    try:
+        fairshare.write(run.id, "placing")
+        run.plan(items, False, [])
+        run.place()
+        mine = [x for x in lanes.all_leases() if (x.get("test") or {}).get("run") == run.id]
+        with lanes.lock():
+            still_counted = [r["run"] for r in fairshare.records() if r.get("state") in fairshare.COUNTED]
+    finally:
+        for x in lanes.all_leases():
+            if (x.get("test") or {}).get("run") == run.id:
+                lanes._path(x["id"]).unlink(missing_ok=True)
+        fairshare.remove(run.id)
+        fairshare.remove("other")
+    assert 1 <= len(mine) <= run.share_shards, (len(mine), run.share_shards)
+    assert any(s.serial and s.lane for s in run.shards) == serial
+    assert run.id not in still_counted
