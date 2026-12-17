@@ -150,7 +150,7 @@ def test_wait_max_zero_does_not_wait_and_bad_values_are_refused_first(suite, mon
     rc, out, err = _test(capsys, "--wait-max", "0", "--", "tests/test_math.py")
     assert rc == wait.NOTHING_FITS and "waiting for a lane" not in err and "FLEET-ERROR 120" in err
     for bad in ("-5m", "soon", ""):
-        rc, out, err = _test(capsys, "--wait-max", bad, "--", "tests/test_math.py")
+        rc, out, err = _test(capsys, f"--wait-max={bad}", "--", "tests/test_math.py")
         assert rc == wait.DISPATCH_ERROR and "FLEET-ERROR 125 dispatch_error: --wait-max" in err, bad
         assert lanes.all_leases() == []
 

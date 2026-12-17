@@ -252,6 +252,6 @@ def outcome(d: Decision) -> tuple[str, str]:
     if waits:
         capacity = [h for h in waits if kinds[h] == "capacity"] or waits
         return "wait", "; ".join(f"{h}: {d.rejected[h]}" for h in capacity[:3])
-    if all(k == "unreachable" for k in kinds.values()):
+    if all(kinds.get(h) == "unreachable" for h in d.rejected):
         return "here", "no worker reachable"
     return "here", "no worker fits (" + "; ".join(f"{h}: {r}" for h, r in list(d.rejected.items())[:3]) + ")"

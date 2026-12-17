@@ -106,7 +106,7 @@ def test_nothing_fits_remote_only(worker, tmp_path, monkeypatch, capsys):
 
 
 def test_nothing_fits_runs_here(worker, tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "_decide", lambda *a, **k: Decision(None, "no host fits", [], {"w1": "unreachable (timeout)"}))
+    monkeypatch.setattr(cli, "_decide", lambda *a, **k: Decision(None, "no host fits", [], {"w1": "unreachable (timeout)"}, {"w1": "unreachable"}))
     assert _run(_job(tmp_path, worker, 'echo "local=$FLEET_LOCAL cpus=$FLEET_CPUS"; exit 6')) == 6
     out, err = capsys.readouterr()
     assert out == "local=1 cpus=1\n"
