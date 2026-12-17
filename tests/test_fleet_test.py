@@ -295,10 +295,13 @@ def test_fleet_test_script_reads_ids_from_a_file():
 
 @needs_tmux
 def test_fleet_test_timeout_stops_the_shards(suite, capsys):
-    (suite / "pkg" / "tests" / "test_wait.py").write_text("import time\n\ndef test_long():\n    time.sleep(60)\n")
-    rc, out, err = _test(capsys, "--timeout", "3s", "--shards", "1", "--", "tests/test_wait.py")
+    # `--timeout` counts collection too. Collecting this one file took about 0.4 s here, unloaded; the budget
+    # is 30 s (at least four times a collection under load), so only the sleeping test can overrun it.
+    (suite / "pkg" / "tests" / "test_wait.py").write_text("import time\n\ndef test_long():\n    time.sleep(300)\n")
+    rc, out, err = _test(capsys, "--timeout", "30s", "--shards", "1", "--", "tests/test_wait.py")
     assert rc == wait.TIMEOUT
-    assert "fleet: FLEET-ERROR 124 timeout: --timeout 3s passed" in err
+    assert "collection timed out" not in err
+    assert "fleet: FLEET-ERROR 124 timeout: --timeout 30s passed" in err
     leases = [x for x in lanes.all_leases() if x["id"].endswith("-1")]
     assert leases and all(x.get("outcome") == "stopped" for x in leases)
 
