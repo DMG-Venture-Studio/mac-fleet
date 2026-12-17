@@ -17,8 +17,7 @@
       "Release: bump the version, merge the release, run fleet up to roll it out, and update the fleet plugin on the M1, i9a and i9b.",
       "Delete stale worktrees and merged branches.",
       "Approve clean plans under a standing order: reviewed, every question carries a recommendation, none is Owner only; log each one taken."
-    ],
-    "spend_usd": 0
+    ]
   },
   "release": { "production": "origin/main" }
 }
