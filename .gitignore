@@ -3,3 +3,16 @@ state/
 .venv/
 __pycache__/
 .pytest_cache/
+# The inbox other sessions drop files into; handled items move to their home or are deleted.
+claude_outputs/*
+!claude_outputs/README.md
+# Claude Code's per-agent worktrees and per-user permissions.
+.claude/worktrees/
+.claude/settings.local.json
+# The serial-build harness's config, rules and project plugin settings are committed; the rest
+# of .claude/ (worktrees, local settings) stays out.
+!.claude/
+.claude/*
+!.claude/serial-build.json
+!.claude/rules/
+!.claude/settings.json
