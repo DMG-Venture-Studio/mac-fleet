@@ -312,6 +312,7 @@ def reserve(job: dict, host: str, reason: str, lane_id: str) -> dict:
         "command": job["command"], "brief": bool(job.get("brief")), "agent": job.get("agent"),
         "needs": job.get("needs", {}), "placement": reason, "dirty_at_dispatch": False,
         "touches": job.get("touches") or [], "proposal_id": job.get("proposal_id"),
+        **({"test": job["test"]} if job.get("test") else {}),
     }
     save(lease)
     return lease
@@ -568,6 +569,7 @@ def _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirt
         "dirty_at_dispatch": dirty,
         "touches": job.get("touches") or [],
         "proposal_id": job.get("proposal_id"),
+        **({"test": job["test"]} if job.get("test") else {}),
     }
     save(lease)
     if emit:

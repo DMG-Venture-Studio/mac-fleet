@@ -240,3 +240,18 @@ def place(needs: Needs, views: list[dict], pending: dict[str, int] | None = None
         return Decision(None, "no host fits; run it here or wait", ranked, rejected, kinds)
     top = ranked[0]
     return Decision(top["host"], top["why"], ranked, rejected, kinds)
+
+
+def outcome(d: Decision) -> tuple[str, str]:
+    """What to do after nothing was placed: ("wait", why) when a worker would fit once something frees up
+    (or once the probe is fresh), else ("here", why). Reads the kinds, never the reason text."""
+    kinds = d.rejected_kinds
+    if not d.rejected:
+        return "here", "no workers set up"
+    waits = [h for h, k in kinds.items() if k in ("capacity", "stale_probe")]
+    if waits:
+        capacity = [h for h in waits if kinds[h] == "capacity"] or waits
+        return "wait", "; ".join(f"{h}: {d.rejected[h]}" for h in capacity[:3])
+    if all(k == "unreachable" for k in kinds.values()):
+        return "here", "no worker reachable"
+    return "here", "no worker fits (" + "; ".join(f"{h}: {r}" for h, r in list(d.rejected.items())[:3]) + ")"
