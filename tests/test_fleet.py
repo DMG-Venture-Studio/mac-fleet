@@ -145,10 +145,21 @@ def test_remote_scripts_are_valid_sh():
     assert "'" not in sp.SPEC_SCRIPT + sp.HEALTH_SCRIPT
 
 
+def _ensure_keys():
+    """The machine keys `fleet up --plan` makes, so a deploy test doesn't depend on running after one."""
+    if not (config.KEYS / "i9a").exists():
+        plan = subprocess.run([sys.executable, "-m", "fleet_lib", "up", "--plan"], cwd=ROOT, env=_env(),
+                              capture_output=True, text=True)
+        assert plan.returncode == 0, plan.stdout + plan.stderr
+
+
 def _env():
     return {**os.environ, "FLEET_TAILSCALE_JSON": str(FIXTURE), "FLEET_SSH_DIR": os.environ["FLEET_STATE"] + "/ssh"}
 
 
+@pytest.mark.skipif(sys.platform == "darwin" or not os.environ.get("CI"),
+                    reason="applies the real deploy (keys, ~/.ssh, authorized_keys) to the machine it runs on: "
+                           "only on a throwaway CI runner, never on a fleet Mac")
 def test_cli_plan_then_pyinfra_inventory_and_deploy():
     env = _env()
     plan = subprocess.run(
@@ -200,6 +211,7 @@ def test_deploy_builds_full_plan_with_brew_present(tmp_path):
     toml = _toml(tmp_path).read_text().replace('package_manager = "auto"', 'package_manager = "brew"')
     (tmp_path / "fleet.toml").write_text(toml)
     env = {**_env(), "PATH": f"{fakebin}:/usr/bin:/bin", "FLEET_CONFIG": str(tmp_path / "fleet.toml")}
+    _ensure_keys()
     dep = subprocess.run(
         [sys.executable, "-m", "pyinfra", "--dry", "@local", "deploy.py",
          "--data", "fleet_name=i9a", "--data", "fleet_hostname=fleet-i9a", "--data", "ssh_hostname=100.64.0.11"],

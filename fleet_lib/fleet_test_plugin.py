@@ -44,11 +44,22 @@ def as_typed(config, nodeid: str) -> str:
     return rel.replace(os.sep, "/") + sep + rest
 
 
+_ENV: dict[str, str] = {}
+
+
+def _env(name: str, default=None):
+    """A FLEET_TEST_* setting as it was when pytest started (see pytest_load_initial_conftests)."""
+    return _ENV.get(name, os.environ.get(name, default) if not _ENV else default)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_load_initial_conftests(early_config, parser, args):
+    # Read our settings once, before any conftest runs: a suite's conftest may clear FLEET_* from
+    # the environment (mac-fleet's own does), and its tests may start pytest themselves.
+    _ENV.update({k: v for k, v in os.environ.items() if k.startswith("FLEET_TEST_")})
     # Not popped: pytest-xdist workers parse the original command line again (this plugin with it),
     # so they need the ids too. Ids already in args (an xdist that passes the parsed args) aren't doubled.
-    path = os.environ.get("FLEET_TEST_IDS")
+    path = _env("FLEET_TEST_IDS")
     if not path:
         return
     with open(path, encoding="utf-8") as f:
@@ -65,11 +76,11 @@ def pytest_configure(config):
 
 
 def pytest_collection_finish(session):
-    out = os.environ.get("FLEET_TEST_COLLECT")
+    out = _env("FLEET_TEST_COLLECT")
     config = session.config
     if not out or hasattr(config, "workerinput"):
         return
-    markers = [m for m in os.environ.get("FLEET_TEST_SERIAL", "").split(",") if m.strip()]
+    markers = [m for m in _env("FLEET_TEST_SERIAL", "").split(",") if m.strip()]
     items = []
     for item in session.items:
         serial = any(item.get_closest_marker(m.strip()) is not None for m in markers)
@@ -98,7 +109,7 @@ def _crash(report) -> str:
 
 
 def pytest_runtest_logreport(report):
-    if not os.environ.get("FLEET_TEST_REPORT"):
+    if not _env("FLEET_TEST_REPORT"):
         return
     r = _REPORT.setdefault(report.nodeid, {"duration": 0.0, "outcome": "passed"})
     r["duration"] += float(getattr(report, "duration", 0) or 0)
@@ -120,7 +131,7 @@ def pytest_runtest_logreport(report):
 
 
 def pytest_sessionfinish(session, exitstatus):
-    out = os.environ.get("FLEET_TEST_REPORT")
+    out = _env("FLEET_TEST_REPORT")
     config = session.config
     if not out or hasattr(config, "workerinput"):
         return

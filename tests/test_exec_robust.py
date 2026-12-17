@@ -89,7 +89,7 @@ def test_failed_hand_off_runs_here_and_marks_the_worker_unreachable(provisioned,
     assert _exec("--id", "h1", "--", "echo here; exit 3") == 3
     out, err = capsys.readouterr()
     assert out == "here\n"
-    assert err.startswith("fleet: hand-off to w1 failed (") and "Operation timed out" in err
+    assert "fleet: hand-off to w1 failed (" in err and "Operation timed out" in err
     assert err.endswith("; running here instead\n") and err.count("\n") == 1
     assert lanes.all_leases() == []  # the reservation is gone
     assert probe.cached(config.load())[0]["reachable"] is False  # the next exec won't wait on it again

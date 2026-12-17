@@ -139,7 +139,12 @@ def test_full_migration_with_sessions_handing_off(fake):
 def test_doctor_flags_context_still_on_docker_desktop(fake, tmp_path):
     sock_path = Path(os.environ["HOME"]) / ".orbstack" / "run" / "docker.sock"
     s = socket.socket(socket.AF_UNIX)
-    s.bind(str(sock_path))  # OrbStack "running"
+    here = os.getcwd()
+    os.chdir(sock_path.parent)  # bind by a short relative name: macOS temp paths exceed AF_UNIX's 104 bytes
+    try:
+        s.bind(sock_path.name)  # OrbStack "running"
+    finally:
+        os.chdir(here)
     try:
         found = {f.check: f for f in doctor.check_engines(config.load(), [])}
         assert "docker context" in found and found["docker context"].fix == "docker context use orbstack"

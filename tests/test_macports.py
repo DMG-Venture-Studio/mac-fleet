@@ -113,6 +113,8 @@ def _fakebin(tmp_path, sudo_ok: bool) -> Path:
     return b
 
 
+@pytest.mark.skipif(Path("/Applications/OrbStack.app").exists(),
+                    reason="deploy checks the real /Applications, and this Mac already has OrbStack")
 @pytest.mark.parametrize("sudo_ok", [True, False])
 def test_fleet_up_plan_on_a_macports_mac(tmp_path, sudo_ok):
     toml = tmp_path / "fleet.toml"
