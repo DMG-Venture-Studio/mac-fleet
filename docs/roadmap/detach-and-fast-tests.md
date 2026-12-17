@@ -18,4 +18,4 @@ QA: every proof command in the decision source regression-detach-and-fast-tests 
 
 Tried to break: the attacks recorded in the done entry filed in the decision source regression-detach-and-fast-tests, and whatever change broke it, attacked again.
 
-Acceptance: the owner can again say "Standing order of 2026-12-17 (Yes, build until exec-anywhere): the order brief the owner confirmed and the plan both say Demo by: agent, so the gate is accepted on its proofs: the red lane's record is clear and every command in the plan's Proof block passed at 1cb325acdb81c404460cd6a2d5a0d99b96b49f64. No demo was run, and the owner did not run it.".
+Acceptance: the owner can again say "Standing order to build until exec-anywhere: the order brief the owner confirmed and the plan both say Demo by: agent, so the gate is accepted on its proofs: the red lane's record is clear and every command in the plan's Proof block passed at 1cb325acdb81c404460cd6a2d5a0d99b96b49f64. No demo was run, and the owner did not run it.".
