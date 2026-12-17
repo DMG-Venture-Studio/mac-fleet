@@ -214,29 +214,28 @@ def test_wait_hands_back_every_line_of_a_worker_job(worker, monkeypatch, capsys,
     assert out == "".join(f"{i}\n" for i in range(1, n + 1))
 
 
-def _ended_iso(h):
-    rec = detach.record(h)
-    if rec["kind"] == "local":
-        p = config.STATE / "detached" / h / "rc"
-        return json.loads(p.read_text())["ended"] if p.exists() else None
+def _ended_at(h):
+    """The sub-second end of a job that has ended, its end recorded and (here) its lock let go."""
     from test_offload import _wait as wait_lane
-    return wait_lane(config.load(), h, lanes.TERMINAL, timeout=30).get("ended")
+    if detach.record(h)["kind"] == "local":
+        from test_red_delta2_any_order_exit_tail import _ended
+        return _ended(h)
+    return detach.ended_at(wait_lane(config.load(), h, lanes.TERMINAL, timeout=30))
 
 
-def _both_ended(*handles, limit=30):
-    end = time.time() + limit
-    while time.time() < end:
-        got = [_ended_iso(h) for h in handles]
-        if all(got):
-            return got
-        time.sleep(0.05)
-    raise AssertionError(f"{handles} never ended")
+def _same_whole_second(h):
+    """Leave only `ended` equal, the whole-second end, as two jobs ending in one second are recorded."""
+    if detach.record(h)["kind"] == "local":
+        p = config.STATE / "detached" / h / "rc"
+        p.write_text(json.dumps({**json.loads(p.read_text()), "ended": "2026-01-01T00:00:00Z"}))
+    else:
+        lanes.save({**lanes.get(h), "ended": "2026-01-01T00:00:00Z"})
 
 
 @pytest.mark.parametrize("kind", ["here", "on a worker"])
 @pytest.mark.parametrize("typed", ["later finisher first", "earlier finisher first"])
 def test_wait_any_hands_back_the_earliest_finisher_even_within_one_second(worker, monkeypatch, capsys, kind, typed):  # noqa: F811
-    """Both jobs ended before `fleet wait --any` is called, inside the same whole second: the one that
+    """Both jobs ended before `fleet wait --any` is called, with the same whole-second end: the one that
     ended first still comes back first, whichever way the handles are typed and wherever the jobs ran."""
     if kind == "here":
         from fleet_lib import mesh, probe
@@ -248,21 +247,19 @@ def test_wait_any_hands_back_the_earliest_finisher_even_within_one_second(worker
             pytest.skip("tmux not installed")
         where = ("--host", "w1")
     monkeypatch.chdir(worker)
-    for attempt in range(10):
-        tag = f"{'h' if kind == 'here' else 'w'}{'l' if typed.startswith('later') else 'e'}{attempt}-{time.time_ns()}"
-        fast, slow = f"fast{tag}", f"slow{tag}"
-        go = worker.parent / f"go-{tag}"
-        hold = f"while [ ! -e {go} ]; do sleep 0.01; done; "
-        assert _detach(*where, "--id", fast, "--", hold + "echo fast", capsys=capsys)[0] == 0
-        assert _detach(*where, "--id", slow, "--", hold + "sleep 0.2; echo slow", capsys=capsys)[0] == 0
-        time.sleep(1.02 - time.time() % 1)  # both waiting: let them go just after a second turns
-        go.touch()
-        a, b = _both_ended(fast, slow)
-        if a == b:
-            break
-        _wait(fast, slow, capsys=capsys)
-    else:
-        pytest.fail("could not make both jobs end inside one second")
+    tag = f"{'h' if kind == 'here' else 'w'}{'l' if typed.startswith('later') else 'e'}-{time.time_ns()}"
+    fast, slow = f"fast{tag}", f"slow{tag}"
+    gos = {h: worker.parent / f"go-{h}" for h in (fast, slow)}
+    for h in (fast, slow):
+        hold = f"while [ ! -e {gos[h]} ]; do sleep 0.01; done; "
+        assert _detach(*where, "--id", h, "--", hold + f"echo {h[:4]}", capsys=capsys)[0] == 0
+    gos[fast].touch()
+    first = _ended_at(fast)
+    gos[slow].touch()
+    second = _ended_at(slow)
+    assert first < second
+    _same_whole_second(fast)
+    _same_whole_second(slow)
     order = (slow, fast) if typed.startswith("later") else (fast, slow)
     rc, out, err = _wait("--any", *order, capsys=capsys)
     assert out == "fast\n", err
