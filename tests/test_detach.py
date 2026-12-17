@@ -193,3 +193,21 @@ def test_detach_json(nowhere, capsys):
     assert cli.main(["exec", "--detach", "-q", "--json", "--id", "js", "--", "true"]) == 0
     assert json.loads(capsys.readouterr().out)["handle"] == "js"
     _wait("js", capsys=capsys)
+
+
+@needs_tmux
+@pytest.mark.parametrize("n", [99_999, 100_001, 250_000])
+@pytest.mark.parametrize("via", ["fetched by wait", "copy kept when the lane ended"])
+def test_wait_hands_back_every_line_of_a_worker_job(worker, monkeypatch, capsys, n, via):  # noqa: F811
+    """However long the output, and whether `fleet wait` fetches it or reads the copy kept when the lane
+    ended (its worker directory gone since), every line comes back, first to last."""
+    from test_offload import _wait as wait_lane
+    monkeypatch.chdir(worker)
+    h = f"long{n}{'c' if via.startswith('copy') else 'w'}"
+    assert _detach("--host", "w1", "--id", h, "--", f"seq 1 {n}", capsys=capsys)[0] == 0
+    if via.startswith("copy"):
+        wait_lane(config.load(), h, lanes.TERMINAL, timeout=60)
+        shutil.rmtree(worker.parent / "hosts" / "w1" / ".fleet" / "lanes" / h)
+    rc, out, err = _wait(h, capsys=capsys)
+    assert rc == 0, err
+    assert out == "".join(f"{i}\n" for i in range(1, n + 1))
