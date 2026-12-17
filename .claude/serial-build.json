@@ -6,7 +6,7 @@
   "inbox": "claude_outputs",
   "checks": {
     "on_stop": [
-      { "name": "suite on the fleet", "paths": ["fleet_lib/*", "tests/*", "worker/*", "plugin/*", "adapters/*", "deploy.py", "inventory.py", "fleet", "bootstrap.sh", "pyproject.toml", "uv.lock"], "run": "./fleet test -q --timeout 10m -- tests", "unpushed": true }
+      { "name": "suite on the fleet", "paths": ["fleet_lib/*", "tests/*", "worker/*", "plugin/*", "adapters/*", "deploy.py", "inventory.py", "fleet", "bootstrap.sh", "pyproject.toml", "uv.lock"], "run": "./fleet test -q --timeout 10m --wait-max 5m -- tests", "unpushed": true }
     ]
   },
   "red": { "test_paths": ["tests/*"], "test_command": "uv run --group dev pytest {file} -q -p no:cacheprovider" },
