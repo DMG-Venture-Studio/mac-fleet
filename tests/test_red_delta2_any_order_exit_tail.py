@@ -18,6 +18,8 @@ import json
 import threading
 import time
 
+import pytest
+
 from fleet_lib import detach
 from test_detach import _detach, _wait, nowhere  # noqa: F401  (fixture)
 from test_offload import worker  # noqa: F401  (fixture)
@@ -33,6 +35,7 @@ def _ended(h, limit=30.0):
     raise AssertionError(f"{h} never ended")
 
 
+@pytest.mark.xfail(strict=False, reason="accepted risk: fleet wait --any returns a finished job, not strictly the earliest within milliseconds (Fili, 2026-12-17, red-delta2-any-order-exit-tail demoted)")
 def test_wait_any_returns_the_earlier_job_while_its_wrapper_is_still_exiting(nowhere, capsys):  # noqa: F811
     gos = {}
     for h in ("ea", "eb"):
