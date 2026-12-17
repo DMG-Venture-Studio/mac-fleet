@@ -211,3 +211,58 @@ def test_wait_hands_back_every_line_of_a_worker_job(worker, monkeypatch, capsys,
     rc, out, err = _wait(h, capsys=capsys)
     assert rc == 0, err
     assert out == "".join(f"{i}\n" for i in range(1, n + 1))
+
+
+def _ended_iso(h):
+    rec = detach.record(h)
+    if rec["kind"] == "local":
+        p = config.STATE / "detached" / h / "rc"
+        return json.loads(p.read_text())["ended"] if p.exists() else None
+    from test_offload import _wait as wait_lane
+    return wait_lane(config.load(), h, lanes.TERMINAL, timeout=30).get("ended")
+
+
+def _both_ended(*handles, limit=30):
+    end = time.time() + limit
+    while time.time() < end:
+        got = [_ended_iso(h) for h in handles]
+        if all(got):
+            return got
+        time.sleep(0.05)
+    raise AssertionError(f"{handles} never ended")
+
+
+@pytest.mark.parametrize("kind", ["here", "on a worker"])
+@pytest.mark.parametrize("typed", ["later finisher first", "earlier finisher first"])
+def test_wait_any_hands_back_the_earliest_finisher_even_within_one_second(worker, monkeypatch, capsys, kind, typed):  # noqa: F811
+    """Both jobs ended before `fleet wait --any` is called, inside the same whole second: the one that
+    ended first still comes back first, whichever way the handles are typed and wherever the jobs ran."""
+    if kind == "here":
+        from fleet_lib import mesh, probe
+        mesh.save_known({})
+        monkeypatch.setattr(probe, "cached", lambda *a, **k: [])
+        where = ()
+    else:
+        if not shutil.which("tmux"):
+            pytest.skip("tmux not installed")
+        where = ("--host", "w1")
+    monkeypatch.chdir(worker)
+    for attempt in range(10):
+        tag = f"{'h' if kind == 'here' else 'w'}{'l' if typed.startswith('later') else 'e'}{attempt}-{time.time_ns()}"
+        fast, slow = f"fast{tag}", f"slow{tag}"
+        go = worker.parent / f"go-{tag}"
+        hold = f"while [ ! -e {go} ]; do sleep 0.01; done; "
+        assert _detach(*where, "--id", fast, "--", hold + "echo fast", capsys=capsys)[0] == 0
+        assert _detach(*where, "--id", slow, "--", hold + "sleep 0.2; echo slow", capsys=capsys)[0] == 0
+        time.sleep(1.02 - time.time() % 1)  # both waiting: let them go just after a second turns
+        go.touch()
+        a, b = _both_ended(fast, slow)
+        if a == b:
+            break
+        _wait(fast, slow, capsys=capsys)
+    else:
+        pytest.fail("could not make both jobs end inside one second")
+    order = (slow, fast) if typed.startswith("later") else (fast, slow)
+    rc, out, err = _wait("--any", *order, capsys=capsys)
+    assert out == "fast\n", err
+    assert _wait(slow, capsys=capsys)[1] == "slow\n"

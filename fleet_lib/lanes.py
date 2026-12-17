@@ -580,9 +580,9 @@ def _parse_status(text: str) -> dict[str, dict]:
     for line in text.splitlines():
         parts = line.split("\t")
         if len(parts) >= 2:
-            parts += [""] * (7 - len(parts))
+            parts += [""] * (8 - len(parts))
             rows[parts[0]] = {"state": parts[1], "rc": parts[2], "started": parts[3], "ended": parts[4], "branch": parts[5],
-                              "slot": parts[6]}
+                              "slot": parts[6], "ended_at": parts[7]}
     return rows
 
 
@@ -637,6 +637,8 @@ def apply_status(cfg: config.Config, host: str, leases: list[dict], status: str 
             else:
                 update = {"rc": row["rc"], "started": row["started"], "ended": row["ended"],
                           "lease_until": now + cfg.lease_ttl_min * 60}
+                if row["ended_at"]:
+                    update["ended_at"] = row["ended_at"]  # epoch seconds, sub-second (a runner from before has none)
                 if row["slot"]:
                     update["slot"] = row["slot"]  # the warm slot it runs in (worker/lane), empty for a fresh worktree
                 new = "lost" if row["state"] == "dead" else row["state"]

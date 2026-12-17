@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import config, events, exec_, lanes, wait
@@ -128,7 +129,7 @@ def wrapper(dir_: str) -> None:
     if rc < 0:
         rc = 128 - rc
     tmp = d / "rc.tmp"
-    tmp.write_text(json.dumps({"rc": rc, "ended": events.now_iso()}))
+    tmp.write_text(json.dumps({"rc": rc, "ended": events.now_iso(), "ended_at": time.time()}))
     tmp.replace(d / "rc")
 
 
@@ -147,11 +148,25 @@ def _local_state(handle: str) -> dict | None:
     try:
         data = json.loads((d / "rc").read_text())
     except (OSError, ValueError):
-        return {"state": "lost", "rc": None, "ended": events.now_iso()}
-    return {"state": "done" if data["rc"] == 0 else "failed", "rc": data["rc"], "ended": data.get("ended", "")}
+        return {"state": "lost", "rc": None, "ended": events.now_iso(), "ended_at": time.time()}
+    return {"state": "done" if data["rc"] == 0 else "failed", "rc": data["rc"], "ended": data.get("ended", ""),
+            "ended_at": ended_at(data)}
 
 
 # ---------- fleet wait ----------
+
+def ended_at(rec: dict) -> float:
+    """When a job ended, in epoch seconds: the sub-second `ended_at` when it was written (a local job, a lane
+    on a current runner), else the whole-second `ended`. `fleet wait --any` orders finished jobs by it."""
+    try:
+        return float(rec["ended_at"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        return datetime.strptime(rec.get("ended") or "", "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return float("inf")
+
 
 def _lane_log(lease: dict) -> bytes:
     """The whole output, from the copy kept here; fetched once from the worker only when there is none."""
@@ -202,6 +217,7 @@ def _check_lane(cfg, handle: str, rec: dict) -> dict | None:
         state = lease.get("outcome", "done")
     code = {"stopped": wait.STOPPED, "lost": wait.LOST}.get(state, wait.job_rc(lease) if state in ("done", "failed") else 1)
     return {"state": state, "exit": code, "rc": lease.get("rc"), "ended": lease.get("ended") or "",
+            "ended_at": ended_at(lease) if lease.get("ended") or lease.get("ended_at") else time.time(),
             "host": lease["host"], "fleet_error": state in ("stopped", "lost")}
 
 
@@ -255,8 +271,8 @@ def wait_main(handles: list[str], any_: bool = False, timeout: float | None = No
         for h in pending:
             r = _poll_once(cfg, h, seen[h])
             if r:
-                ended.append((r["ended"], h))
-        for _, h in sorted(ended, key=lambda e: e[0]):  # earliest finisher first; ties keep the order given
+                ended.append((r["ended_at"], h))
+        for _, h in sorted(ended, key=lambda e: e[0]):  # earliest finisher first, to the microsecond
             res, data = _finish(cfg, h, seen[h], note)
             sys.stdout.write(data.decode(errors="replace"))
             sys.stdout.flush()

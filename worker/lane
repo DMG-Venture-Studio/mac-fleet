@@ -7,7 +7,7 @@
 #   lane heads <repo>                        commit ids the repo already has (for a smaller bundle)
 #   lane receive <repo>                      git bundle on stdin -> fetched into the repo (no hooks run)
 #   lane start <id> <repo> <base-ref> <branch>   payload tar.gz on stdin (cmd.sh, optional BRIEF.md, lane.conf, files/)
-#   lane status [id]                         TSV: id state rc started ended branch slot
+#   lane status [id]                         TSV: id state rc started ended branch slot ended_at
 #   lane stop <id>
 #   lane log <id> [lines]
 #   lane attach <id>                         live tmux session, or the log if it has finished
@@ -45,6 +45,9 @@ FEATURES="scoped-secrets payload-files"
 PRELUDE='if [ -d "$HOME/.local/bin" ]; then PATH="$HOME/.local/bin:$PATH"; export PATH; fi; if [ -n "${ZSH_VERSION:-}" ]; then emulate sh; fi; '
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+# Seconds since the epoch to the microsecond, so jobs that end within one second keep their order
+# (macOS date has no %N; perl ships with it). Whole seconds if perl is missing.
+stamp() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time' 2>/dev/null || date -u +%s; }
 die() { echo "lane: $*" >&2; exit 1; }
 valid_id() { case "$1" in ''|*[!A-Za-z0-9._-]*) die "bad id: $1" ;; esac; }
 
@@ -337,11 +340,11 @@ cmd_run() { # runs inside tmux
   set -e
   trap - INT TERM HUP
   if [ "$stopped" = 1 ] || [ "$(get "$id" state)" = "stopped" ]; then
-    put "$id" "state=stopped" "rc=$rc" "ended=$(now)" "phase=end"
+    put "$id" "state=stopped" "rc=$rc" "ended=$(now)" "ended_at=$(stamp)" "phase=end"
   elif [ "$rc" = "0" ]; then
-    put "$id" "state=done" "rc=0" "ended=$(now)" "phase=end"
+    put "$id" "state=done" "rc=0" "ended=$(now)" "ended_at=$(stamp)" "phase=end"
   else
-    put "$id" "state=failed" "rc=$rc" "ended=$(now)" "phase=end"
+    put "$id" "state=failed" "rc=$rc" "ended=$(now)" "ended_at=$(stamp)" "phase=end"
   fi
 }
 
@@ -408,8 +411,8 @@ row() {
       state="dead"   # the session vanished without writing an end state (reboot, crash)
     fi
   fi
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$(get "$id" rc)" "$(get "$id" started)" "$(get "$id" ended)" \
-    "$(get "$id" branch)" "$(get "$id" slot)"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$(get "$id" rc)" "$(get "$id" started)" "$(get "$id" ended)" \
+    "$(get "$id" branch)" "$(get "$id" slot)" "$(get "$id" ended_at)"
 }
 
 cmd_status() {
@@ -431,7 +434,7 @@ cmd_stop() {
     while session_alive "$id" && [ "$(get "$id" phase)" = post ] && [ "$i" -lt 120 ]; do sleep 1; i=$((i + 1)); done
     if session_alive "$id"; then tmux kill-session -t "lane-$id"; fi
   fi
-  put "$id" "ended=$(now)"
+  put "$id" "ended=$(now)" "ended_at=$(stamp)"
   echo "stopped $id"
 }
 
