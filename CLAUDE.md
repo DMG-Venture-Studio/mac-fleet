@@ -36,8 +36,8 @@ systems decoupled: `.claude/rules/serial-build.md`, which always loads.
 | `docs/design.md` | What the product is, who it is for, what they do today, and what it is not. Current state only |
 | `docs/tech/architecture.md` | Why the code is as it is, by stack; generated files and local gates under toolchain |
 | `docs/glossary.md` | The only place a term is defined |
-| `docs/roadmap.md`, `docs/plan.md`, `docs/done.md` | One gate ledger: pending, in flight, shipped with proof |
-| `docs/open.md`, `docs/decisions/` | Open questions by slug; dated append-only records: decided, rejected, reopens if. `decisions/sources/` holds the verbatim briefs, handoffs, interviews, and red-lane output the records cite |
+| `docs/roadmap.md` (index), `docs/roadmap/<gate>.md`, `docs/plan/<gate>.md`, `docs/done/<gate>.md` | One gate ledger, one file per gate: pending, in flight, shipped with proof |
+| `docs/open/<slug>.md`, `docs/decisions/` | Open questions by slug; dated append-only records: decided, rejected, reopens if. `decisions/sources/` holds the verbatim briefs, handoffs, interviews, and red-lane output the records cite |
 
 Tests sit beside the code they test (pytest `tests/` at the repository root, one file per area).
 

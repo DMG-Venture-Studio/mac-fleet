@@ -24,7 +24,7 @@ for working with Fili; the project itself is described in CLAUDE.md.
   and that Fili did not run it. When the last gate of a stage ships, Fili
   runs one demo of the whole stage, which holds no later gate. A report, a test, or a green check
   never accepts a gate Fili demos, or a stage; only Fili's sentence does.
-- Models propose; code decides. A gate reaches `docs/done.md` only through the plugin's ship-gate
+- Models propose; code decides. A gate reaches `docs/done/<gate>.md` only through the plugin's ship-gate
   script, which refuses while the red lane's record is not clear or a proof fails; a hook refuses
   hand edits to that file.
 - Every gate is attacked before it ships. The red lane, a fresh agent that did not build the gate,
@@ -38,7 +38,7 @@ demo that shows it, what the red lane must try in order to break it, and the sen
 Fili can say once it works. The loop is plan, build, break, demo, hand off; intake runs
 whenever something new turns up.
 
-- `/serial-build:gate` plans the first written-out roadmap gate into `docs/plan.md` on Claude's
+- `/serial-build:gate` plans the first written-out roadmap gate into `docs/plan/<gate>.md` on Claude's
   plan mode, after an adversarial review of every draft. Never another planning skill for a gate.
 - `/serial-build:intake <finding>` slots a finding, idea, bug, or brief into the docs. Never edit
   the plan or the standing docs ad hoc.
@@ -60,7 +60,7 @@ whenever something new turns up.
   step where Fili tries to break it, from the project's data rather than memory; a
   `Demo by: agent` gate has none. `/serial-build:demo-brief stage <name>` writes the one for a
   finished stage.
-- `/serial-build:handoff` re-runs every proof in `docs/done.md` and ships an accepted gate through
+- `/serial-build:handoff` re-runs every proof in `docs/done/` and ships an accepted gate through
   the ship-gate script. When another plugin also has a handoff skill, use the full name.
 - Each step runs in a fresh session and ends by naming the next command; the ledger is the
   only memory between them. The next gate's plan may be drafted ahead in the background
