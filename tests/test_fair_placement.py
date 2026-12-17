@@ -318,7 +318,11 @@ def test_two_runs_started_together_both_get_workers_and_neither_over_its_share(s
         assert rc in (0, 1), e
         assert r["where"] == "workers" and "fallback" not in r, e
         par = [s for s in r["shards"] if not s["serial"]]
-        assert r["share_shards"] == 2 and 1 <= len(par) <= 2 + 1, r["shards"]
+        assert r["share_shards"] == 2 and len(par) == 4, r["shards"]  # split as for the whole fleet, none merged
+        spans = [(lanes.get(s["lane"])["created_ts"], float(lanes.get(s["lane"]).get("ended_at") or 0))
+                 for s in r["shards"]]
+        at_once = max(sum(1 for a, b in spans if a <= t < b) for t, _ in spans)
+        assert at_once <= r["share_shards"], spans  # the pieces beyond its share waited for its own lanes
     assert _active() == []
 
 
@@ -476,7 +480,8 @@ def test_a_run_claims_only_what_it_holds_once_it_has_placed(label, state, shards
 
 # (label, free lanes per worker, the other counted runs' records: "unplanned" or planned lanes, serial tests?,
 #  shards wanted, lanes the others are owed). Every run takes at most its share in lanes, its serial shard's
-# included, and leaves the other runs what max-min owes them; a share of one lane runs every test in one shard.
+# included, and leaves the other runs what max-min owes them. The suite is split as for the whole fleet: the
+# shards beyond the share are held back whole, and start only as the run's own lanes end.
 BEYOND_CASES = [
     ("alone, serial", [2, 2], [], True, 4, 0),
     ("alone, no serial", [2, 2], [], False, 4, 0),
@@ -493,10 +498,17 @@ BEYOND_CASES = [
     ("three lanes beside two unplanned runs, serial", [2, 1], ["unplanned", "unplanned"], True, 4, 2),
     ("three lanes beside two runs planned on one, serial", [2, 1], [1, 1], True, 4, 2),
 ]
+BEYOND_CASES = [(*c, 1, False) for c in BEYOND_CASES] + [  # and with pytest-xdist and wide shards
+    ("one lane free in all, xdist, serial", [1], [], True, 2, 0, 4, True),
+    ("one lane free in all, xdist, no serial", [1], [], False, 4, 0, 4, True),
+    ("two lanes beside an unplanned run, xdist, serial", [2], ["unplanned"], True, 2, 1, 4, True),
+    ("beside a planned run, xdist, serial", [2, 2], [4], True, 4, 2, 2, True),
+]
 
 
-@pytest.mark.parametrize("label,free,others,serial,k,owed", BEYOND_CASES, ids=[c[0] for c in BEYOND_CASES])
-def test_a_run_takes_no_lane_beyond_its_share(suite, monkeypatch, label, free, others, serial, k, owed):
+@pytest.mark.parametrize("label,free,others,serial,k,owed,cpus,xdist", BEYOND_CASES,
+                         ids=[c[0] for c in BEYOND_CASES])
+def test_a_run_takes_no_lane_beyond_its_share(suite, monkeypatch, label, free, others, serial, k, owed, cpus, xdist):
     import argparse
     views = [_w(f"w{i + 1}", lanes_running=2 - n) for i, n in enumerate(free)]
     _set_views(monkeypatch, lambda n: views)
@@ -510,18 +522,40 @@ def test_a_run_takes_no_lane_beyond_its_share(suite, monkeypatch, label, free, o
             "run": f"other{j}", "pid": alive[j].pid, "state": "placing", "ts": time.time(),
             **({} if other == "unplanned" else {"shards": other, "lanes": other})}))
     args = argparse.Namespace(pytest_args=[], runner=RUNNER, junitxml=None, timeout=None, wait_max="0",
-                              interval=0.2, fresh=False, docker=False, secret=None, cpus=1, shards=str(k), by="id")
+                              interval=0.2, fresh=False, docker=False, secret=None, cpus=cpus, shards=str(k), by="id")
     run = testrun.Run(args, note=lambda *a, **kw: None)
     items = [[f"tests/test_x.py::test_{i}", f"pkg/tests/test_x.py::test_{i}", False] for i in range(8)]
     if serial:
         items.append(["tests/test_x.py::test_serial", "pkg/tests/test_x.py::test_serial", True])
+    whole = None
+
+    def started(shards=None):  # stands in for the hand-off: the shard's lane is running on its worker
+        for s in shards:
+            s.state = "running"
+
+    monkeypatch.setattr(run, "start", started)
     try:
         fairshare.write(run.id, "placing")
-        run.plan(items, False, [])
+        run.plan(items, xdist, [])
+        run._pack(run.wanted)
+        whole = sorted((sorted(s.ids), s.serial, s.cpus) for s in run.shards)  # the split with the whole fleet
         run.place()
         mine = [x for x in lanes.all_leases() if (x.get("test") or {}).get("run") == run.id]
+        lanes_run = len([s for s in run.shards if s.lane])
         with lanes.lock():
             still_counted = [r["run"] for r in fairshare.records() if r.get("state") in fairshare.COUNTED]
+        # Each placed shard's lane ends in turn: a held shard takes its place, never more than the share at once.
+        later = []
+        for _ in range(len(run.shards)):
+            ran = next((s for s in run.shards if s.state in ("reserved", "running")), None)
+            if ran is None:
+                break
+            lanes.save({**lanes.get(ran.lane), "state": "done"})
+            ran.state, ran.ended_ts = "done", time.time()
+            run._start_held()
+            now = [x for x in lanes.all_leases() if (x.get("test") or {}).get("run") == run.id
+                   and x["state"] in lanes.ACTIVE]
+            later.append((len(now), sum(free) - len(now)))
     finally:
         for x in lanes.all_leases():
             if (x.get("test") or {}).get("run") == run.id:
@@ -533,8 +567,9 @@ def test_a_run_takes_no_lane_beyond_its_share(suite, monkeypatch, label, free, o
             p.wait()
     assert 1 <= len(mine) <= run.share_shards, (len(mine), run.share_shards)
     assert sum(free) - len(mine) >= owed, (len(mine), owed)
-    assert len(mine) == len([s for s in run.shards if s.lane])  # every lane held runs a shard
-    assert sorted(i for s in run.shards for i in s.ids) == sorted(r for r, _, _ in items)
-    assert all(s.serial for s in run.shards if any(i.endswith("test_serial") for i in s.ids)) and \
-        any(s.serial for s in run.shards) == serial
+    assert len(mine) == lanes_run  # every lane held runs a shard
+    assert sorted((sorted(s.ids), s.serial, s.cpus) for s in run.shards) == whole  # nothing merged
+    assert all(s.serial == any(i.endswith("test_serial") for i in s.ids) for s in run.shards)
     assert run.id not in still_counted
+    assert all(n <= run.share_shards and left >= owed for n, left in later), later
+    assert all(s.state != "held" for s in run.shards), [(s.index, s.state) for s in run.shards]  # all ran

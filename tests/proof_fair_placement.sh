@@ -75,7 +75,9 @@ for c in "AB":
     mine = [l for l in lanes if (l.get("test") or {}).get("run") == r["run"] and not l["id"].endswith("-c")]
     assert mine, c + ": no shard lanes named its run"
     share = r["share_shards"]
-    assert len(mine) <= share + 1, "%s held %d shards, share %d" % (c, len(mine), share)
+    spans = [(epoch(l["started"]), float(l["ended_at"]) if l.get("ended_at") else epoch(l["ended"])) for l in mine]
+    at_once = max(sum(1 for a, b in spans if a <= t < b) for t, _ in spans)
+    assert at_once <= share + 1, "%s held %d shards at once, share %d" % (c, at_once, share)
     assert share <= total // 2 // cpus, "%s share %d above half the fleet" % (c, share)
     first_start[c] = min(epoch(l["started"]) for l in mine)
     first_end[c] = min(float(l["ended_at"]) if l.get("ended_at") else epoch(l["ended"]) for l in mine)

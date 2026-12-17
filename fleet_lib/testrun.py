@@ -518,7 +518,7 @@ class Shard:
     lane: str | None = None
     host: str | None = None  # a worker, or "local"
     reason: str = ""
-    state: str = "planned"  # planned, reserved, running, done, failed, lost, stopped, dispatch_error, local...
+    state: str = "planned"  # planned, held, reserved, running, done, failed, lost, stopped, dispatch_error, local...
     rc: int | None = None
     report: dict = field(default_factory=dict)
     junit: Path | None = None
@@ -526,6 +526,8 @@ class Shard:
     error: str = ""
     host_was: str = ""
     proc: subprocess.Popen | None = None
+    placed_ts: float = 0.0  # when its lane was reserved
+    ended_ts: float | None = None  # when its lane ended on the worker
 
 
 class Run:
@@ -875,100 +877,102 @@ class Run:
     # ----- 3. place and start -----
 
     def place(self) -> int:
-        """Reserve a worker for each shard the run's share allows, the serial shard included, waiting when the
-        workers are full; repack to what was placed. Returns parallel shards placed; 0 means the run goes
-        here (`self.local`)."""
+        """Reserve a worker for as many shards as the run's share allows, waiting when the workers are full. The
+        suite is split as it would be with the whole fleet; the shards beyond the share are held back (`held`)
+        and start in follow() as the run's own lanes free up, never merged into the placed ones. Returns shards
+        placed; 0 means the run goes here (`self.local`)."""
         self._pack(self.wanted)
-        targets = [s for s in self.shards if not s.serial] or self.shards[:1]
-        serial = next((s for s in self.shards if s.serial and s not in targets), None)
-        how, got, _ = self._until_room(lambda fresh: self._try_place(targets, serial, fresh))
+        order = sorted(self.shards, key=lambda s: (-s.predicted_s, s.serial, s.index))  # longest first
+        how, got, _ = self._until_room(lambda fresh: self._try_place(order, fresh, first=True))
         if how == "here":
             self.go_local(got)
             return 0
-        placed, serial_at = got
-        if serial and serial_at is None:
-            serial_at = placed.pop()  # no lane of its own inside the share: it takes one of the parallel shards'
-        if serial and not placed:
-            self._pack_together()
-            self.shards[0].lane, self.shards[0].host, self.shards[0].reason = serial_at
-            self.shards[0].state = "reserved"
-            return 1
-        if len(placed) < len(targets):
-            self.info(f"{len(placed)} of {len(targets)} shards fit on the workers now; packing into {len(placed)}")
-            self._pack(len(placed))  # the reservations stand; only which ids go where changes
-        par = [s for s in self.shards if not s.serial]
-        for s, (lid, host, reason) in zip(par or self.shards[:1], placed):
-            s.lane, s.host, s.reason, s.state = lid, host, reason, "reserved"
-        serial = next((s for s in self.shards if s.serial and not s.lane), None)
-        if serial and serial_at:
-            serial.lane, serial.host, serial.reason = serial_at
-            serial.state = "reserved"
-        return len(placed)
+        held = [s for s in self.shards if s.state == "planned"]
+        for s in held:
+            s.state = "held"
+        if held:
+            self.info(f"{got} of {len(self.shards)} shards fit in this run's share now; the other {len(held)} "
+                      "start as its lanes free up")
+        return got
 
-    def _pack_together(self) -> None:
-        """One shard of every test, run as the serial shard (one process): a share of one lane holds no other."""
-        ids = [*self.par_ids, *self.serial_ids]
-        self.shards = [Shard(0, ids, serial=True, cpus=1, predicted_s=sum(self.est[i] for i in ids))]
-        self.predicted = self.shards[0].predicted_s
+    def _pending(self, ts: float) -> dict[str, int]:
+        """Lanes placement counts beyond the probe taken at `ts`: those started since, less this run's own lanes
+        that the probe saw running and that have ended since, so a lane this run frees is free to it at once."""
+        pending = lanes.pending_by_host(ts)
+        for s in self.shards:
+            if s.ended_ts is not None and s.placed_ts <= ts < s.ended_ts and s.host and s.host != "local":
+                pending[s.host] = pending.get(s.host, 0) - 1
+        return pending
 
-    def _try_place(self, targets: list[Shard], serial: Shard | None, fresh: bool):
-        """One attempt, as _until_room wants it: ("ok", ([(lane, host, reason)], serial's or None), False) when
-        the run's share (or all it wants, if less) is reserved, the serial shard counted in it, else ("wait" |
-        "here", why, reprobe_now) with nothing held. Serial's None: it found no lane of its own inside the share
-        and takes one of the reserved. On success the run's record leaves the counted states in the same lock
-        hold: it never places again, so what it holds is all it takes from the fleet."""
+    def _holding(self) -> int:
+        return len([s for s in self.shards if s.lane and s.state in ("reserved", "running") and s.host != "local"])
+
+    def _try_place(self, pieces: list[Shard], fresh: bool, first: bool = False):
+        """One attempt, as _until_room wants it: ("ok", shards reserved, False), else ("wait" | "here", why,
+        reprobe_now) with nothing held. The first placing reserves the smaller of the pieces and the run's share
+        or nothing, and leaves the counted states in the same lock hold, so what it holds is all it takes. A
+        later one (held pieces) reserves what fits, up to the share less what the run holds, at most its first
+        share: a held piece only ever takes a lane the run has given back or that no counted run is owed."""
         from . import cli
         from .place import place as place_job
-        first = self._shard_job(targets[0], len(targets))
-        needs = cli._job_needs(first)
+        total = len([s for s in self.shards if not s.serial])
+        jobs = {s.index: self._shard_job(s, total) for s in pieces}
+        widest = max(pieces, key=lambda s: s.cpus)
         try:
-            views, ts = cli._views(self.cfg, fresh, needs.secrets, True)
+            views, ts = cli._views(self.cfg, fresh, cli._job_needs(jobs[widest.index]).secrets, True)
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as e:
             return "here", f"couldn't check the workers ({e})", False
-        placed: list[tuple[str, str, str]] = []
-        serial_at = None
+        placed: list[Shard] = []
         d = None
         with lanes.lock():
-            share = fairshare.share_now(self.id, views, needs, ts)
-            self.share_shards = share
-            room = min(len(targets) + (1 if serial else 0), share)  # lanes this run takes, its serial one's included
-            target = min(len(targets), room)
-            for s in targets[:target]:
-                lid = f"{lanes.new_id()}-{s.index + 1}"
-                job = self._shard_job(s, len(targets))
-                d = place_job(needs, views, lanes.pending_by_host(ts), self.cfg.local_below_min, lanes.cpus_by_host())
-                cli._log_placement(needs, job, d)
+            share = fairshare.share_now(self.id, views, cli._job_needs(jobs[widest.index]), ts, self._pending(ts))
+            if first:
+                self.share_shards = share
+                target = min(len(pieces), share)
+            else:
+                target = min(len(pieces), min(share, self.share_shards or share) - self._holding())
+            for s in pieces[:max(0, target)]:
+                lid = f"{lanes.new_id()}-{'serial' if s.serial else s.index + 1}"
+                needs = cli._job_needs(jobs[s.index])
+                d = place_job(needs, views, self._pending(ts), self.cfg.local_below_min, lanes.cpus_by_host())
+                cli._log_placement(needs, jobs[s.index], d)
                 if d.host in (None, "local"):
                     break
-                lanes.reserve(job, d.host, d.reason, lid)
-                placed.append((lid, d.host, d.reason))
-            if len(placed) < target:
-                for lid, _, _ in placed:
-                    lanes._path(lid).unlink(missing_ok=True)  # the lock is ours; release() would take it again
-            else:
-                if serial and room > target:
-                    serial_at = self._reserve_serial(serial, target, views, ts)
+                lanes.reserve(jobs[s.index], d.host, d.reason, lid)
+                s.lane, s.host, s.reason, s.state, s.placed_ts = lid, d.host, d.reason, "reserved", time.time()
+                placed.append(s)
+            if first and len(placed) < target:
+                for s in placed:
+                    lanes._path(s.lane).unlink(missing_ok=True)  # the lock is ours; release() would take it again
+                    s.lane, s.host, s.reason, s.state = None, None, "", "planned"
+                placed = []
+            elif placed:
                 fairshare.write(self.id, "placed", locked=True)
                 self.state = "placed"
-        if len(placed) == target:
-            return "ok", (placed, serial_at), False
+        if placed:
+            return "ok", len(placed), False
+        if d is None:
+            return "wait", "this run holds its share", False
         how, why = outcome(d) if d.host is None else ("here", d.reason)
         return how, why, "stale_probe" in d.rejected_kinds.values()
 
-    def _reserve_serial(self, serial: Shard, total: int, views: list[dict], ts: float):
-        """The serial shard's own lane, where placement finds one; None when it finds none, and then the serial
-        shard takes one of the run's reserved lanes rather than a lane beyond them. Call under lanes.lock()."""
-        from . import cli
-        from .place import place as place_job
-        lid = f"{lanes.new_id()}-serial"
-        job = self._shard_job(serial, total)
-        needs = cli._job_needs(job)
-        d = place_job(needs, views, lanes.pending_by_host(ts), self.cfg.local_below_min, lanes.cpus_by_host())
-        cli._log_placement(needs, job, d)
-        if d.host in (None, "local"):
-            return None
-        lanes.reserve(job, d.host, d.reason, lid)
-        return lid, d.host, d.reason
+    def _start_held(self, fresh: bool = False, block: bool = False) -> None:
+        """Start held shards in lanes the run's share has room for: once a try (`block`: waiting as placing
+        does, when nothing of the run is running), on the workers, or here when no worker can take them."""
+        held = [s for s in self.shards if s.state == "held"]
+        if not held:
+            return
+        res = (self._until_room(lambda f: self._try_place(held, f)) if block else self._try_place(held, fresh))
+        if res[0] == "ok":
+            self.start([s for s in held if s.state == "reserved"])
+        elif res[0] == "here":
+            if self.state == "waiting":
+                self.set_state("placed")  # it takes nothing more from the fleet
+            self.note(f"{len(held)} held shard(s) run here: {res[1]}")
+            total = len([s for s in self.shards if not s.serial])
+            for s in held:
+                s.host, s.reason = "local", res[1]
+                self._start_here(s, total, os.cpu_count() or 1)
 
     def run_local(self) -> None:
         """Split the suite across local processes, no more than this Mac's (or the lane's) threads divided by --cpus."""
@@ -982,10 +986,13 @@ class Run:
             s.host, s.reason = "local", self.fallback or ""
             self._start_here(s, total, budget)
 
-    def start(self) -> None:
+    def start(self, shards: list[Shard] | None = None) -> None:
+        """Hand off the reserved shards (`shards`, else every one) to their workers; those whose hand-off fails
+        run here."""
         self._snapshot()
+        shards = self.shards if shards is None else shards
         by_host: dict[str, list[Shard]] = {}
-        for s in self.shards:
+        for s in shards:
             if s.host and s.host != "local":
                 by_host.setdefault(s.host, []).append(s)
         total = len([s for s in self.shards if not s.serial])
@@ -1018,13 +1025,13 @@ class Run:
         remote.parallel(go, firsts)
         remote.parallel(go, [s for v in by_host.values() for s in v if s not in firsts])
         lanes.ensure_watcher()
-        local = [s for s in self.shards if s.host == "local" and s.state not in ("dispatch_error",)]
+        local = [s for s in shards if s.host == "local" and s.state == "reserved"]
         for s in local:
             self.note(f"shard {s.index + 1} runs here: {s.reason}")
             self._start_here(s, total, os.cpu_count() or 1)
-        hosts = sorted({s.host for s in self.shards if s.state == "running" and s.host != "local"})
+        hosts = sorted({s.host for s in shards if s.state == "running" and s.host != "local"})
         if hosts:
-            n = len([s for s in self.shards if s.state == "running" and s.host != "local"])
+            n = len([s for s in shards if s.state == "running" and s.host != "local"])
             self.info(f"{n} shard(s) on {', '.join(hosts)}; predicted {self.predicted:.1f}s; run {self.id}")
 
     def _start_here(self, s: Shard, total: int, budget: int) -> None:
@@ -1050,10 +1057,14 @@ class Run:
 
     def follow(self) -> None:
         delay = min(wait.FIRST_POLL, self.args.interval)
+        tried = time.time()
         while True:
             active = [s for s in self.shards if s.state == "running"]
             if not active:
-                return
+                if not any(s.state == "held" for s in self.shards):
+                    return
+                self._start_held(block=True)  # nothing of the run is running: wait for room as placing does
+                continue
             by_host: dict[str, list[Shard]] = {}
             for s in active:
                 if s.host == "local":
@@ -1085,6 +1096,9 @@ class Run:
                     ended.append((s, lease, state))
             remote.parallel(lambda t: self._finish_remote(*t), ended)
             self._check_stale()
+            if any(s.state == "held" for s in self.shards) and (ended or time.time() - tried >= REPROBE_S):
+                tried = time.time()
+                self._start_held()  # a lane of the run's own came free, or another may have
             if self.deadline and time.time() >= self.deadline and any(s.state == "running" for s in self.shards):
                 raise TestRunError(f"--timeout {self.args.timeout} passed", wait.TIMEOUT, "timeout")
             time.sleep(delay)
@@ -1109,6 +1123,10 @@ class Run:
             shutil.copyfile(lease["log"], out / "log")
         self._read_outputs(s, out)
         s.state = state
+        try:
+            s.ended_ts = float(lease.get("ended_at") or time.time())
+        except (TypeError, ValueError):
+            s.ended_ts = time.time()
         if state in ("done", "failed"):
             self._clean(s.lane)
 

@@ -129,10 +129,12 @@ def share_shards(recs: list[dict], me: str, pool: int, holding: dict[str, int] |
     return max(1, math.floor(max_min(wants, pool)[me] + 1e-9))
 
 
-def share_now(me: str, views: list[dict], needs: Needs, since_ts: float) -> int:
-    """This run's share in lanes for shards of this size, from every live record and lease. Call under lanes.lock()."""
+def share_now(me: str, views: list[dict], needs: Needs, since_ts: float, pending: dict[str, int] | None = None) -> int:
+    """This run's share in lanes for shards of this size, from every live record and lease; `pending` as placement
+    counts it (default lanes.pending_by_host). Call under lanes.lock()."""
     recs = records()
     counted = {r["run"] for r in recs if r.get("state") in COUNTED} | {me}
     held, holding = held_by_run(counted)
-    pool = pool_slots(views, needs, lanes.pending_by_host(since_ts), lanes.cpus_by_host(), held)
+    pending = lanes.pending_by_host(since_ts) if pending is None else pending
+    pool = pool_slots(views, needs, pending, lanes.cpus_by_host(), held)
     return share_shards(recs, me, pool, holding)

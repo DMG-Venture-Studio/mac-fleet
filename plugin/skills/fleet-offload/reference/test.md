@@ -45,7 +45,7 @@ rerun only the failures: fleet test --rerun-failed
 
 When every reachable worker is busy, `fleet test` waits for a lane: `fleet: waiting for a lane (<why>)` once, then it tries again every few seconds, holding nothing. `--wait-max DURATION` (default 30m; `0` = don't wait; a malformed or negative value is refused with 125) bounds it, and `--timeout` still bounds the whole run.
 
-It runs here only when it must: no worker reachable, every reachable worker a misfit for the suite (no Docker, a missing tool, a job bigger than the worker), or `--here`. The first stderr line, even under `-q`, is `fleet: running here: <why>`. The run is split across local processes (no more than this Mac's threads, or `$FLEET_CPUS` inside a lane, divided by `--cpus`). That is not a failure. Runs started together share the workers; a run here takes nothing from them.
+It runs here only when it must: no worker reachable, every reachable worker a misfit for the suite (no Docker, a missing tool, a job bigger than the worker), or `--here`. The first stderr line, even under `-q`, is `fleet: running here: <why>`. The run is split across local processes (no more than this Mac's threads, or `$FLEET_CPUS` inside a lane, divided by `--cpus`). That is not a failure. Runs started together share the workers: a run starts the shards its share allows and holds the rest back, split as planned, until one of its own lanes frees. A run here takes nothing from them.
 
 `--json` also has `where` (`workers`, `here`, `workers and here`), `waited_s`, `share_shards` and, when anything ran here, `fallback`; the first summary line ends `· on the workers`, `· here: <why>` or `· on the workers and here: <why>`.
 
