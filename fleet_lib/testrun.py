@@ -6,13 +6,16 @@
    (<state>/durations/<repo>.json), fed by every run; unknown ids get the median known duration
    (or 1 s). Longest-processing-time-first packing onto shards x CPUs. Serial-marked tests get a
    shard of their own, run with -n 0.
-3. Run: the working tree is snapshotted once and handed to each worker once; every shard is a lane
+3. Place: runs started together share the free lanes max-min (fleet_lib/fairshare.py); a run that finds
+   every reachable worker busy waits, holding nothing, and never packs the whole suite onto the first lane
+   that frees.
+   Run: the working tree is snapshotted once and handed to each worker once; every shard is a lane
    (warm slot, the repo's .fleet/lane-pre.sh / lane-post.sh) running pytest on its ids, read from a
    file, with -n $FLEET_CPUS when xdist is there and --junitxml into the lane's directory.
 4. Merge: each shard's junit and per-test report come back; one junit, a short summary, exit 0
    (all passed) or 1 (test failures). Fleet failures keep their FLEET-ERROR codes (fleet_lib/wait.py).
 
-Never a hard dependency: with no worker to take it, the whole suite runs here with your args.
+Never a hard dependency, never a swamp: with every reachable worker busy the run waits (--wait-max, then exit 120); only with no worker reachable, every one a misfit, or --here does it run here, split across local processes.
 """
 
 from __future__ import annotations

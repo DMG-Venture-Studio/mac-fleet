@@ -4,7 +4,7 @@ Prefer this over starting several `fleet exec` calls with hand-picked `-k` or pa
 
 ```sh
 fleet test [-q] [--shards N|auto] [--cpus N] [--timeout T] [--rerun-failed] [--json] [--summary-lines K]
-           [--junitxml PATH] [--collect-local] [--runner CMD] [--docker] [--secret NAME]... [--keep]
+           [--junitxml PATH] [--collect-local] [--wait-max DURATION] [--here] [--runner CMD] [--docker] [--secret NAME]... [--keep]
            -- <pytest args...>
 ```
 
@@ -39,10 +39,15 @@ rerun only the failures: fleet test --rerun-failed
 | 1 | test failures (or tests that didn't run) | treat like a local failure: fix, then `fleet test --rerun-failed` |
 | 2, 3, 4 | pytest couldn't collect or run a shard (error in a conftest, bad option, missing dependency on the worker) | read the lines printed; fix, or set the runner |
 | 5 | no tests collected | check the args |
+| 120 with `fleet: FLEET-ERROR 120 nothing_fits` | every worker stayed busy for `--wait-max` (default 30m); nothing ran here | run it again later; pass `--here` only when the user is waiting on the result |
 | 121, 122, 124, 125 with `fleet: FLEET-ERROR` | the fleet failed: a shard stopped elsewhere or lost, `--timeout` passed, or a start may have reached a worker (125 is also a bad fleet option, such as `--shards many`) | run the suite locally once and mention it at the end |
 | 130 | Ctrl-C; every shard was stopped | |
 
-When no worker can take the collection or any shard, the whole suite runs here with your args, and one stderr line says why (`running the whole suite here instead`). That is not a failure.
+When every reachable worker is busy, `fleet test` waits for a lane: `fleet: waiting for a lane (<why>)` once, then it tries again every few seconds, holding nothing. `--wait-max DURATION` (default 30m; `0` = don't wait; a malformed or negative value is refused with 125) bounds it, and `--timeout` still bounds the whole run.
+
+It runs here only when it must: no worker reachable, every reachable worker a misfit for the suite (no Docker, a missing tool, a job bigger than the worker), or `--here`. The first stderr line, even under `-q`, is `fleet: running here: <why>`. The run is split across local processes (no more than this Mac's threads, or `$FLEET_CPUS` inside a lane, divided by `--cpus`). That is not a failure. Runs started together share the workers; a run here takes nothing from them.
+
+`--json` also has `where` (`workers`, `here`, `workers and here`), `waited_s`, `share_shards` and, when anything ran here, `fallback`; the first summary line ends `· on the workers`, `· here: <why>` or `· on the workers and here: <why>`.
 
 ## The runner
 
