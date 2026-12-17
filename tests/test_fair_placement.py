@@ -373,3 +373,48 @@ def test_wait_max_bounds_every_wait_of_a_run_together(suite, monkeypatch, label,
     assert run.waited_s <= max(limit, carried) + 1e-6, run.waited_s
     assert clock.t - t0 <= max(0, limit - carried) + 1e-6
     fairshare.remove(run.id)
+
+
+# ---------- the fair-share pool counts only lanes placement would take ----------
+
+def _placed_by_placement(views, needs, pending, cpu_used):
+    """Shards place() itself puts on these workers, one after another, each counted as started."""
+    pending, cpu_used, n = dict(pending), dict(cpu_used), 0
+    while True:
+        d = place(needs, views, pending, 0, cpu_used)
+        if d.host in (None, "local"):
+            return n
+        pending[d.host] = pending.get(d.host, 0) + 1
+        cpu_used[d.host] = cpu_used.get(d.host, 0) + needs.cpus
+        n += 1
+
+
+# (label, views, needs, held by counted runs: host -> (threads, lanes))
+POOL_CASES = [
+    ("all free", [view("a", lanes_capacity=2), view("b", lanes_capacity=2)], Needs(), {}),
+    ("one short of free RAM", [view("a", lanes_capacity=2), view("b", lanes_capacity=2, mem_free_pct=5)],
+     Needs(ram_gb=8), {}),
+    ("every one short of free RAM", [view("a", mem_free_pct=5), view("b", mem_free_pct=5)], Needs(ram_gb=8), {}),
+    ("threads short for the shard size", [view("a", lanes_capacity=4, cpus=8, lanes_running=2)], Needs(cpus=4), {}),
+    ("no free lanes", [view("a", lanes_capacity=2, lanes_running=2), view("b", lanes_capacity=2)], Needs(), {}),
+    ("relayed link, heavy data", [view("a", link={"class": "relay"}), view("b", lanes_capacity=1)],
+     Needs(data="heavy"), {}),
+    ("a misfit beside a free one", [view("a", docker=False), view("b", lanes_capacity=2)], Needs(docker=True), {}),
+    ("unreachable beside a free one", [view("a", reachable=False), view("b", lanes_capacity=2)], Needs(), {}),
+    ("secret not yet checked", [view("a", secrets={}), view("b", lanes_capacity=2, secrets={"S": True})],
+     Needs(secrets=["S"]), {}),
+    ("a counted run holds a full worker", [view("a", lanes_capacity=2, lanes_running=2), view("b", lanes_capacity=2)],
+     Needs(), {"a": (2, 2)}),
+    ("a counted run holds lanes on a RAM-tight worker", [view("a", lanes_capacity=2, lanes_running=1, mem_free_pct=5),
+                                                        view("b", lanes_capacity=2)], Needs(ram_gb=8), {"a": (1, 1)}),
+    ("a counted run holds threads", [view("a", lanes_capacity=8, cpus=8, lanes_running=2)], Needs(cpus=2),
+     {"a": (4, 2)}),
+]
+
+
+@pytest.mark.parametrize("label,views,needs,held", POOL_CASES, ids=[c[0] for c in POOL_CASES])
+def test_the_pool_is_what_placement_would_take_once_counted_runs_let_go(label, views, needs, held):
+    cpu_used = {h: t for h, (t, _) in held.items()}
+    want = _placed_by_placement(views, needs, {h: -n for h, (_, n) in held.items()},
+                                {h: 0 for h in held})
+    assert fairshare.pool_slots(views, needs, {}, cpu_used, held) == want

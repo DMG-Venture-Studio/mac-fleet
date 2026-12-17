@@ -13,7 +13,7 @@ import os
 import time
 
 from . import config, lanes
-from .place import Needs, _reject, cpu_busy
+from .place import Needs, _reject
 
 COUNTED = ("waiting", "placing")  # a record in any other state ("local") takes nothing from the fleet
 
@@ -85,19 +85,17 @@ def max_min(wants: dict[str, float], pool: float) -> dict[str, float]:
 
 def pool_slots(views: list[dict], needs: Needs, pending: dict[str, int], cpu_used: dict[str, int],
                held: dict[str, tuple[int, int]]) -> int:
-    """Shards of this size the workers that fit could hold, counting what counted runs already hold
-    (`held`: host -> (threads, lanes)) as available to share out."""
+    """Shards of this size placement would put on the workers if what counted runs hold (`held`: host ->
+    (threads, lanes)) were free: asked of placement's own check, one more shard at a time, so a worker it
+    refuses (short of memory, of threads, a misfit) adds nothing."""
     total = 0
     for v in views:
-        p, c = pending.get(v["name"], 0), cpu_used.get(v["name"], 0)
-        no = _reject(v, needs, p, c)
-        if no and no[1] != "capacity":
-            continue
         ht, hl = held.get(v["name"], (0, 0))
-        free_lanes = v.get("lanes_capacity", 0) - v.get("lanes_running", 0) - p + hl
-        threads = v.get("cpus") or 0
-        n = free_lanes if not threads else min(free_lanes, max(0, threads - cpu_busy(v, p, c) + ht) // needs.cpus)
-        total += max(0, n)
+        p, c = pending.get(v["name"], 0) - hl, cpu_used.get(v["name"], 0) - ht
+        n = 0
+        while n <= v.get("lanes_capacity", 0) + hl and _reject(v, needs, p + n, c + n * needs.cpus) is None:
+            n += 1
+        total += n
     return total
 
 
