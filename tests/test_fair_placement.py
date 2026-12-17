@@ -474,35 +474,41 @@ def test_a_run_claims_only_what_it_holds_once_it_has_placed(label, state, shards
 
 # ---------- a run never takes lanes beyond its share ----------
 
-# (label, workers of 2 lanes each, the other run's record: None, unplanned, or its planned lanes; serial tests?,
-#  shards wanted). Every run takes at most its share in lanes, its serial shard's included; a run with serial
-# tests has a share of at least two lanes, the least it can run on.
+# (label, free lanes per worker, the other counted runs' records: "unplanned" or planned lanes, serial tests?,
+#  shards wanted, lanes the others are owed). Every run takes at most its share in lanes, its serial shard's
+# included, and leaves the other runs what max-min owes them; a share of one lane runs every test in one shard.
 BEYOND_CASES = [
-    ("alone, serial", 2, None, True, 4),
-    ("alone, no serial", 2, None, False, 4),
-    ("alone, serial, one shard wanted", 2, None, True, 1),
-    ("beside an unplanned run, serial", 2, "unplanned", True, 2),
-    ("beside an unplanned run, no serial", 2, "unplanned", False, 2),
-    ("beside a planned run, serial", 2, 4, True, 4),
-    ("beside a planned run, three workers, serial", 3, 4, True, 4),
-    ("one worker beside an unplanned run, serial", 1, "unplanned", True, 4),
-    ("one lane free in all, serial", 0, None, True, 4),
+    ("alone, serial", [2, 2], [], True, 4, 0),
+    ("alone, no serial", [2, 2], [], False, 4, 0),
+    ("alone, serial, one shard wanted", [2, 2], [], True, 1, 0),
+    ("one lane free in all, serial", [1], [], True, 4, 0),
+    ("beside an unplanned run, serial", [2, 2], ["unplanned"], True, 2, 2),
+    ("beside an unplanned run, no serial", [2, 2], ["unplanned"], False, 2, 2),
+    ("beside a planned run, serial", [2, 2], [4], True, 4, 2),
+    ("beside a planned run, three workers, serial", [2, 2, 2], [4], True, 4, 3),
+    ("two lanes beside an unplanned run, serial", [2], ["unplanned"], True, 4, 1),
+    ("two lanes beside an unplanned run, serial, one shard wanted", [2], ["unplanned"], True, 1, 1),
+    ("two lanes beside a run planned on one, serial", [2], [1], True, 4, 1),
+    ("two lanes beside an unplanned run, no serial", [2], ["unplanned"], False, 4, 1),
+    ("three lanes beside two unplanned runs, serial", [2, 1], ["unplanned", "unplanned"], True, 4, 2),
+    ("three lanes beside two runs planned on one, serial", [2, 1], [1, 1], True, 4, 2),
 ]
 
 
-@pytest.mark.parametrize("label,workers,other,serial,k", BEYOND_CASES, ids=[c[0] for c in BEYOND_CASES])
-def test_a_run_takes_no_lane_beyond_its_share(suite, monkeypatch, label, workers, other, serial, k):
+@pytest.mark.parametrize("label,free,others,serial,k,owed", BEYOND_CASES, ids=[c[0] for c in BEYOND_CASES])
+def test_a_run_takes_no_lane_beyond_its_share(suite, monkeypatch, label, free, others, serial, k, owed):
     import argparse
-    views = [_w(f"w{i + 1}") for i in range(workers)] or [_w("w1", lanes_running=1)]  # one lane free
+    views = [_w(f"w{i + 1}", lanes_running=2 - n) for i, n in enumerate(free)]
     _set_views(monkeypatch, lambda n: views)
     config.PROBE.parent.mkdir(parents=True, exist_ok=True)
     config.PROBE.write_text(json.dumps({"ts": time.time() - 5, "hosts": views}))
     active = config.TEST_RUNS / "active"
     active.mkdir(parents=True, exist_ok=True)
-    if other is not None:
-        (active / "other.json").write_text(json.dumps({"run": "other", "pid": os.getppid(), "state": "placing",
-                                                       "ts": time.time(), **({} if other == "unplanned" else
-                                                                             {"shards": other, "lanes": other})}))
+    alive = [subprocess.Popen(["sleep", "120"]) for _ in others]  # records are kept one per live process
+    for j, other in enumerate(others):
+        (active / f"other{j}.json").write_text(json.dumps({
+            "run": f"other{j}", "pid": alive[j].pid, "state": "placing", "ts": time.time(),
+            **({} if other == "unplanned" else {"shards": other, "lanes": other})}))
     args = argparse.Namespace(pytest_args=[], runner=RUNNER, junitxml=None, timeout=None, wait_max="0",
                               interval=0.2, fresh=False, docker=False, secret=None, cpus=1, shards=str(k), by="id")
     run = testrun.Run(args, note=lambda *a, **kw: None)
@@ -521,7 +527,14 @@ def test_a_run_takes_no_lane_beyond_its_share(suite, monkeypatch, label, workers
             if (x.get("test") or {}).get("run") == run.id:
                 lanes._path(x["id"]).unlink(missing_ok=True)
         fairshare.remove(run.id)
-        fairshare.remove("other")
+        for j, p in enumerate(alive):
+            fairshare.remove(f"other{j}")
+            p.kill()
+            p.wait()
     assert 1 <= len(mine) <= run.share_shards, (len(mine), run.share_shards)
-    assert any(s.serial and s.lane for s in run.shards) == serial
+    assert sum(free) - len(mine) >= owed, (len(mine), owed)
+    assert len(mine) == len([s for s in run.shards if s.lane])  # every lane held runs a shard
+    assert sorted(i for s in run.shards for i in s.ids) == sorted(r for r, _, _ in items)
+    assert all(s.serial for s in run.shards if any(i.endswith("test_serial") for i in s.ids)) and \
+        any(s.serial for s in run.shards) == serial
     assert run.id not in still_counted
