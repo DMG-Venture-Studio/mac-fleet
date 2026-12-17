@@ -3,8 +3,10 @@
 
 Each worker gets a cmux workspace group named "fleet · <host>". Each lane gets a workspace
 in that group that runs `fleet attach <id>`, so you can watch it live, plus a status pill
-that follows the lane: starting, running, done, failed, lost. A notification fires when a
-lane finishes, fails or is lost.
+that follows the lane: starting, running. When the lane ends (done, failed, stopped, lost or
+collected) a notification fires and the workspace is closed (found by its "fleet lane <id>"
+description, since cmux renumbers refs when it restarts); `fleet log <id>` keeps the
+output. `fleet-cmux cleanup` closes the workspaces of lanes that already ended.
 
 The fleet core doesn't depend on this. Remove it from [notify] in fleet.toml and nothing
 else changes. Every cmux call is best-effort and logged to state/logs/cmux.log.
@@ -61,6 +63,12 @@ STYLE = {
 }
 LOG_LEVEL = {"lane.done": "success", "lane.failed": "error", "lane.lost": "warning", "lane.stopped": "warning"}
 NOTIFY = {"lane.done", "lane.failed", "lane.lost"}
+# A lane that reaches one of these is over: its workspace is closed.
+ENDED = {"lane.done", "lane.failed", "lane.stopped", "lane.lost", "lane.collected"}
+LIVE_STATES = {"queued", "dispatched", "starting", "running"}
+# Refs like workspace:7 are renumbered when cmux restarts, so a lane's workspace is found by this tag.
+TAG = "fleet lane "
+PREFIX = "⇢ "
 
 
 def cmux_bin() -> str | None:
@@ -155,7 +163,8 @@ def open_workspace(lane: dict, host: str) -> dict:
     name = f"⇢ {host} · {lane.get('title', lane['id'])[:40]}"
     cmd = f"{shlex.quote(FLEET_BIN)} attach {lane['id']}"
     cwd = lane.get("repo_path") or str(Path.home())
-    base = ["--json", "--id-format", "both", "new-workspace", "--name", name, "--cwd", cwd, "--command", cmd]
+    base = ["--json", "--id-format", "both", "new-workspace", "--name", name,
+            "--description", f"{TAG}{lane['id']}", "--cwd", cwd, "--command", cmd]
     rc, out = call(*base, "--focus", "false")  # don't steal focus, where supported
     if rc != 0:
         rc, out = call(*base)
@@ -197,6 +206,12 @@ def handle(ev: dict) -> None:
         m["lanes"][lane["id"]] = ws
         save_map(m)
     ws = ws or {}
+    if t in ENDED:
+        if t in NOTIFY:
+            call("notify", "--title", f"Lane {lane['id']} {t.split('.')[1]}", "--subtitle", host,
+                 "--body", f"{lane.get('title', '')} · fleet log {lane['id']}".strip(" ·"))
+        close_lane(lane["id"])
+        return
     if t in STYLE and _target(ws):
         text, icon, color = STYLE[t]
         text = text.format(host=host, rc=lane.get("rc") or "?", outcome=lane.get("outcome", ""))
@@ -206,6 +221,74 @@ def handle(ev: dict) -> None:
     if t in NOTIFY:
         call("notify", "--title", f"Lane {lane['id']} {t.split('.')[1]}", "--subtitle", host,
              "--body", lane.get("title", ""), *_target(ws))
+
+
+def fleet_workspaces() -> list[dict] | None:
+    """Every open workspace fleet made, as cmux lists it now; None when cmux does not answer."""
+    rc, out = call("--json", "list-workspaces")
+    data = _json(out) if rc == 0 else None
+    if not isinstance(data, dict):
+        return None
+    return [w for w in data.get("workspaces", [])
+            if (w.get("description") or "").startswith(TAG) or (w.get("title") or "").startswith(PREFIX)]
+
+
+def close_lane(lane_id: str, listed: list[dict] | None = None) -> bool:
+    """Close the workspace tagged with this lane, if one is open, and forget the lane. Best-effort.
+    Only a workspace carrying the lane's tag is closed: a saved ref may name another workspace by now."""
+    m = load_map()
+    m["lanes"].pop(lane_id, None)
+    save_map(m)
+    listed = fleet_workspaces() if listed is None else listed
+    for w in listed or []:
+        if w.get("description") == f"{TAG}{lane_id}" and w.get("ref"):
+            rc, _ = call("close-workspace", "--workspace", w["ref"])
+            return rc == 0
+    return False
+
+
+def lane_state(lane_id: str) -> str | None:
+    try:
+        return json.loads((STATE / "lanes" / f"{lane_id}.json").read_text()).get("state")
+    except (OSError, ValueError):
+        return None
+
+
+def live_titles() -> set[str]:
+    """Workspace names of lanes still going, for untagged workspaces made before the tag existed."""
+    names = set()
+    for f in (STATE / "lanes").glob("*.json"):
+        try:
+            lane = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if lane.get("state") in LIVE_STATES:
+            names.add(f"{PREFIX}{lane.get('host')} · {lane.get('title', lane.get('id', ''))[:40]}")
+    return names
+
+
+def cleanup() -> int:
+    """Close the workspace of every fleet lane that has ended. A tagged workspace is closed when its
+    lane is no longer going; an untagged one (made before tags) when no live lane has its name."""
+    listed = fleet_workspaces()
+    if listed is None:
+        print("fleet-cmux: cmux did not list its workspaces; nothing closed")
+        return 1
+    live = live_titles()
+    closed = kept = 0
+    for w in listed:
+        desc = w.get("description") or ""
+        ended = (lane_state(desc[len(TAG):]) not in LIVE_STATES) if desc.startswith(TAG) else (w.get("title") not in live)
+        if ended and w.get("ref"):
+            rc, _ = call("close-workspace", "--workspace", w["ref"])
+            closed += rc == 0
+        else:
+            kept += 1
+    m = load_map()
+    m["lanes"] = {k: v for k, v in m["lanes"].items() if lane_state(k) in LIVE_STATES}
+    save_map(m)
+    print(f"fleet-cmux: closed {closed} workspaces of ended lanes; kept {kept} of lanes still going")
+    return 0
 
 
 def doctor() -> int:
@@ -229,6 +312,8 @@ def doctor() -> int:
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "doctor":
         return doctor()
+    if len(sys.argv) > 1 and sys.argv[1] == "cleanup":
+        return cleanup() if cmux_bin() else 0
     if not cmux_bin():
         return 0  # no cmux on this machine; nothing to show
     try:
