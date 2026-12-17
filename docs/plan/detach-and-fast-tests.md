@@ -1,5 +1,7 @@
 # detach-and-fast-tests
 
+Taken: snapshot-untracked-venv-symlink: "in lane-env-hygiene, have the snapshot leave out an untracked symlink that points outside the repository, with one stderr line naming it, because such a link can never resolve on a worker; this gate fixes only this repository's .gitignore." Taken on its recommendation under the standing order of 2026-12-17; not answered by the owner, who may overrule it through /serial-build:intake.
+
 Acceptance: the shipped gate's proof passes again on the workers: an agent starts three detached `fleet exec` jobs of different lengths, and `fleet wait --any` hands each back in the order it finishes, with its output and exit code; a made-up handle beside a real one is refused by name while the real one still comes back; a second identical `fleet test` skips collection and its summary says the collection came from the cache; and `./fleet test -q --timeout 10m --wait-max 5m -- tests`, the load that broke it, passes on the fleet twice in a row. Fili can then say again: "Sessions launch work on the fleet and keep going."
 
 Demo by: agent (the shipped gate was accepted on its proofs; command-line output with exact checks; nothing to judge by feel)
