@@ -1,0 +1,21 @@
+## Red
+
+Red run: 2026-12-16, 15 attempts, 4 findings. Source: `red-detach-and-fast-tests-2026-12-16`. Cut from `1613979`. Cost: 8m29s, 149k tokens.
+
+- red-cache-doctest-file: a `test*.txt` doctest file added after one `fleet test` run is never run by the next. pytest collects these files by default, but the next run reuses the cached test list, so a failing doctest is missed and the suite reports green. Kind: `cached collection reused after a change that alters which tests exist`. Test: `tests/test_red_cache_doctest_file.py@a2a78541c6ddf889c972220813c1b73970e1b311`. Reproduce: `uv run --group dev pytest tests/test_red_cache_doctest_file.py -q -p no:cacheprovider`.
+- red-cache-pytest-config-names: editing `pytest.toml`, `.pytest.toml` or `.pytest.ini` (here, adding to `python_files`) does not refresh the cache. pytest 9.2 reads all three, but they are not in `CONFIG_NAMES` in `fleet_lib/testrun.py`, so the newly selected tests silently don't run. Kind: `cached collection reused after a change that alters which tests exist`. Test: `tests/test_red_cache_pytest_config_names.py@4696bb36939f11d62fd16a3a62e862fb9ecf62f3`. Reproduce: `uv run --group dev pytest tests/test_red_cache_pytest_config_names.py -q -p no:cacheprovider`.
+- red-detach-any-order: when two detached jobs end within the same second before the agent calls `fleet wait --any`, the later finisher comes back first. Finish times are kept to the whole second, so ties fall back to the order the handles were typed. That makes the acceptance sentence ("in the order it finishes") false. Kind: `wait --any decides the order on whole-second finish times`. Test: `tests/test_red_detach_any_order.py@7301271abff8e679715d01792f8af2f2114b0643`. Reproduce: `uv run --group dev pytest tests/test_red_detach_any_order.py -q -p no:cacheprovider`.
+- red-detach-long-output: `fleet wait` on a job that ran on a worker returns only the last 100000 lines of its output, with nothing to say so. It reads the local log copy, which is pulled with `lane log <id> 100000`, so a long build or test log loses its start. Kind: `fleet wait hands back truncated output`. Test: `tests/test_red_detach_long_output.py@1ebfcd1547cecddc6e347b5e33f748a51052139b`. Reproduce: `uv run --group dev pytest tests/test_red_detach_long_output.py -q -p no:cacheprovider`.
+
+Attempts that found nothing:
+- Made-up handle beside a real one, plus empty string, `../x`, shell characters, the same handle twice under `--any` (local jobs, from a subfolder): only the bad one is named; the real one returns its output and rc 4.
+- Same handle waited on again and again (local and lane): the same output and code each time. The lane path does not clean twice, because `_tidy_lane` returns once the lane is marked collected.
+- Two `fleet wait` calls on one lane handle at once: by reading the code (`apply_status` re-checks under the lock, and tidying holds its own lock), no wrong "lost" and no double clean.
+- `fleet run` and test-shard lane ids: they have no detach record, so they are refused (existing tests pass).
+- Worker dropping mid-job: a killed lane ends with 122 (the existing test passes with tmux). An unreachable worker turns lost at `lease_until`, from the code.
+- No worker reachable: a local detach from a subfolder runs on the snapshot in the right subfolder, the job outlives its caller, the lock file decides running or lost, and a killed wrapper reads as lost.
+- `--detach` with no command gives 125 and a plain refusal; `--pull`, `--timeout` and `--remote-only` are refused or give 120 (existing tests).
+- Background watcher started by a detached lane: its stdout goes to a log file, so `h=$(fleet exec --detach ...)` does not hang.
+- Stale cache: test file edited, added, deleted or renamed, conftest changed, lock file changed, a test added to a deselected file, other pytest arguments, a subfolder. Each changes the key or fails the entry's file check (code plus existing tests).
+- Corrupt or truncated cache entry: invalid JSON or an empty item list is treated as a miss. Malformed item rows fail as a dispatch error (125), never a silent pass.
+- Two `fleet test` runs writing the cache at once: each writes a temporary file named with its own pid, then renames it into place, so one whole entry is left.
