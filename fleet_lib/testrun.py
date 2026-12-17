@@ -178,20 +178,76 @@ def strip_positionals(args: list[str], positionals: list[str]) -> list[str]:
 # ---------- the collection cache ----------
 # Why it is keyed this way, and what it misses on purpose: docs/tech/architecture.md.
 
-CONFIG_NAMES = {"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "uv.lock", "poetry.lock"}
+# Every file pytest reads its configuration from (pytest 9 adds the three dotted and .toml ones), and
+# the lock files that decide which plugins are installed.
+CONFIG_NAMES = {"pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml", "setup.cfg", "tox.ini",
+                "uv.lock", "poetry.lock"}
 _REQUIREMENTS = re.compile(r"requirements.*\.txt")
+
+
+def _named_files(tree: dict[str, str], pyargs: list[str], rel: str) -> dict[str, str]:
+    """Files of the snapshot the pytest arguments name (`-c ci.ini`, `-cci.ini`, `-qc=ci.ini`,
+    `--config-file=ci.toml`, a test file)."""
+    out = {}
+    for a in pyargs:
+        toks = [a, a.partition("=")[2]]
+        if a.startswith("-") and not a.startswith("--"):
+            # A short option takes its value attached, after any flags bundled before it (`-qcci.ini`).
+            toks += [a[i:] for i in range(2, len(a))]
+        for tok in toks:
+            if tok and not tok.startswith("-"):
+                p = posixpath.normpath(posixpath.join(rel or ".", tok.partition("::")[0]))
+                if p in tree:
+                    out[p] = tree[p]
+    return out
+
+
+# pytest's short options that take no value, so another option's letter may follow one in the same token.
+_SHORT_FLAGS = set("xvqslhV")
+# pytest's short options that take a value: whatever follows one in the same token is that value.
+_SHORT_VALUED = set("kmorWn")
+
+
+def args_cacheable(pyargs: list[str]) -> bool:
+    """Whether a collection under these pytest arguments may be read from or written to the cache.
+
+    Only when they name no file of configuration or arguments and no plugin: no `-c` or
+    `--config-file`, no `@file` of more arguments, no `-p`. What such a file or module does to the
+    test list cannot be seen from the snapshot's names and configuration files, so a run that names
+    one always collects afresh. Every token is read as if it could be an option, and a short option
+    this does not know is read as a flag, so a doubtful spelling collects afresh rather than hits."""
+    for a in pyargs:
+        if a.startswith("@"):
+            return False
+        if a.startswith("--"):
+            name = a.partition("=")[0]
+            if len(name) >= len("--con") and "--config-file".startswith(name):
+                return False  # the option, or an abbreviation an option parser may accept
+        elif a.startswith("-"):
+            for ch in a[1:]:
+                if ch in "cp":
+                    return False
+                if ch in _SHORT_VALUED or ch == "=":
+                    break
+                # a flag, known (`_SHORT_FLAGS`) or not: the next letter may be another option
+    return True
 
 
 def collection_key(tree: dict[str, str], runner: list[str], pyargs: list[str], rel: str,
                    serial_markers: list[str], plugin_hash: str) -> str:
     """The cache key: what decides which tests exist that a source edit cannot change.
 
-    `tree` maps each path of the snapshot to its blob id. Test modules and conftests are not in the
-    key (they are in the entry, checked by blob id), so adding or removing a `.py` file changes the
-    key and editing a test module does not."""
+    `tree` maps each path of the snapshot to its blob id. The configuration files and any file the
+    arguments name are in it by content. Every path is in it by name, whatever its type: pytest
+    collects more than `.py` files (`test*.txt` doctests by default, any `doctest_glob`, a plugin's
+    own files), so adding, removing or renaming any file collects afresh. Test modules and conftests
+    are not in the key by content (they are in the entry, checked by blob id), so editing one, or a
+    source file, does not change the key. Bytecode under `__pycache__`, which pytest never collects
+    and a repository may not ignore, is left out, or every run would change the key of the next."""
     configs = {p: b for p, b in tree.items()
                if posixpath.basename(p) in CONFIG_NAMES or _REQUIREMENTS.fullmatch(posixpath.basename(p))}
-    parts = {"configs": sorted(configs.items()), "py": sorted(p for p in tree if p.endswith(".py")),
+    configs.update(_named_files(tree, pyargs, rel))
+    parts = {"configs": sorted(configs.items()), "paths": sorted(p for p in tree if "__pycache__" not in p.split("/")),
              "runner": runner, "args": pyargs, "rel": rel, "serial": serial_markers, "plugin": plugin_hash}
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:32]
 
@@ -586,7 +642,8 @@ class Run:
         key = collection_key(tree, self.runner, self.pyargs, self.rel, self.serial_markers,
                              hashlib.sha256(PLUGIN.read_bytes()).hexdigest())
         path = cache_file(self.name, key)
-        if not getattr(self.args, "recollect", False):
+        cacheable = args_cacheable(self.pyargs)
+        if cacheable and not getattr(self.args, "recollect", False):
             entry = read_entry(path)
             if entry_valid(entry, tree):
                 self.collection, self.collect_s, self.cache_path = "cached", round(time.time() - t0, 2), path
@@ -596,7 +653,7 @@ class Run:
         if data is not None:
             self.collection = "collected"
             files = entry_files(tree, self.rel, data)
-            if files is not None:
+            if cacheable and files is not None:
                 write_entry(path, {"data": data, "files": files})
         return data
 

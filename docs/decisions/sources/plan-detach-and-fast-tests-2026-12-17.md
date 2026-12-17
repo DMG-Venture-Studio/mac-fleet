@@ -1,3 +1,9 @@
+# Source: the plan for detach-and-fast-tests, as shipped
+
+Filed 2026-12-17 by ship-gate.sh when the gate shipped. The plan as it stood, verbatim: its tasks, its demo brief, and the red lane's record.
+
+---
+
 # detach-and-fast-tests
 
 Taken: collect-cache-outside-key: "accept it for this gate, because keying on every file's content throws the cache away on every edit; --recollect forces a fresh collection and CI's full run never uses the cache. Revisit in affected-tests, which records each test's inputs." Taken on its recommendation under the standing order of 2026-12-16; not answered by the owner, who may overrule it through /serial-build:intake.
@@ -57,3 +63,52 @@ New open questions (written to docs/open.md on approval):
 - detached-unwaited-cleanup: a detached lane nobody waits on keeps its warm slot and its directory on the worker, and a local one its unpacked tree, until `fleet collect --clean` or `fleet gc`, so forgotten handles make the next exec of that repository colder. Recommendation: leave it to `fleet gc` and `fleet collect --clean` as for any lane, rather than adding a reaper the stage does not need.
 
 Review: stopped after the second pass, whose verdict "Fold and approve" is folded.
+
+## Red
+
+Red run: 2026-12-16, 15 attempts, 4 findings. Source: `red-detach-and-fast-tests-2026-12-16`. Cut from `1613979`. Cost: 8m29s, 149k tokens.
+
+- red-cache-doctest-file: a `test*.txt` doctest file added after one `fleet test` run is never run by the next. pytest collects these files by default, but the next run reuses the cached test list, so a failing doctest is missed and the suite reports green. Kind: `cached collection reused after a change that alters which tests exist`. Test: `tests/test_red_cache_doctest_file.py@a2a78541c6ddf889c972220813c1b73970e1b311`. Reproduce: `uv run --group dev pytest tests/test_red_cache_doctest_file.py -q -p no:cacheprovider`.
+- red-cache-pytest-config-names: editing `pytest.toml`, `.pytest.toml` or `.pytest.ini` (here, adding to `python_files`) does not refresh the cache. pytest 9.2 reads all three, but they are not in `CONFIG_NAMES` in `fleet_lib/testrun.py`, so the newly selected tests silently don't run. Kind: `cached collection reused after a change that alters which tests exist`. Test: `tests/test_red_cache_pytest_config_names.py@4696bb36939f11d62fd16a3a62e862fb9ecf62f3`. Reproduce: `uv run --group dev pytest tests/test_red_cache_pytest_config_names.py -q -p no:cacheprovider`.
+- red-detach-any-order: when two detached jobs end within the same second before the agent calls `fleet wait --any`, the later finisher comes back first. Finish times are kept to the whole second, so ties fall back to the order the handles were typed. That makes the acceptance sentence ("in the order it finishes") false. Kind: `wait --any decides the order on whole-second finish times`. Test: `tests/test_red_detach_any_order.py@7301271abff8e679715d01792f8af2f2114b0643`. Reproduce: `uv run --group dev pytest tests/test_red_detach_any_order.py -q -p no:cacheprovider`.
+- red-detach-long-output: `fleet wait` on a job that ran on a worker returns only the last 100000 lines of its output, with nothing to say so. It reads the local log copy, which is pulled with `lane log <id> 100000`, so a long build or test log loses its start. Kind: `fleet wait hands back truncated output`. Test: `tests/test_red_detach_long_output.py@1ebfcd1547cecddc6e347b5e33f748a51052139b`. Reproduce: `uv run --group dev pytest tests/test_red_detach_long_output.py -q -p no:cacheprovider`.
+
+Attempts that found nothing:
+- Made-up handle beside a real one, plus empty string, `../x`, shell characters, the same handle twice under `--any` (local jobs, from a subfolder): only the bad one is named; the real one returns its output and rc 4.
+- Same handle waited on again and again (local and lane): the same output and code each time. The lane path does not clean twice, because `_tidy_lane` returns once the lane is marked collected.
+- Two `fleet wait` calls on one lane handle at once: by reading the code (`apply_status` re-checks under the lock, and tidying holds its own lock), no wrong "lost" and no double clean.
+- `fleet run` and test-shard lane ids: they have no detach record, so they are refused (existing tests pass).
+- Worker dropping mid-job: a killed lane ends with 122 (the existing test passes with tmux). An unreachable worker turns lost at `lease_until`, from the code.
+- No worker reachable: a local detach from a subfolder runs on the snapshot in the right subfolder, the job outlives its caller, the lock file decides running or lost, and a killed wrapper reads as lost.
+- `--detach` with no command gives 125 and a plain refusal; `--pull`, `--timeout` and `--remote-only` are refused or give 120 (existing tests).
+- Background watcher started by a detached lane: its stdout goes to a log file, so `h=$(fleet exec --detach ...)` does not hang.
+- Stale cache: test file edited, added, deleted or renamed, conftest changed, lock file changed, a test added to a deselected file, other pytest arguments, a subfolder. Each changes the key or fails the entry's file check (code plus existing tests).
+- Corrupt or truncated cache entry: invalid JSON or an empty item list is treated as a miss. Malformed item rows fail as a dispatch error (125), never a silent pass.
+- Two `fleet test` runs writing the cache at once: each writes a temporary file named with its own pid, then renames it into place, so one whole entry is left.
+
+Red run: 2026-12-17, 7 attempts, 2 findings. Source: `red-detach-and-fast-tests-2026-12-17`. Delta run. Cut from `0d6957f`. Cost: 1h11m, 95k tokens.
+
+- red-delta-any-order-poll-race: when a job ends while `fleet wait --any` is still polling another handle over SSH, and that second job ends just after it, `--any` returns the later job. The earlier finisher was polled while still running and is never polled again in that pass, so "hands each back in the order it finishes" is false whenever SSH round trips are slow. Kind: `wait --any hands back a later finisher first`. Test: `tests/test_red_delta_any_order_poll_race.py@5d5a8da2198be6bbdbc683dd4b2d52b756aa2971`. Reproduce: `uv run --group dev pytest tests/test_red_delta_any_order_poll_race.py -q -p no:cacheprovider`.
+- red-delta-cache-attached-config-option: a config file named with the value attached to the short option (`-cci.ini`, which pytest accepts) is not in the cache key. After `python_files` is edited in that file, the next `fleet test` reuses the old test list, and the newly selected failing test never runs. `_named_files` skips every token that starts with `-`. The same test with `-c ci.ini` passes, so the separate form works. Kind: `cached collection reused after a change that alters which tests exist`. Test: `tests/test_red_delta_cache_attached_config_option.py@64a79bfcbbcf55afbb481cc1e675fb904f6c5d68`. Reproduce: `uv run --group dev pytest tests/test_red_delta_cache_attached_config_option.py -q -p no:cacheprovider`.
+
+Attempts that found nothing:
+- Re-ran the four earlier red tests (doctest file, pytest config names, `--any` order within one second, long output) against the fixes: 6 passed.
+- Microsecond `ended_at` parsing: read `ended_at()`, `_parse_status` (8 columns, empty column for older runners), `apply_status`, and `stamp()` in worker/lane (perl, falling back to `date +%s`). An empty value or no value falls back to `ended`; a lost lane or local job takes the poll time. Nothing wrong found.
+- Whole-log pull: `lane log <id> +1` is `tail -n +1`, so the whole log, and `save_lane_log` writes bytes atomically through a temp file and rename. The output comes from `tee -a` and is complete before `state=done` is written. Nothing wrong found.
+- Cache key: config file names matched anywhere in the tree, `-c X` and `--config-file=X` (covered by the existing tests and confirmed by my `-c ci.ini` control run), `__pycache__` excluded from the paths, and source modules recorded as collected under `--doctest-modules` (empty ones included). Nothing wrong found beyond the attached `-c` form.
+- Submodule paths in the snapshot: `entry_files` returns None when a collected module is not in the tree, so no cache entry is written. Nothing wrong found.
+
+Red run: 2026-12-17, 8 attempts, 3 findings. Source: `red-detach-and-fast-tests-2026-12-17-2`. Delta run. Cut from `0bc009a`. Cost: 7m00s, 146k tokens.
+
+- red-delta2-any-order-exit-tail: `fleet wait --any` can still return a later finisher first. A job that ran here (no worker) writes its exit code and end time, and only then does its wrapper process exit and free the lock that `fleet wait` reads as "still running". I measured that gap at 8–15 ms on an idle Mac. A poll inside it sees the job as running, and every repeat poll does too, so the new "poll again until a round finds no new end" loop ends and hands back a job that finished after it. The fix should count a job as ended once its end is recorded, rather than releasing the lock sooner, because a smaller window is still a window. The test holds the earlier job's lock for 0.5 s after its end is recorded, which is the state the wrapper is in during that gap. Kind: `wait --any hands back a later finisher first`. Test: `tests/test_red_delta2_any_order_exit_tail.py@ef7fcd1fd018331f1cf6a6ddfeda5f56267daff5`. Reproduce: `uv run --group dev pytest tests/test_red_delta2_any_order_exit_tail.py -q -p no:cacheprovider`.
+- red-delta2-cache-args-file: pytest 8.2 and later reads extra arguments from a file named with `@` (`@sel.txt`), but the cache key does not include that file. After the file is edited (here, a `--deselect` is removed), the next `fleet test` reuses the old test list. The failing test that is now selected never runs, and the run reports green with exit 0. The same test with `--recollect` passes, which confirms the stale cache is the cause. Kind: `cached collection reused after a change that alters which tests exist`. Test: `tests/test_red_delta2_cache_args_file.py@6baa894120cd5234a7bf1bff2a9a130270a6dae0`. Reproduce: `uv run --group dev pytest tests/test_red_delta2_cache_args_file.py -q -p no:cacheprovider`.
+- red-delta2-cache-p-plugin: a plugin module that the arguments name with `-p selplugin` and that decides which tests exist (through `pytest_collection_modifyitems`) is not in the cache key. After it is edited to stop deselecting a failing test, the next `fleet test` reuses the old list and that test never runs, again with exit 0. The `--recollect` control passes. Kind: `cached collection reused after a change that alters which tests exist`. Test: `tests/test_red_delta2_cache_p_plugin.py@0fa811b9249a9af7064ec0505cfb9d86c62225c1`. Reproduce: `uv run --group dev pytest tests/test_red_delta2_cache_p_plugin.py -q -p no:cacheprovider`.
+
+Attempts that found nothing:
+- Earlier red tests rerun against the fixes: the poll race, attached `-c`, `--any` within one second and the pytest config names tests ran 6 times in all, with 5 passes and the one flaky failure noted above. The poll race and attached `-c` tests passed.
+- The new repeat-poll loop, reading only: it always stops, and every handle still seen running in the last round was observed after all the ended ones had ended, as long as polls report the truth. The only gap I found is the case where a poll says "running" after the end is recorded (the first finding).
+- Measured the gap between the end being recorded and the lock being freed for a job here, 5 runs: 8–15 ms.
+- `_named_files` with attached and bundled short options, `-c=`, `--config-file`, read against the enumerating test: all keyed. What it misses is files named by `@` and modules named by `-p` (the second and third findings).
+- Absolute `-c` paths: a worker cannot read the driver's path anyway, so this was not pursued.
+
+Demoted red-delta2-any-order-exit-tail: "Yes to both"

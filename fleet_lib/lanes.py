@@ -580,9 +580,9 @@ def _parse_status(text: str) -> dict[str, dict]:
     for line in text.splitlines():
         parts = line.split("\t")
         if len(parts) >= 2:
-            parts += [""] * (7 - len(parts))
+            parts += [""] * (8 - len(parts))
             rows[parts[0]] = {"state": parts[1], "rc": parts[2], "started": parts[3], "ended": parts[4], "branch": parts[5],
-                              "slot": parts[6]}
+                              "slot": parts[6], "ended_at": parts[7]}
     return rows
 
 
@@ -637,6 +637,8 @@ def apply_status(cfg: config.Config, host: str, leases: list[dict], status: str 
             else:
                 update = {"rc": row["rc"], "started": row["started"], "ended": row["ended"],
                           "lease_until": now + cfg.lease_ttl_min * 60}
+                if row["ended_at"]:
+                    update["ended_at"] = row["ended_at"]  # epoch seconds, sub-second (a runner from before has none)
                 if row["slot"]:
                     update["slot"] = row["slot"]  # the warm slot it runs in (worker/lane), empty for a fresh worktree
                 new = "lost" if row["state"] == "dead" else row["state"]
@@ -674,11 +676,12 @@ def reconcile_one(cfg: config.Config, lane_id: str, status: str | None) -> list[
 
 
 def _pull_log(lease: dict) -> str | None:
-    """Keep a local copy of the lane's output so doctor can read it later, even if the worker is gone."""
+    """Keep a local copy of the lane's whole output, byte for byte: `fleet wait` hands it back, and doctor
+    and a waiter whose worker is gone read it later. `lane log <id> +1` is `tail -n +1`: every line."""
     try:
-        res = remote.run(lease["host"], [config.LANE_BIN, "log", lease["id"], "100000"], timeout=30)
+        res = remote.run(lease["host"], [config.LANE_BIN, "log", lease["id"], "+1"], timeout=120)
         if res.returncode == 0:
-            return str(logs.save_lane_log(lease["id"], res.stdout.decode(errors="replace")))
+            return str(logs.save_lane_log(lease["id"], res.stdout))
     except subprocess.TimeoutExpired:
         pass
     return None

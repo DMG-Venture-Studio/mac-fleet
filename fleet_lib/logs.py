@@ -12,6 +12,7 @@ state/logs/
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -68,10 +69,12 @@ def read_jsonl(path: Path, since: float = 0) -> list[dict]:
     return out
 
 
-def save_lane_log(lane_id: str, text: str) -> Path:
+def save_lane_log(lane_id: str, data: bytes | str) -> Path:
     config.LANE_LOGS.mkdir(parents=True, exist_ok=True)
     p = config.LANE_LOGS / f"{lane_id}.log"
-    p.write_text(text)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(data.encode() if isinstance(data, str) else data)
+    tmp.replace(p)  # a reader never sees half a log
     return p
 
 

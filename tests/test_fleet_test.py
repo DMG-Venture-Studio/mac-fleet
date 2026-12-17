@@ -423,6 +423,46 @@ def test_collection_key_changes_with_each_input(change):
 def test_collection_key_ignores_what_a_source_or_test_edit_changes():
     edited = {**TREE, "src/app.py": "new", "tests/test_a.py": "new", "tests/conftest.py": "new", "README.md": "new"}
     assert _key(edited) == _key()
+    assert _key({**TREE, "tests/__pycache__/test_a.cpython-312.pyc": "x"}) == _key()  # a run's own bytecode
+
+
+# Every change that can alter which tests pytest finds, and so must miss the cache.
+_CONFIGS = ["pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml", "setup.cfg", "tox.ini",
+            "sub/pytest.toml", "uv.lock", "poetry.lock", "requirements-dev.txt"]
+_NEW_FILES = ["tests/test_notes.txt", "docs/guide.rst", "tests/cases.yaml", "tests/.hidden", "tests/test_x.py",
+              "README"]
+
+
+@pytest.mark.parametrize("args,named", [
+    (("-c", "ci/pytest.ini"), "ci/pytest.ini"), (("--config-file=ci/pytest.ini",), "ci/pytest.ini"),
+    (("--rootdir", ".", "-c", "ci/pytest.ini"), "ci/pytest.ini"), (("tests/test_a.py",), "tests/test_a.py"),
+    (("tests/test_a.py::test_one",), "tests/test_a.py"),
+    # every way the option parser lets an option carry its value, for a file no config name covers
+    (("-c", "ci/ci.ini"), "ci/ci.ini"), (("-cci/ci.ini",), "ci/ci.ini"), (("-c=ci/ci.ini",), "ci/ci.ini"),
+    (("-qcci/ci.ini",), "ci/ci.ini"), (("-qc", "ci/ci.ini"), "ci/ci.ini"), (("-qc=ci/ci.ini",), "ci/ci.ini"),
+    (("--config-file=ci/ci.ini",), "ci/ci.ini"), (("--config-file", "ci/ci.ini"), "ci/ci.ini"),
+])
+def test_collection_key_follows_a_file_the_arguments_name(args, named):
+    tree = {**TREE, "ci/pytest.ini": "c1", "ci/ci.ini": "c1"}
+    assert _key({**tree, named: "edited"}, args=args) != _key(tree, args=args)
+
+
+@pytest.mark.parametrize("name", _CONFIGS)
+@pytest.mark.parametrize("change", ["edit", "add", "remove"])
+def test_collection_key_follows_every_config_file(name, change):
+    base = {**TREE, name: "c1"} if change != "add" else {k: v for k, v in TREE.items() if k != name}
+    after = ({**base, name: "c2"} if change == "edit" else {**base, name: "c1"} if change == "add"
+             else {k: v for k, v in base.items() if k != name})
+    assert _key(after) != _key(base)
+
+
+@pytest.mark.parametrize("name", _NEW_FILES)
+@pytest.mark.parametrize("change", ["add", "remove", "rename"])
+def test_collection_key_follows_every_file_name(name, change):
+    base = {**TREE, name: "n1"} if change != "add" else TREE
+    after = ({**TREE, name: "n1"} if change == "add" else TREE if change == "remove"
+             else {**TREE, name + ".moved": "n1"})
+    assert _key(after) != _key(base)
 
 
 def test_entry_validity_follows_each_recorded_file():
@@ -494,6 +534,102 @@ def test_a_test_added_to_a_file_with_every_test_deselected_collects_afresh(suite
     r = json.loads(out)
     assert r["collection"] == "collected" and r["counts"]["passed"] >= 1
     assert not r["not_run"]
+
+
+@needs_tmux
+@pytest.mark.parametrize("config,text,name", [
+    ("pytest.ini", None, "pkg/tests/test_notes.txt"),
+    (".pytest.ini", "[pytest]\nmarkers =\n    serial: s\n    slow: s\naddopts = --doctest-glob=*.rst\n", "pkg/tests/guide.rst"),
+    ("pytest.toml", '[pytest]\nmarkers = ["serial: s", "slow: s"]\naddopts = ["--doctest-glob=*.md"]\n', "pkg/tests/guide.md"),
+])
+def test_a_new_file_pytest_collects_runs_after_a_cached_collection(suite, capsys, config, text, name):
+    if text:
+        (suite / "pytest.ini").unlink()
+        (suite / config).write_text(text)
+        _commit(suite, config)
+    assert _run(capsys)[1]["collection"] == "collected"
+    (suite / name).write_text(">>> 1 + 1\n3\n")
+    r = _run(capsys)[1]
+    rel = name.removeprefix("pkg/")
+    assert r["collection"] == "collected" and any(f["id"].startswith(f"pkg/{rel}") for f in r["failures"]), (r["failures"], r["counts"])
+
+
+# Every way the pytest arguments can name a configuration file, a file of arguments or a plugin. None may
+# use the cache: what such a file does to the test list is not in the key.
+_UNCACHED_ARGS = [
+    ("-c", "ci.ini"), ("-cci.ini",), ("-c=ci.ini",), ("-qc", "ci.ini"), ("-qcci.ini",), ("-qc=ci.ini",),
+    ("-xvc", "ci.ini"), ("-c", "/abs/ci.ini"), ("--rootdir", ".", "-c", "ci.ini"),
+    ("--config-file", "ci.ini"), ("--config-file=ci.ini",), ("--config-fil=ci.ini",), ("--conf", "ci.ini"),
+    ("@sel.txt",), ("@sub/sel.txt", "tests"), ("tests", "@sel.txt"), ("@/abs/sel.txt",),
+    ("-p", "selplugin"), ("-pselplugin",), ("-p=selplugin",), ("-qp", "selplugin"), ("-qpselplugin",),
+    ("-p", "no:randomly"), ("-pno:xdist",), ("-p", "pkg.selplugin"), ("-Zp", "selplugin"),
+    ("-q", "-k", "a", "-p", "selplugin", "tests"),
+]
+# Arguments that name none of those, some with the same letters in an option's value.
+_CACHED_ARGS = [
+    (), ("-q",), ("tests",), ("tests/test_a.py::test_one",), ("-m", "not serial", "tests"), ("-k", "cp"),
+    ("-kcp",), ("-qkpc",), ("-xvq",), ("-rp",), ("-m", "p and c"), ("--co",), ("--cov=pkg",), ("--confcutdir=.",),
+    ("-o", "python_files=check_*.py"), ("-opython_files=c.py",), ("-W", "error::pytest.PytestWarning"),
+    ("-n", "4"), ("--deselect=tests/test_a.py::test_c",), ("--doctest-glob=*.rst",), ("--ignore=tests/cp",),
+]
+
+
+@pytest.mark.parametrize("args", _UNCACHED_ARGS)
+def test_arguments_that_name_a_file_or_plugin_never_use_the_cache(args):
+    assert not testrun.args_cacheable(list(args))
+    assert not testrun.args_cacheable(["-q", *args, "tests"])
+
+
+@pytest.mark.parametrize("args", _CACHED_ARGS)
+def test_arguments_that_name_no_file_or_plugin_use_the_cache(args):
+    assert testrun.args_cacheable(list(args))
+
+
+_DESELECT_PLUGIN = """
+def pytest_collection_modifyitems(config, items):
+    drop = [i for i in items if i.name in {names!r}]
+    if drop:
+        config.hook.pytest_deselected(items=drop)
+        items[:] = [i for i in items if i not in drop]
+"""
+_CI_INI = "[pytest]\nmarkers =\n    serial: one at a time\n    slow: slow\naddopts = {addopts}\n"
+_DESELECT = "--deselect=pkg/tests/test_math.py::test_broken"
+# Under `--rootdir=.` (which `-c` needs here) node ids start at pkg/, the folder the run starts in.
+_CI_BEFORE, _CI_AFTER = _CI_INI.format(addopts=_DESELECT.replace("pkg/", "")), _CI_INI.format(addopts="")
+
+
+@needs_tmux
+@pytest.mark.parametrize("name,before,after,args", [
+    ("ci.ini", _CI_BEFORE, _CI_AFTER, ("-c", "ci.ini", "--rootdir=.")),
+    ("ci.ini", _CI_BEFORE, _CI_AFTER, ("-qcci.ini", "--rootdir=.")),
+    ("ci.ini", _CI_BEFORE, _CI_AFTER, ("--config-file=ci.ini", "--rootdir=.")),
+    ("sel.txt", _DESELECT + "\n", "-q\n", ("@sel.txt",)),
+    ("selplugin.py", _DESELECT_PLUGIN.format(names={"test_broken"}), _DESELECT_PLUGIN.format(names=set()),
+     ("-p", "selplugin")),
+    ("selplugin.py", _DESELECT_PLUGIN.format(names={"test_broken"}), _DESELECT_PLUGIN.format(names=set()),
+     ("-pselplugin",)),
+], ids=["-c", "-c attached and bundled", "--config-file", "@file", "-p", "-p attached"])
+def test_a_run_whose_arguments_name_a_file_or_plugin_collects_afresh_and_stores_nothing(suite, capsys, name, before,
+                                                                                       after, args):
+    """The file or module stops deselecting a failing test: the next run must run that test."""
+    def run():
+        rc, out, err = _test(capsys, "--json", "--collect-local", "--shards", "1", "--", *args,
+                             "-m", "not serial", "tests")
+        r = json.loads(out)
+        return rc, r, [f["id"] for f in r["failures"]], err
+
+    broken = "pkg/tests/test_math.py::test_broken"
+    (suite / "pkg" / name).write_text(before)
+    _commit(suite, name)
+    rc, first, ids, err = run()
+    assert first["collection"] == "collected" and broken not in ids and rc == 0, (rc, ids, err)
+    assert not _entries()
+    rc, same, ids, err = run()  # nothing changed, and still no cached collection
+    assert same["collection"] == "collected" and same["counts"] == first["counts"] and not _entries()
+    (suite / "pkg" / name).write_text(after)
+    rc, second, ids, err = run()
+    assert second["collection"] == "collected" and broken in ids and rc == 1, (rc, ids, err)
+    assert not _entries()
 
 
 @needs_tmux
