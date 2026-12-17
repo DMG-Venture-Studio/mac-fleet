@@ -17,6 +17,7 @@ import time
 import pytest
 
 from fleet_lib import testrun, wait
+from timing import within
 from test_fleet_test import RUNNER, suite, worker  # noqa: F401  (fixtures)
 
 LIMIT = 4.0
@@ -29,11 +30,12 @@ def test_the_wait_limit_bounds_the_collection_and_shard_waits_together(suite):
     t0 = time.time()
 
     def collection(fresh):  # every worker busy for 3 s, then the collection lane fits
-        return ("ok", None, False) if time.time() - t0 >= 3.0 else ("wait", "w1: no free lanes", False)
+        return ("ok", None, False) if time.time() >= t0 + 3.0 else ("wait", "w1: no free lanes", False)
 
     assert run._until_room(collection)[0] == "ok"
     with pytest.raises(testrun.TestRunError) as e:
         run._until_room(lambda fresh: ("wait", "w1: no free lanes", False))  # the shards never fit
     took = time.time() - t0
     assert e.value.code == wait.NOTHING_FITS
-    assert run.waited_s <= LIMIT + 0.5 and took <= LIMIT + 1.5, (run.waited_s, took)
+    assert run.waited_s <= LIMIT + 0.5, run.waited_s
+    within(took, LIMIT, "the wait limit bounds collection and shard waits together")

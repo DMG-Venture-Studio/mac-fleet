@@ -56,6 +56,7 @@ import time
 
 from fleet_lib import cli, config, fairshare, lanes, probe, testrun, wait
 from fleet_lib.place import Decision
+from timing import within
 from test_fleet_test import RUNNER, SUITE, _test, needs_tmux, suite, worker  # noqa: F401  (fixtures)
 from test_offload import ROOT
 
@@ -136,7 +137,8 @@ def test_busy_but_reachable_workers_mean_waiting_then_exit_120_with_nothing_here
     _set_views(monkeypatch, _busy)
     t0 = time.time()
     rc, out, err = _test(capsys, "-q", "--wait-max", "1s", "--", "tests/test_math.py")
-    assert rc == wait.NOTHING_FITS and time.time() - t0 < 30
+    assert rc == wait.NOTHING_FITS
+    within(time.time() - t0, 10, "--wait-max 1s ends the wait")
     lines = [x for x in err.strip().splitlines() if "created" not in x]  # the first run of a session makes fleet.toml
     assert lines[0].startswith("fleet: waiting for a lane (w1: no free lanes")  # kept under -q, once
     assert sum("waiting for a lane" in x for x in lines) == 1

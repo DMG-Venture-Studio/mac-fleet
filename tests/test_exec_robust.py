@@ -14,6 +14,7 @@ import pytest
 
 from fleet_lib import cli, config, events, lanes, mesh, probe, remote, wait
 from fleet_lib.place import Needs, place
+from timing import within
 from test_offload import ROOT, needs_tmux, view, worker  # noqa: F401  (fixture)
 
 
@@ -59,7 +60,8 @@ def test_no_worker_reachable_runs_here_in_your_directory(provisioned, monkeypatc
     lines = [x for x in err.splitlines() if "from the defaults" not in x]  # first run in this test session
     assert lines == ["fleet: no worker reachable; running here instead"]
     assert seen == [("w1", probe.FAST["script"], probe.FAST["connect"])]  # the placement probe is the fast one
-    assert took < 5 and lanes.all_leases() == []
+    within(took, 5, "falling back to running here")
+    assert lanes.all_leases() == []
 
 
 def test_remote_only_keeps_exit_120(provisioned, monkeypatch, capsys):

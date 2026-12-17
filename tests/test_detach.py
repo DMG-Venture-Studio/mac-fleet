@@ -147,9 +147,9 @@ def test_local_detach_runs_the_snapshot_not_the_live_tree(nowhere, capsys):
     (repo / "secret.txt").write_text("present\n")
     (repo / "a.txt").write_text("at detach\n")
     git(repo, "add", ".gitattributes")
-    t0 = time.time()
     rc, out, err = _detach("--id", "loc", "--", "sleep 1; cat a.txt secret.txt; exit 3", capsys=capsys)
-    assert rc == 0 and out == "loc\n" and time.time() - t0 < 5
+    assert rc == 0 and out == "loc\n"
+    assert detach._local_state("loc") is None  # the handle came back while the job still ran
     assert "running here instead" in err
     (repo / "a.txt").write_text("edited after\n")  # the live tree moves on; the job must not see it
     rc, out, err = _wait("--any", "loc", capsys=capsys)
