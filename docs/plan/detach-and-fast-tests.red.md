@@ -44,3 +44,5 @@ Attempts that found nothing:
 - Measured the gap between the end being recorded and the lock being freed for a job here, 5 runs: 8–15 ms.
 - `_named_files` with attached and bundled short options, `-c=`, `--config-file`, read against the enumerating test: all keyed. What it misses is files named by `@` and modules named by `-p` (the second and third findings).
 - Absolute `-c` paths: a worker cannot read the driver's path anyway, so this was not pursued.
+
+Demoted red-delta2-any-order-exit-tail: "Yes to both"
