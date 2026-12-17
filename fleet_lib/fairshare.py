@@ -15,7 +15,7 @@ import time
 from . import config, lanes
 from .place import Needs, _reject
 
-COUNTED = ("waiting", "placing")  # a record in any other state ("local") takes nothing from the fleet
+COUNTED = ("waiting", "placing")  # a record in any other state ("local", "placed") takes nothing from the fleet
 
 
 def _dir():
@@ -99,20 +99,39 @@ def pool_slots(views: list[dict], needs: Needs, pending: dict[str, int], cpu_use
     return total
 
 
-def held_by_run(runs: set[str]) -> dict[str, tuple[int, int]]:
-    out: dict[str, tuple[int, int]] = {}
+def held_by_run(runs: set[str]) -> tuple[dict[str, tuple[int, int]], dict[str, int]]:
+    """What these runs hold: per host (threads, lanes), and per run its shard lanes (collection lanes not)."""
+    by_host: dict[str, tuple[int, int]] = {}
+    shards: dict[str, int] = {}
     for lease in lanes.all_leases():
-        if lease["state"] in lanes.ACTIVE and (lease.get("test") or {}).get("run") in runs:
-            t, n = out.get(lease["host"], (0, 0))
-            out[lease["host"]] = (t + lanes.lease_cpus(lease), n + 1)
-    return out
+        test = lease.get("test") or {}
+        if lease["state"] in lanes.ACTIVE and test.get("run") in runs:
+            t, n = by_host.get(lease["host"], (0, 0))
+            by_host[lease["host"]] = (t + lanes.lease_cpus(lease), n + 1)
+            if not test.get("collect"):
+                shards[test["run"]] = shards.get(test["run"], 0) + 1
+    return by_host, shards
 
 
-def share_shards(recs: list[dict], me: str, pool: int) -> int:
-    """My share of the pool in shards: max-min over the counted runs, at least 1. A run that has not
-    planned yet counts as wanting an equal split."""
+def share_shards(recs: list[dict], me: str, pool: int, holding: dict[str, int] | None = None) -> int:
+    """My share of the pool in shards: max-min over the counted runs still to place, at least 1. A run holding
+    shard lanes has placed (all at once, under the lock, and never again): it keeps what it holds, off the top.
+    A run that has not planned yet counts as wanting an equal split."""
+    holding = holding or {}
     counted = [r for r in recs if r.get("state") in COUNTED or r.get("run") == me]
+    placed = [r for r in counted if r["run"] != me and holding.get(r["run"])]
+    pool = max(0, pool - sum(holding[r["run"]] for r in placed))
+    counted = [r for r in counted if r not in placed]
     equal = pool / max(1, len(counted))
     wants = {r["run"]: float(r["shards"]) if r.get("shards") else equal for r in counted}
     wants.setdefault(me, equal)
     return max(1, math.floor(max_min(wants, pool)[me] + 1e-9))
+
+
+def share_now(me: str, views: list[dict], needs: Needs, since_ts: float) -> int:
+    """This run's share in shards of this size, from every live record and lease. Call under lanes.lock()."""
+    recs = records()
+    counted = {r["run"] for r in recs if r.get("state") in COUNTED} | {me}
+    held, holding = held_by_run(counted)
+    pool = pool_slots(views, needs, lanes.pending_by_host(since_ts), lanes.cpus_by_host(), held)
+    return share_shards(recs, me, pool, holding)

@@ -418,3 +418,55 @@ def test_the_pool_is_what_placement_would_take_once_counted_runs_let_go(label, v
     want = _placed_by_placement(views, needs, {h: -n for h, (_, n) in held.items()},
                                 {h: 0 for h in held})
     assert fairshare.pool_slots(views, needs, {}, cpu_used, held) == want
+
+
+# ---------- a run's claim ends with its placing ----------
+
+def _lease(lid, host, run, collect=False):
+    now = time.time()
+    lanes.save({"id": lid, "title": "fleet test: other", "host": host, "state": "running", "created": "",
+                "created_ts": now - 60, "lease_until": now + 900, "repo_path": None, "repo_name": "other",
+                "base_sha": None, "branch": f"lane/{lid}", "command": "true", "brief": False, "agent": None,
+                "needs": {"cpus": 1}, "placement": "", "touches": [], "proposal_id": None,
+                "test": {"run": run, **({"collect": True} if collect else {})}})
+
+
+# Run A's phase, as (its record's state, its planned shards, shard lanes it holds, holds a collection lane), and
+# the share of a newcomer wanting 4 on a fleet of 4 lanes: an equal split while A is still to place, else
+# every lane A does not hold.
+CLAIM_CASES = [
+    ("collecting on a worker", "placing", None, 0, True, 2),
+    ("collecting here", "placing", None, 0, False, 2),
+    ("planned, not yet placed", "placing", 4, 0, False, 2),
+    ("waiting for room", "waiting", 4, 0, False, 2),
+    ("placed all it planned", "placed", 4, 3, False, 1),
+    ("placed, some shards ended", "placed", 4, 1, False, 3),
+    ("placed, every shard ended", "placed", 4, 0, False, 4),
+    ("placed, its record still placing", "placing", 4, 1, False, 3),
+    ("placed all, its record still placing", "placing", 4, 3, False, 1),
+    ("running here", "local", 4, 0, False, 4),
+]
+
+
+@pytest.mark.parametrize("label,state,shards,holds,collecting,share", CLAIM_CASES, ids=[c[0] for c in CLAIM_CASES])
+def test_a_run_claims_only_what_it_holds_once_it_has_placed(label, state, shards, holds, collecting, share):
+    running = holds + collecting
+    views = [_w("w1", lanes_running=min(2, running)), _w("w2", lanes_running=max(0, running - 2))]
+    hosts = ["w1", "w1", "w2", "w2"]
+    ids = [f"{lanes.new_id()}-{i + 1}" for i in range(holds)] + ([f"{lanes.new_id()}-c"] if collecting else [])
+    for i, lid in enumerate(ids):
+        _lease(lid, hosts[i], "run-a", collect=lid.endswith("-c"))
+    d = config.TEST_RUNS / "active"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "run-a.json").write_text(json.dumps({"run": "run-a", "pid": os.getppid(), "state": state, "ts": time.time(),
+                                              **({"shards": shards, "lanes": shards} if shards else {})}))
+    try:
+        with lanes.lock():
+            fairshare.write("run-b", "placing", locked=True, shards=4, lanes=4)
+            got = fairshare.share_now("run-b", views, Needs(), time.time())
+    finally:
+        fairshare.remove("run-a")
+        fairshare.remove("run-b")
+        for lid in ids:
+            lanes._path(lid).unlink(missing_ok=True)
+    assert got == share

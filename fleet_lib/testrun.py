@@ -632,9 +632,10 @@ class Run:
             if fresh:
                 last_probe = time.time()
 
-    def _job(self, title: str, command: str, text: str, cpus: int, ids: Path | None = None) -> dict:
+    def _job(self, title: str, command: str, text: str, cpus: int, ids: Path | None = None,
+             collect: bool = False) -> dict:
         job = {"title": title[:60], "command": command, "script": text, "repo": self.repo,
-               "needs": {**self.needs, "cpus": cpus}, "test": {"run": self.id}}
+               "needs": {**self.needs, "cpus": cpus}, "test": {"run": self.id, **({"collect": True} if collect else {})}}
         if ids:
             job["files"] = {IDS_FILE: str(ids)}
         return job
@@ -727,7 +728,7 @@ class Run:
         text = script(self.rel, self.runner, self.pyargs, "collect", self.serial_markers)
         lid = f"{lanes.new_id()}-c"
         job = self._job(f"fleet test: collect {self.name}", f"fleet test {self.id}: {shlex.join(self.runner)} "
-                        f"--collect-only -q {shlex.join(self.pyargs)}".rstrip(), text, 1)
+                        f"--collect-only -q {shlex.join(self.pyargs)}".rstrip(), text, 1, collect=True)
 
         def attempt(fresh: bool):
             try:
@@ -909,6 +910,7 @@ class Run:
                     lanes.reserve(job, host, "serial shard, next to a parallel shard", lid)
                 serial.lane, serial.host, serial.reason = lid, host, "serial shard, next to a parallel shard"
             serial.state = "reserved"
+        self.set_state("placed")  # it never places again: what it holds is all it takes from the fleet
         return len(placed)
 
     def _try_place(self, targets: list[Shard], fresh: bool):
@@ -925,11 +927,7 @@ class Run:
         placed: list[tuple[str, str, str]] = []
         d = None
         with lanes.lock():
-            recs = fairshare.records()
-            counted = {r["run"] for r in recs if r.get("state") in fairshare.COUNTED} | {self.id}
-            pool = fairshare.pool_slots(views, needs, lanes.pending_by_host(ts), lanes.cpus_by_host(),
-                                        fairshare.held_by_run(counted))
-            share = fairshare.share_shards(recs, self.id, pool)
+            share = fairshare.share_now(self.id, views, needs, ts)
             self.share_shards = share
             target = min(len(targets), share)
             for s in targets[:target]:
