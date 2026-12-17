@@ -54,11 +54,13 @@ def test_detach_prints_only_the_handle_and_wait_returns_output_and_code(worker, 
 @needs_tmux
 def test_wait_any_returns_in_finishing_order_and_names_unknown_handles(worker, monkeypatch, capsys):
     monkeypatch.chdir(worker)
-    for h, cmd in (("slow", "sleep 3; echo slow"), ("fast", "echo fast; exit 5")):
+    go = worker.parent / "go-slow"  # slow ends only when released, however long the first wait takes
+    for h, cmd in (("slow", f"while [ ! -e {go} ]; do sleep 0.05; done; echo slow"), ("fast", "echo fast; exit 5")):
         assert _detach("--host", "w1", "--id", h, "--", cmd, capsys=capsys)[0] == 0
     rc, out, err = _wait("--any", "nope", "slow", "fast", capsys=capsys)
     assert (rc, out) == (5, "fast\n") and "unknown handle nope" in err
     assert "FLEET-ERROR" not in err
+    go.touch()
     rc, out, err = _wait("--any", "slow", capsys=capsys)
     assert (rc, out) == (0, "slow\n")
 
