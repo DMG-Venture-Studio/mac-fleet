@@ -267,12 +267,16 @@ def wait_main(handles: list[str], any_: bool = False, timeout: float | None = No
     deadline = time.time() + timeout if timeout else None
     pending, first_bad, delay = list(seen), 0, min(wait.FIRST_POLL, interval)
     while True:
-        ended = []
-        for h in pending:
-            r = _poll_once(cfg, h, seen[h])
-            if r:
-                ended.append((r["ended_at"], h))
-        for _, h in sorted(ended, key=lambda e: e[0]):  # earliest finisher first, to the microsecond
+        ended: dict[str, float] = {}
+        found = True
+        while found and len(ended) < len(pending):
+            # A handle seen running may end before one polled after it is seen ended: look again until a
+            # whole round finds no new end, so every job still running ended after all of these.
+            found = False
+            for h in pending:
+                if h not in ended and (r := _poll_once(cfg, h, seen[h])):
+                    ended[h], found = r["ended_at"], True
+        for h in sorted(ended, key=ended.__getitem__):  # earliest finisher first, to the microsecond
             res, data = _finish(cfg, h, seen[h], note)
             sys.stdout.write(data.decode(errors="replace"))
             sys.stdout.flush()

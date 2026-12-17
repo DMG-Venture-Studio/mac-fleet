@@ -1,5 +1,6 @@
 """`fleet exec --detach` and `fleet wait`: handles, the local run on a snapshot, every wait rule."""
 
+import itertools
 import json
 import shutil
 import subprocess
@@ -266,3 +267,34 @@ def test_wait_any_hands_back_the_earliest_finisher_even_within_one_second(worker
     rc, out, err = _wait("--any", *order, capsys=capsys)
     assert out == "fast\n", err
     assert _wait(slow, capsys=capsys)[1] == "slow\n"
+
+
+def _scripted_wait(monkeypatch, capsys, ends: dict[str, float], any_: bool):
+    """wait_main against jobs that end at set points of a clock each poll moves on by one."""
+    clock = [0.0]
+
+    def poll(cfg, h, rec):
+        clock[0] += 1
+        return {"ended_at": ends[h]} if ends[h] <= clock[0] else None
+
+    def finish(cfg, h, rec, note):
+        return {"state": "done", "exit": 0, "rc": 0, "host": "w1", "fleet_error": False}, f"{h}\n".encode()
+
+    monkeypatch.setattr(detach, "record", lambda h: {"kind": "lane"})
+    monkeypatch.setattr(detach, "_poll_once", poll)
+    monkeypatch.setattr(detach, "_finish", finish)
+    monkeypatch.setattr(detach.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    capsys.readouterr()
+    rc = detach.wait_main(list(ends), any_=any_, interval=1.0)
+    return rc, capsys.readouterr().out.split()
+
+
+@pytest.mark.parametrize("any_", [True, False])
+@pytest.mark.parametrize("times", list(itertools.permutations([0.5, 1.5, 2.5, 3.5, 4.5, 5.5], 3)))
+def test_wait_hands_back_jobs_in_finishing_order_whichever_poll_they_end_during(monkeypatch, capsys, times, any_):
+    """Every way three jobs can end during the polls of one another, typed in one order: `--any` hands back
+    the earliest finisher and a plain wait hands back all of them, in the order they ended."""
+    ends = dict(zip("abc", times))
+    first_to_last = sorted(ends, key=ends.__getitem__)
+    rc, out = _scripted_wait(monkeypatch, capsys, ends, any_)
+    assert out == (first_to_last[:1] if any_ else first_to_last)
