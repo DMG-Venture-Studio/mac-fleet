@@ -6,7 +6,8 @@ in that group that runs `fleet attach <id>`, so you can watch it live, plus a st
 that follows the lane: starting, running. When the lane ends (done, failed, stopped, lost or
 collected) a notification fires and the workspace is closed (found by its "fleet lane <id>"
 description, since cmux renumbers refs when it restarts); `fleet log <id>` keeps the
-output. `fleet-cmux cleanup` closes the workspaces of lanes that already ended.
+output. `fleet-cmux cleanup` closes the workspaces of lanes that already ended; the adapter also
+runs it by itself, at most every 10 minutes, whenever a lane ends.
 
 The fleet core doesn't depend on this. Remove it from [notify] in fleet.toml and nothing
 else changes. Every cmux call is best-effort and logged to state/logs/cmux.log.
@@ -25,6 +26,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -211,6 +213,7 @@ def handle(ev: dict) -> None:
             call("notify", "--title", f"Lane {lane['id']} {t.split('.')[1]}", "--subtitle", host,
                  "--body", f"{lane.get('title', '')} · fleet log {lane['id']}".strip(" ·"))
         close_lane(lane["id"])
+        sweep()
         return
     if t in STYLE and _target(ws):
         text, icon, color = STYLE[t]
@@ -267,12 +270,27 @@ def live_titles() -> set[str]:
     return names
 
 
-def cleanup() -> int:
+SWEEP_EVERY = 600  # seconds between automatic sweeps
+
+
+def sweep() -> None:
+    """Run cleanup at most once every SWEEP_EVERY seconds, so workspaces whose lane ended while
+    cmux was down or the end event was missed still close without anyone asking."""
+    m = load_map()
+    if time.time() - float(m.get("swept_at") or 0) < SWEEP_EVERY:
+        return
+    m["swept_at"] = time.time()
+    save_map(m)
+    cleanup(quiet=True)
+
+
+def cleanup(quiet: bool = False) -> int:
     """Close the workspace of every fleet lane that has ended. A tagged workspace is closed when its
     lane is no longer going; an untagged one (made before tags) when no live lane has its name."""
     listed = fleet_workspaces()
     if listed is None:
-        print("fleet-cmux: cmux did not list its workspaces; nothing closed")
+        if not quiet:
+            print("fleet-cmux: cmux did not list its workspaces; nothing closed")
         return 1
     live = live_titles()
     closed = kept = 0
@@ -287,6 +305,9 @@ def cleanup() -> int:
     m = load_map()
     m["lanes"] = {k: v for k, v in m["lanes"].items() if lane_state(k) in LIVE_STATES}
     save_map(m)
+    if quiet:
+        _log(f"sweep closed {closed} workspaces of ended lanes; kept {kept}")
+        return 0
     print(f"fleet-cmux: closed {closed} workspaces of ended lanes; kept {kept} of lanes still going")
     return 0
 

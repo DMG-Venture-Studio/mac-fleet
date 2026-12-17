@@ -349,6 +349,46 @@ def test_cmux_cleanup_closes_only_ended_lanes(tmp_path):
     assert "closed 4" in res.stdout and "kept 2" in res.stdout
 
 
+def test_cmux_adapter_sweeps_missed_workspaces_when_a_lane_ends_at_most_every_10_minutes(tmp_path):
+    """A workspace whose end event was missed (cmux was down) closes the next time any lane ends."""
+    fake = tmp_path / "cmux"
+    fake.write_text(FAKE_CMUX)
+    fake.chmod(0o755)
+    calls = tmp_path / "calls"
+    state = tmp_path / "state"
+    (state / "lanes").mkdir(parents=True)
+    for lid, st in {"old": "collected", "live": "running", "late": "done"}.items():
+        (state / "lanes" / f"{lid}.json").write_text(json.dumps({"id": lid, "state": st, "host": "i9a", "title": lid}))
+    ws_file = tmp_path / "ws.json"
+    ws_file.write_text(json.dumps([
+        {"ref": "workspace:1", "title": "⇢ i9a · old", "description": "fleet lane old"},  # missed: close
+        {"ref": "workspace:2", "title": "⇢ i9a · live", "description": "fleet lane live"},  # running: keep
+        {"ref": "workspace:3", "title": "Notes", "description": None},  # not fleet's: never touched
+    ]))
+    env = {**os.environ, "CMUX_BIN": str(fake), "CALLS": str(calls), "FLEET_STATE": str(state), "WS": str(ws_file)}
+    adapter = ROOT / "adapters" / "cmux" / "fleet-cmux"
+
+    def end(lane_id):
+        ev = {"v": 1, "type": "lane.done", "host": "i9a", "text": "", "lane": {"id": lane_id, "host": "i9a", "title": lane_id}}
+        subprocess.run([sys.executable, str(adapter)], input=json.dumps(ev).encode(), env=env, check=True)
+
+    def closed():
+        return [line.split()[-1] for line in calls.read_text().splitlines() if line.startswith("close-workspace")]
+
+    end("x")
+    assert closed() == ["workspace:1"]
+    ws = json.loads(ws_file.read_text())
+    ws.append({"ref": "workspace:4", "title": "⇢ i9a · late", "description": "fleet lane late"})
+    ws_file.write_text(json.dumps(ws))
+    end("y")  # inside 10 minutes: no second sweep
+    assert closed() == ["workspace:1"]
+    m = json.loads((state / "cmux.json").read_text())
+    m["swept_at"] -= 601
+    (state / "cmux.json").write_text(json.dumps(m))
+    end("z")
+    assert closed() == ["workspace:1", "workspace:4"]
+
+
 def test_cmux_adapter_is_silent_without_cmux(tmp_path):
     adapter = ROOT / "adapters" / "cmux" / "fleet-cmux"
     env = {**os.environ, "CMUX_BIN": "/nonexistent", "PATH": "/usr/bin:/bin", "FLEET_STATE": str(tmp_path)}
