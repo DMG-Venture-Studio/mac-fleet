@@ -1,0 +1,6 @@
+{
+  "worktree": { "baseRef": "head", "symlinkDirectories": [".venv"] },
+  "enabledPlugins": {
+    "serial-build@serial-build-harness": true
+  }
+}
