@@ -33,6 +33,18 @@ Demo by: agent (placement and timings are measured)
 Forks: the share cap, settled by measurement (recommended: half the free threads per waiting run).
 Cost: none
 
+## driver-load-guard
+
+Added 2026-12-17 at Fili's direction, relayed by the prove-land session, whose roadmaps are to finish by
+2026-12-31 with many gates in parallel. Finished output. Product: callers can read how many lanes to take and
+whether the main Mac can take another local driver or stack; fleet never runs work on a busy main Mac.
+Technical: lane figure and safe-to-start answer in `fleet status` and an exit-code check; fleet's local runs
+check load first; fleet's main-Mac folders under a Spotlight-skipped folder, and docs for callers' clones.
+Architecture: status, the local fallback paths, and where the state folder puts run trees.
+Demo by: agent (figures and thresholds are measured)
+Forks: the load threshold, settled by measurement.
+Cost: none
+
 ## lane-env-hygiene
 
 Added 2026-12-17 from the same report. Finished output. Product: test lanes see the same world CI does.
