@@ -100,6 +100,18 @@ SCOPE_RE = re.compile(r"^[A-Za-z0-9._-]+$")  # a Doppler project or config name
 SECRET_PROVIDERS = ("", "doppler")
 
 
+def remove_noindexed(path: Path) -> None:
+    """Remove a folder fleet names with NOINDEX, and its copy under the name it had before (decision spotlight-skip)."""
+    shutil.rmtree(path, ignore_errors=True)
+    retire_old_name(path)
+
+
+def retire_old_name(path: Path) -> None:
+    """Remove the folder `path` was called before it took NOINDEX, if one is still on disk."""
+    if path.name.endswith(NOINDEX):
+        shutil.rmtree(path.with_name(path.name.removesuffix(NOINDEX)), ignore_errors=True)
+
+
 @dataclass
 class Secrets:
     """[secrets] in fleet.toml: where lanes get secrets. Only names live here, never values."""

@@ -292,6 +292,7 @@ def snapshot_tree(repo: str, sha: str) -> dict[str, str]:
 
 
 def cache_file(name: str, key: str) -> Path:
+    config.retire_old_name(config.COLLECT_CACHE)  # never read again: the cache lives under its .noindex name
     return config.COLLECT_CACHE / name / f"{key}.json"
 
 

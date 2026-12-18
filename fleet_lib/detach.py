@@ -109,7 +109,7 @@ def start_local(handle: str, job: dict, repo: str, sha: str, keep: bool, held_fd
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
     else:
-        shutil.rmtree(d / TREE, ignore_errors=True)
+        config.remove_noindexed(d / TREE)
     _checkout(repo, sha, d / TREE, d)
     (d / "index").unlink(missing_ok=True)
     rec = {"handle": handle, "kind": "local", "command": (job.get("exec") or {}).get("command") or job["command"],
@@ -395,7 +395,7 @@ def _finish(cfg, handle: str, rec: dict, note) -> tuple[dict, bytes]:
     st = _local_state(handle)
     data = (_dir(handle) / "log").read_bytes() if (_dir(handle) / "log").exists() else b""
     with _tidy_lock(handle):
-        shutil.rmtree(_dir(handle) / TREE, ignore_errors=True)
+        config.remove_noindexed(_dir(handle) / TREE)
     code = wait.LOST if st["state"] == "lost" else st["rc"]
     return {**st, "exit": code, "host": "here", "fleet_error": st["state"] == "lost"}, data
 
