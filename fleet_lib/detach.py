@@ -63,9 +63,11 @@ def _claim(handle: str) -> None:
         raise lanes.LaneError(f"handle {handle} is already in use")
 
 
-def record_lane(handle: str, job: dict, host: str, keep: bool) -> None:
-    """The record of a job handed to a worker, written once the lane exists."""
-    _claim(handle)
+def record_lane(handle: str, job: dict, host: str, keep: bool, held: bool = False) -> None:
+    """The record of a job handed to a worker, written once the lane exists. `held`: the placer of a
+    waiting record calls it, and keeps that record's folder and lock."""
+    if not held:
+        _claim(handle)
     ex = job.get("exec") or {}
     _write_record(handle, {"handle": handle, "kind": "lane", "command": ex.get("command"),
                            "snapshot": ex.get("snapshot"), "host": host, "keep": bool(keep),
@@ -83,30 +85,160 @@ def _checkout(repo: str, sha: str, tree: Path, scratch: Path) -> None:
             raise lanes.LaneError(f"git {args[0]}: {res.stderr.strip()}")
 
 
-def start_local(handle: str, job: dict, repo: str, sha: str, keep: bool) -> None:
+def _spawn_wrapper(d: Path, fd: int) -> None:
+    code = "import sys; from fleet_lib import detach; detach.wrapper(sys.argv[1])"
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(Path(__file__).resolve().parent.parent),
+                                                                      os.environ.get("PYTHONPATH")]))}
+    subprocess.Popen([sys.executable, "-c", code, str(d)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, pass_fds=[fd],
+                     env=env, cwd=str(d))
+
+
+def start_local(handle: str, job: dict, repo: str, sha: str, keep: bool, held_fd: int | None = None) -> None:
     """Run the job here in the background, on the snapshot `sha`. Returns at once.
 
     The lock is taken before the wrapper starts and inherited by it, so a waiter never sees a job
-    that has started but not yet locked as lost.
+    that has started but not yet locked as lost. `held_fd`: the placer of a waiting record passes the
+    lock it already holds, and the record's folder stays.
     """
-    _claim(handle)
     d = _dir(handle)
-    shutil.rmtree(d, ignore_errors=True)
-    d.mkdir(parents=True)
+    if held_fd is None:
+        _claim(handle)
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+    else:
+        shutil.rmtree(d / "tree", ignore_errors=True)
     _checkout(repo, sha, d / "tree", d)
     (d / "index").unlink(missing_ok=True)
     rec = {"handle": handle, "kind": "local", "command": (job.get("exec") or {}).get("command") or job["command"],
            "run": job["command"], "snapshot": sha, "host": "local", "keep": bool(keep),
            "cpus": lanes.lease_cpus(job), "created": events.now_iso(), "started_ts": time.time()}
     _write_record(handle, rec)
+    if held_fd is not None:
+        _spawn_wrapper(d, held_fd)
+        return
     with open(d / "lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        code = "import sys; from fleet_lib import detach; detach.wrapper(sys.argv[1])"
+        _spawn_wrapper(d, lock.fileno())
+
+
+# ---------- the job that waits for a lane ----------
+
+def start_waiting(handle: str, job: dict, keep: bool, wait_max_s: float, fresh: bool, interval: float,
+                  remote_only: bool = False) -> None:
+    """Write a `waiting` record and start the placer, which waits for a lane (or this Mac's load) in the
+    background and then turns the record into a `lane` or `local` one. Returns at once."""
+    _claim(handle)
+    d = _dir(handle)
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    (d / "job.json").write_text(json.dumps({"job": job, "keep": bool(keep), "wait_max_s": wait_max_s, "fresh": fresh,
+                                            "interval": interval, "remote_only": remote_only}))
+    rec = {"handle": handle, "kind": "waiting", "command": (job.get("exec") or {}).get("command") or job["command"],
+           "run": job["command"], "snapshot": (job.get("exec") or {}).get("snapshot"), "host": None, "keep": bool(keep),
+           "why": "", "created": events.now_iso(), "started_ts": time.time()}
+    _write_record(handle, rec)
+    with open(d / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        code = "import sys; from fleet_lib import detach; detach.placer(sys.argv[1], int(sys.argv[2]))"
         env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(Path(__file__).resolve().parent.parent),
                                                                           os.environ.get("PYTHONPATH")]))}
-        subprocess.Popen([sys.executable, "-c", code, str(d)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, pass_fds=[lock.fileno()],
-                         env=env, cwd=str(d))
+        proc = subprocess.Popen([sys.executable, "-c", code, str(d), str(lock.fileno())], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                                close_fds=True, pass_fds=[lock.fileno()], env=env, cwd=str(d))
+    _write_record(handle, {**rec, "placer_pid": proc.pid})
+
+
+def signal_job(rec: dict) -> bool:
+    """SIGTERM a waiting handle's placer or a local handle's wrapper; False when there is none to signal."""
+    import signal
+    pid = rec.get("placer_pid") if rec.get("kind") == "waiting" else rec.get("wrapper_pid")
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except (OSError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _set_why(handle: str, why: str) -> None:
+    rec = record(handle)
+    if rec and rec.get("kind") == "waiting":
+        _write_record(handle, {**rec, "why": why})
+
+
+def _end_waiting(d: Path, code: int, state: str, text: str) -> None:
+    """The placer's last word when it never started the job: its exit code and FLEET-ERROR line, as the result."""
+    tmp = d / "rc.tmp"
+    tmp.write_text(json.dumps({"rc": code, "state": state, "error": text, "ended": events.now_iso(),
+                               "ended_at": time.time()}))
+    tmp.replace(d / "rc")
+
+
+def placer(dir_: str, fd: int) -> None:
+    """The background process of a waiting job. Holds the record's lock (`fd`) until it has written what the
+    job became: a lane, a local job (its wrapper inherits the lock), or an rc file saying why it never ran."""
+    import signal
+
+    from . import cli, loadguard, waitroom
+    from .place import outcome
+
+    d = Path(dir_)
+    handle = d.name
+    spec = json.loads((d / "job.json").read_text())
+    job, keep, budget = spec["job"], spec["keep"], float(spec["wait_max_s"])
+    t0 = time.time()
+    text = f"{budget / 60:g}m" if budget >= 60 else f"{budget:g}s"
+
+    def stop(*_):
+        lanes.release(handle)
+        _end_waiting(d, wait.STOPPED, "stopped", f"FLEET-ERROR {wait.STOPPED} stopped: stopped while waiting for a lane")
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    cfg = config.load()
+    note = lambda msg: _set_why(handle, msg.removeprefix("waiting for a lane (").removesuffix(")"))  # noqa: E731
+
+    def attempt(fresh: bool):
+        try:
+            dec = cli._decide(cfg, job, fresh, reserve=handle, fast=True)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            return "here", (None, f"couldn't check the workers ({e})"), False
+        if dec.host not in (None, "local"):
+            return "ok", (dec, None), False
+        how, why = ("here", dec.reason) if dec.host == "local" else outcome(dec)
+        return how, (dec, why), "stale_probe" in dec.rejected_kinds.values()
+
+    try:
+        res, _ = waitroom.until_room(lambda f: ("wait", res_[1][1], res_[2]) if (res_ := attempt(f))[0] == "wait" else res_,
+                                     budget, float(spec["interval"]), bool(spec["fresh"]), note)
+    except waitroom.NoRoom as e:
+        _end_waiting(d, wait.NOTHING_FITS, "nothing_fits",
+                     f"FLEET-ERROR {wait.NOTHING_FITS} nothing_fits: no lane came free within {text} ({e.why})")
+        return
+    dec = res[1][0]
+    if res[0] == "ok":
+        try:
+            lease = lanes.dispatch(cfg, job, dec.host, dec.reason, handle)
+            lease["exec"] = job["exec"]
+            lanes.save(lease)
+            record_lane(handle, job, dec.host, keep, held=True)
+        except (lanes.LaneError, OSError, subprocess.SubprocessError) as e:
+            lanes.release(handle)
+            _end_waiting(d, wait.DISPATCH_ERROR, "dispatch_error", f"FLEET-ERROR {wait.DISPATCH_ERROR} dispatch_error: {e}")
+        return
+    if spec.get("remote_only"):
+        _end_waiting(d, wait.NOTHING_FITS, "nothing_fits", f"FLEET-ERROR {wait.NOTHING_FITS} nothing_fits: {res[1][1]}")
+        return
+    try:
+        loadguard.admit(lanes.lease_cpus(job), budget - (time.time() - t0), note, float(spec["interval"]), cfg)
+    except loadguard.MainMacBusy as e:
+        _end_waiting(d, wait.NOTHING_FITS, "main_mac_busy", f"FLEET-ERROR {wait.NOTHING_FITS} main_mac_busy: {e}")
+        return
+    try:
+        start_local(handle, job, job["repo"], job["exec"]["snapshot"], keep, held_fd=fd)
+    except (lanes.LaneError, OSError, subprocess.SubprocessError) as e:
+        _end_waiting(d, wait.DISPATCH_ERROR, "dispatch_error", f"FLEET-ERROR {wait.DISPATCH_ERROR} dispatch_error: {e}")
 
 
 def wrapper(dir_: str) -> None:
@@ -229,6 +361,9 @@ def _finish(cfg, handle: str, rec: dict, note) -> tuple[dict, bytes]:
         data = _lane_log(lease)
         _tidy_lane(cfg, handle, rec, lease, note)
         return res, data
+    if rec["kind"] == "waiting":
+        st = _waiting_state(handle)
+        return {**st, "host": "here", "fleet_error": True}, b""
     st = _local_state(handle)
     data = (_dir(handle) / "log").read_bytes() if (_dir(handle) / "log").exists() else b""
     with _tidy_lock(handle):
@@ -237,7 +372,34 @@ def _finish(cfg, handle: str, rec: dict, note) -> tuple[dict, bytes]:
     return {**st, "exit": code, "host": "here", "fleet_error": st["state"] == "lost"}, data
 
 
+def _waiting_state(handle: str) -> dict | None:
+    """None while the placer holds the lock (and until the record has turned into a lane or local one); else
+    why the job never ran, from the placer's rc file."""
+    d = _dir(handle)
+    probe = open(d / "lock", "a")
+    try:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return None
+        fcntl.flock(probe, fcntl.LOCK_UN)
+    finally:
+        probe.close()
+    cur = record(handle)
+    if cur and cur.get("kind") != "waiting":
+        return None  # became a lane or a local job after the lock was let go: the next poll reads it as that
+    try:
+        data = json.loads((d / "rc").read_text())
+    except (OSError, ValueError):
+        return {"state": "lost", "rc": None, "exit": wait.LOST, "ended": events.now_iso(), "ended_at": time.time(),
+                "error": f"FLEET-ERROR {wait.LOST} lost: {handle} stopped waiting without a result"}
+    return {"state": data["state"], "rc": data["rc"], "exit": data["rc"], "ended": data.get("ended", ""),
+            "ended_at": ended_at(data), "error": data.get("error", "")}
+
+
 def _poll_once(cfg, handle: str, rec: dict) -> dict | None:
+    if rec["kind"] == "waiting":
+        return _waiting_state(handle)
     if rec["kind"] == "lane":
         return _check_lane(cfg, handle, rec)
     return _local_state(handle)
@@ -266,7 +428,14 @@ def wait_main(handles: list[str], any_: bool = False, timeout: float | None = No
         return wait.DISPATCH_ERROR
     deadline = time.time() + timeout if timeout else None
     pending, first_bad, delay = list(seen), 0, min(wait.FIRST_POLL, interval)
+    said: set[str] = set()
     while True:
+        for h in pending:  # a waiting job may have become a lane or a local job since the last look
+            if seen[h]["kind"] == "waiting" and (cur := record(h)):
+                seen[h] = cur
+            if seen[h]["kind"] == "waiting" and h not in said:
+                said.add(h)
+                note(f"{h} waiting for a lane" + (f" ({seen[h]['why']})" if seen[h].get("why") else ""))
         ended: dict[str, float] = {}
         found = True
         while found and len(ended) < len(pending):
@@ -283,7 +452,7 @@ def wait_main(handles: list[str], any_: bool = False, timeout: float | None = No
             rc = "" if res.get("rc") in (None, "") else f" rc={res['rc']}"
             note(f"{h} {res['state']}{rc}")
             if res["fleet_error"]:
-                note(f"FLEET-ERROR {res['exit']} {res['state']}: lane {h} {res['state']} on {res['host']}")
+                note(res.get("error") or f"FLEET-ERROR {res['exit']} {res['state']}: lane {h} {res['state']} on {res['host']}")
             pending.remove(h)
             if any_:
                 return res["exit"]

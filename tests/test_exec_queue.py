@@ -4,11 +4,18 @@ import subprocess
 
 import pytest
 
-from fleet_lib import cli, lanes, remote
+from fleet_lib import cli, config, lanes, remote
 from fleet_lib.place import Decision
 from test_exec_robust import provisioned  # noqa: F401  (fixture)
 from test_offload import worker  # noqa: F401  (fixture)
 from timing import within
+
+@pytest.fixture(autouse=True)
+def _leave_no_host_profile():
+    """`provisioned` writes a bare w1 profile into the shared state; other files expect to write their own."""
+    yield
+    (config.HOSTS / "w1.json").unlink(missing_ok=True)
+
 
 FULL = Decision(None, "no host fits; run it here or wait", [], {"w1": "no free lanes (1 running, 0 starting, capacity 1)"},
                 {"w1": "capacity"})
@@ -106,3 +113,72 @@ def test_exec_writes_no_fair_share_record_while_waiting(provisioned, monkeypatch
 
 def test_run_here_needs_wait(provisioned, capsys):
     assert cli.main(["run", "--here", str(provisioned / "x.toml")]) == 1
+
+
+# ---------- detached: a placer waits, `fleet wait` follows ----------
+
+import json  # noqa: E402
+import time  # noqa: E402
+
+from fleet_lib import config, detach  # noqa: E402
+
+
+def _handle(capsys):
+    return capsys.readouterr().out.strip().splitlines()[-1]
+
+
+def _kill(handle):
+    rec = detach.record(handle)
+    if rec and rec.get("placer_pid"):
+        detach.signal_job(rec)
+
+
+def test_detach_on_a_full_fleet_prints_a_handle_and_reads_waiting(provisioned, monkeypatch, capsys):
+    monkeypatch.chdir(provisioned)
+    monkeypatch.setenv("FLEET_TEST_LOAD", "14.0/8")  # the placer is its own process: it waits on this Mac's load
+    _script(monkeypatch, [FULL])
+    assert _exec("--detach", "--cpus", "999", "--wait-max", "30s", "--", "true") == 0
+    h = _handle(capsys)
+    try:
+        rec = detach.record(h)
+        assert rec["kind"] == "waiting" and rec["placer_pid"]
+        assert cli.main(["wait", "--timeout", "2", "--interval", "0.1", h]) == 124
+        assert "waiting for a lane" in capsys.readouterr().err
+    finally:
+        _kill(h)
+
+
+def test_fleet_stop_ends_a_waiting_placer_and_wait_reads_121(provisioned, monkeypatch, capsys):
+    monkeypatch.chdir(provisioned)
+    monkeypatch.setenv("FLEET_TEST_LOAD", "14.0/8")
+    _script(monkeypatch, [FULL])
+    assert _exec("--detach", "--cpus", "999", "--wait-max", "30s", "--", "true") == 0
+    h = _handle(capsys)
+    end = time.time() + 30
+    while not (detach.record(h) or {}).get("why") and time.time() < end:  # waiting, so its handler is installed
+        time.sleep(0.1)
+    assert cli.main(["stop", h]) == 0
+    rc = cli.main(["wait", "--interval", "0.1", h])
+    assert rc == 121 and "FLEET-ERROR 121 stopped" in capsys.readouterr().err
+    assert lanes.all_leases() == []
+
+
+def test_detach_with_wait_max_zero_exits_120_before_any_handle(provisioned, monkeypatch, capsys):
+    monkeypatch.chdir(provisioned)
+    _script(monkeypatch, [FULL])
+    before = set((config.STATE / "detached").glob("*")) if (config.STATE / "detached").exists() else set()
+    assert _exec("--detach", "--wait-max", "0", "--", "true") == 120
+    out, err = capsys.readouterr()
+    assert out == "" and "nothing_fits" in err
+    assert (set((config.STATE / "detached").glob("*")) if (config.STATE / "detached").exists() else set()) == before
+
+
+def test_a_detached_wait_past_its_wait_max_ends_120_in_fleet_wait(provisioned, monkeypatch, capsys):
+    monkeypatch.chdir(provisioned)
+    monkeypatch.setenv("FLEET_TEST_LOAD", "14.0/8")
+    _script(monkeypatch, [GONE])
+    assert _exec("--detach", "--cpus", "999", "--wait-max", "1", "--", "true") == 0
+    h = _handle(capsys)
+    rc = cli.main(["wait", "--interval", "0.1", h])
+    import re
+    assert rc == 120 and re.search(r"FLEET-ERROR 120 main_mac_busy: load [0-9.]+ on 8 cores is over 12\.0", capsys.readouterr().err)

@@ -64,6 +64,12 @@ from test_exec_robust import provisioned  # noqa: E402,F401  (fixture)
 from test_offload import worker  # noqa: E402,F401  (fixture)
 
 
+@pytest.fixture(autouse=True)
+def _leave_no_host_profile():
+    yield
+    (config.HOSTS / "w1.json").unlink(missing_ok=True)
+
+
 def _offline(monkeypatch):
     monkeypatch.setattr(remote, "run_script", lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired("ssh", 1)))
 

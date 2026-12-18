@@ -15,6 +15,7 @@ from pathlib import Path
 from . import audit as audit_mod
 from . import board as board_mod
 from . import config, discover, doctor, drain, engines, events, insights, lanes, loadguard, logs, mesh, probe, queue, wait, waitroom
+from . import local as localmac
 from . import init as init_mod
 from . import out
 from . import roles as roles_mod
@@ -462,11 +463,36 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
         if getattr(args, "here", False):
             return None
         wait_max = wait.parse_duration(getattr(args, "wait_max", None) or "30m")
+        if getattr(args, "detach", False):
+            load = localmac.read_load()
+            if load and localmac.load_verdict(*load, cfg_.load_max_per_core, localmac.recent_local_threads())["safe"] is False:
+                queued = queue_detached(job)
+                if queued is not None:
+                    return queued
         try:
             loadguard.admit(lanes.lease_cpus(job), wait_max, note, getattr(args, "interval", 3.0), cfg_)
         except loadguard.MainMacBusy as e:
             return done({"dispatched": False, "state": "main_mac_busy", "exit": wait.NOTHING_FITS, "why": str(e)})
         return None
+
+    def wait_max_s() -> float:
+        return wait.parse_duration(getattr(args, "wait_max", None) or "30m")
+
+    def queue_detached(job: dict) -> int | None:
+        """A detached job that must wait (full fleet, busy Mac): a placer waits for it, and the handle is
+        printed now. None when --wait-max is 0: the caller refuses instead, before any handle."""
+        if wait_max_s() <= 0:
+            return None
+        from . import detach
+        try:
+            if prepare:
+                prepare(job)
+            detach.start_waiting(lid, job, args.keep, wait_max_s(), args.fresh, getattr(args, "interval", 3.0), remote_only)
+        except (lanes.LaneError, OSError, subprocess.SubprocessError) as e:
+            note(f"dispatch failed: {e}")
+            return done({"dispatched": False, "state": "dispatch_error", "exit": wait.DISPATCH_ERROR, "error": str(e)})
+        out.info(f"waiting for a lane in the background; fleet wait {lid}")
+        return detached(lid, "waiting")
 
     def here(job: dict, d, why: str | None = None, checked: bool = False) -> int:
         refused = None if checked else busy_refusal(job)
@@ -551,9 +577,12 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
                 return ("wait", res[1][1], res[2]) if res[0] == "wait" else res
 
             try:
-                res, _ = waitroom.until_room(
-                    lambda fresh: waiting(attempt(fresh)), wait.parse_duration(getattr(args, "wait_max", None) or "30m"),
-                    getattr(args, "interval", 3.0), args.fresh, note)
+                first = waiting(attempt(args.fresh)) if getattr(args, "detach", False) else None
+                if first and first[0] == "wait" and wait_max_s() > 0:
+                    lanes.release(lid)
+                    return queue_detached(job)
+                res, _ = (first, 0) if first and first[0] != "wait" else waitroom.until_room(
+                    lambda fresh: waiting(attempt(fresh)), wait_max_s(), getattr(args, "interval", 3.0), args.fresh, note)
             except waitroom.NoRoom as e:
                 return done({"dispatched": False, "state": "nothing_fits", "exit": wait.NOTHING_FITS,
                              "why": f"no lane came free within {getattr(args, 'wait_max', None) or '30m'} ({e.why})"})
@@ -782,6 +811,11 @@ def cmd_collect(args: argparse.Namespace) -> int:
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
+    from . import detach
+    rec = detach.record(args.id)
+    if rec and rec.get("kind") in ("waiting", "local") and detach.signal_job(rec):
+        print(f"{args.id}: stopping")
+        return 0
     lease = lanes.stop(config.load(), args.id)
     print(f"lane {lease['id']}: {lease['state']}")
     return 0
