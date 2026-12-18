@@ -127,9 +127,11 @@ def main_mac(now: float | None = None) -> dict:
     """This Mac's load against its limit (`[local] load_max_per_core`), from the load reading and files only."""
     from . import local
     try:
-        limit = config.load_local((tomllib.loads(config.CONFIG.read_text()) if config.CONFIG.exists() else {}).get("local"))
-    except (OSError, tomllib.TOMLDecodeError, ValueError):
-        limit = config.DEFAULT_LOAD_MAX_PER_CORE
+        limit = config.load_unwritten().load_max_per_core
+    except (OSError, ValueError) as e:  # every run refuses this fleet.toml, so the answer is that error, never a default
+        out = local.load_verdict(None, None, config.DEFAULT_LOAD_MAX_PER_CORE)
+        first = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+        return {**out, "threshold": None, "config_error": first, "why": f"fleet.toml: {first}"}
     load = local.read_load()
     own = local.recent_local_threads(now) if load else 0
     return local.load_verdict(*(load or (None, None)), limit, own)
@@ -152,6 +154,8 @@ def lane_figure(views: list[dict], ts: float | None) -> dict:
 
 
 def main_mac_line(m: dict) -> str:
+    if m.get("config_error"):
+        return f"this Mac: {m['why']}: fleet runs nothing until fleet.toml is fixed"
     if m["safe"] is None:
         return f"this Mac: load unreadable ({m['why']}): a local run goes ahead"
     head = f"this Mac: load {m['load1']:.1f} on {m['cpus']} cores ({m['load_per_core']:g} per core, limit {m['threshold']:g})"
@@ -450,9 +454,14 @@ def table(s: dict) -> str:
     return "\n".join("  ".join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows)
 
 
+CONFIG_ERROR = 125  # as `fleet exec` refusing the same fleet.toml
+
+
 def can_start() -> int:
     m = main_mac()
     print(main_mac_line(m))
+    if m.get("config_error"):
+        return CONFIG_ERROR
     return 2 if m["safe"] is None else (0 if m["safe"] else 1)
 
 
@@ -482,7 +491,8 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--brief", action="store_true", help="verdict and one line of capacity")
     p.add_argument("--hook", action="store_true", help=argparse.SUPPRESS)  # the plugin's SessionStart text
     p.add_argument("--can-start", action="store_true",
-                   help="one line, exit 0 if this Mac may start another local driver or stack, 1 if not, 2 if unreadable")
+                   help="one line, exit 0 if this Mac may start another local driver or stack, 1 if not, 2 if unreadable, "
+                   "125 if fleet.toml is invalid")
     p.add_argument("--no-refresh", action="store_true", help="don't start a background probe even if the last one is old")
 
 

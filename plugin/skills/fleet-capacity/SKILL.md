@@ -18,7 +18,7 @@ Read it as:
 
 - **lanes free**: how many jobs can start now. Shard a suite into at most that many `fleet exec` calls.
 - **a new caller may take N of M free lanes**: N is your fair share beside the test runs already counted (`lanes_for_new_caller.share`); start at most N shards, not M.
-- **this Mac: ... safe to start another local driver or stack: yes/no**: the main Mac's load against its limit (`main_mac`). `fleet status --can-start` prints it as one line and exits 0 yes, 1 no, 2 unreadable; ask it before starting another local driver or stack here.
+- **this Mac: ... safe to start another local driver or stack: yes/no**: the main Mac's load against its limit (`main_mac`). `fleet status --can-start` prints it as one line and exits 0 yes, 1 no, 2 unreadable, 125 fleet.toml invalid (every run refuses it too); ask it before starting another local driver or stack here.
 - **CPU threads / RAM free**: across online workers; one lane is roughly one job's worth (`per_lane_gb` in fleet.toml).
 - **docker**: at least one online worker has a running Docker engine, so Docker and compose builds can go there.
 - **arch**: `x86_64` workers can build and test amd64 images natively; `arm64` ones match Apple Silicon.

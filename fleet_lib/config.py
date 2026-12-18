@@ -206,6 +206,12 @@ def ensure_config() -> Path:
     return CONFIG
 
 
+def load_unwritten() -> Config:
+    """The Config the next run reads, refused the same way, without creating fleet.toml: for read-only commands."""
+    first_run = not CONFIG.exists() and HOME.mode != "checkout" and not os.environ.get("FLEET_CONFIG")
+    return load(DEFAULT_CONFIG if first_run else CONFIG)
+
+
 def load(path: Path | None = None) -> Config:
     raw = tomllib.loads(Path(path or os.environ.get("FLEET_CONFIG") or ensure_config()).read_text())
     agent_allow_bypass, agent_models = load_agent(raw.get("agent"))
