@@ -20,8 +20,10 @@ class MainMacBusy(Exception):
     """This Mac stayed over its load limit for the whole wait; the message is the FLEET-ERROR text."""
 
 
-def admit(cpus: int, wait_max_s: float, note, interval: float = 3.0, cfg: config.Config | None = None) -> None:
-    """Return when this Mac may take a local run of `cpus` threads, with its record written; else raise MainMacBusy."""
+def admit(cpus: int, wait_max_s: float, note, interval: float = 3.0, cfg: config.Config | None = None):
+    """Return the run's record once this Mac may take a local run of `cpus` threads; else raise MainMacBusy.
+
+    The caller ends the record (`local.end_local_run`) when the run stops, so a stopped run never counts."""
     limit = (cfg.load_max_per_core if cfg else config.DEFAULT_LOAD_MAX_PER_CORE)
     t0 = time.monotonic()
     said = False
@@ -30,10 +32,10 @@ def admit(cpus: int, wait_max_s: float, note, interval: float = 3.0, cfg: config
             load = local.read_load()
             v = local.load_verdict(*(load or (None, None)), limit, local.recent_local_threads())
             if v["safe"] is not False:
-                local.record_local_run(cpus)
+                record = local.record_local_run(cpus)
                 if v["safe"] is None:
                     note(f"{v['why']}; running here without a load check")
-                return
+                return record
         elapsed = time.monotonic() - t0
         msg = v["why"].replace(" is over", f" on {v['cpus']} cores is over", 1)
         if elapsed >= wait_max_s:

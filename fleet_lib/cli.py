@@ -431,6 +431,15 @@ def _can_run_here(job: dict) -> str | None:
 
 
 def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> int:
+    admitted: list = []
+    try:
+        return _blocking_admitted(args, make_job, prepare, after, admitted)
+    finally:
+        for record in admitted:  # the run here has stopped (a detached job's record went to its wrapper)
+            localmac.end_local_run(record)
+
+
+def _blocking_admitted(args: argparse.Namespace, make_job, prepare, after, admitted: list) -> int:
     """Place, dispatch and follow one job; exit with its status. Shared by `run --wait` and `exec`.
 
     make_job(cfg) -> job. prepare(job) runs once a worker is chosen, before the hand-off (exec
@@ -470,7 +479,7 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
                 if queued is not None:
                     return queued
         try:
-            loadguard.admit(lanes.lease_cpus(job), wait_max, note, getattr(args, "interval", 3.0), cfg_)
+            admitted.append(loadguard.admit(lanes.lease_cpus(job), wait_max, note, getattr(args, "interval", 3.0), cfg_))
         except loadguard.MainMacBusy as e:
             return done({"dispatched": False, "state": "main_mac_busy", "exit": wait.NOTHING_FITS, "why": str(e)})
         return None

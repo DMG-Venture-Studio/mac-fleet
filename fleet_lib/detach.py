@@ -233,13 +233,14 @@ def placer(dir_: str, fd: int) -> None:
         _end_waiting(d, wait.NOTHING_FITS, "nothing_fits", f"FLEET-ERROR {wait.NOTHING_FITS} nothing_fits: {res[1][1]}")
         return
     try:
-        loadguard.admit(lanes.lease_cpus(job), budget - (time.time() - t0), note, float(spec["interval"]), cfg)
+        record = loadguard.admit(lanes.lease_cpus(job), budget - (time.time() - t0), note, float(spec["interval"]), cfg)
     except loadguard.MainMacBusy as e:
         _end_waiting(d, wait.NOTHING_FITS, "main_mac_busy", f"FLEET-ERROR {wait.NOTHING_FITS} main_mac_busy: {e}")
         return
     try:
         start_local(handle, job, job["repo"], job["exec"]["snapshot"], keep, held_fd=fd)
     except (lanes.LaneError, OSError, subprocess.SubprocessError) as e:
+        local.end_local_run(record)  # the job never started here
         _end_waiting(d, wait.DISPATCH_ERROR, "dispatch_error", f"FLEET-ERROR {wait.DISPATCH_ERROR} dispatch_error: {e}")
 
 
@@ -277,6 +278,7 @@ def wrapper(dir_: str) -> None:
         except OSError as e:
             log.write(f"fleet: could not start the job: {e}\n".encode())
             rc = 127
+    local.end_own_runs()  # the job has stopped: it no longer weighs on this Mac's next load check
     if rc < 0:
         rc = 128 - rc
     if asked:

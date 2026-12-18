@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from functools import lru_cache
 from pathlib import Path
 
@@ -157,9 +158,10 @@ def _pid_alive(pid) -> bool:
 
 
 def recent_local_threads(now: float | None = None) -> int:
-    """CPU threads of fleet's own local runs started in the last RECENT_S seconds whose process is alive.
+    """CPU threads of fleet's own local runs started in the last RECENT_S seconds that have not stopped.
 
-    This process's own record counts too: a run that starts several here (a test run's shards, one by one)
+    A run's record goes when the run stops (`end_local_run`), or counts for nothing once its process is dead.
+    This process's own records count too: a run that starts several here (a test run's shards, one by one)
     must see the ones it has just started, as any other caller would."""
     now = time.time() if now is None else now
     total = 0
@@ -187,27 +189,48 @@ def _read_run(p: Path) -> dict | None:
 
 def _write_run(pid: int, cpus: int, started_ts: float) -> Path:
     _jobs_dir().mkdir(parents=True, exist_ok=True)
-    p = _jobs_dir() / f"{pid}.json"
+    p = _jobs_dir() / f"{pid}.{uuid.uuid4().hex[:12]}.json"
     tmp = p.with_name(f".{p.name}.tmp")
     tmp.write_text(json.dumps({"cpus": max(1, int(cpus)), "started_ts": started_ts, "pid": pid}) + "\n")
     tmp.replace(p)
     return p
 
 
-def record_local_run(cpus: int, pid: int | None = None) -> Path:
-    """Write this run's record so the next caller's load check counts it. Call under lanes.lock().
+def _own_runs(pid: int) -> list[Path]:
+    try:  # `<pid>.json` is the one-record-per-process name of earlier versions
+        return [*_jobs_dir().glob(f"{pid}.*.json"), *_jobs_dir().glob(f"{pid}.json")]
+    except OSError:
+        return []
 
-    A process that starts several runs here (a test run's shards) adds each to its one record."""
-    pid = os.getpid() if pid is None else pid
-    p = _jobs_dir() / f"{pid}.json"
-    now = time.time()
-    prev = _read_run(p)
+
+def _prune_dead() -> None:
     try:
-        if prev and now - float(prev["started_ts"]) <= RECENT_S:
-            cpus += max(1, int(prev.get("cpus") or 1))
-    except (KeyError, TypeError, ValueError):
-        pass
-    return _write_run(pid, cpus, now)
+        files = list(_jobs_dir().glob("*.json"))
+    except OSError:
+        return
+    for f in files:
+        r = _read_run(f)
+        if r is not None and not _pid_alive(r.get("pid")):
+            f.unlink(missing_ok=True)
+
+
+def record_local_run(cpus: int, pid: int | None = None) -> Path:
+    """Write one run's record so the next caller's load check counts it; returns it for `end_local_run`.
+    Call under lanes.lock(). Each run started here has its own record, ended when that run stops."""
+    _prune_dead()
+    return _write_run(os.getpid() if pid is None else pid, cpus, time.time())
+
+
+def end_local_run(record: Path | None) -> None:
+    """The run of `record` has stopped: it no longer counts. Takes no lock, so a stop handler may call it."""
+    if record is not None:
+        record.unlink(missing_ok=True)
+
+
+def end_own_runs() -> None:
+    """Every run this process holds a record for has stopped (a detached job's wrapper, as it exits)."""
+    for f in _own_runs(os.getpid()):
+        f.unlink(missing_ok=True)
 
 
 def hand_over_local_run(pid: int) -> None:
@@ -215,12 +238,11 @@ def hand_over_local_run(pid: int) -> None:
     so it still counts once this process exits. Nothing to do when this process has no record (`--here`)."""
     from . import lanes
     with lanes.lock():
-        own = _jobs_dir() / f"{os.getpid()}.json"
-        r = _read_run(own)
-        if not r:
-            return
-        try:
-            _write_run(pid, int(r.get("cpus") or 1), float(r["started_ts"]))
-        except (KeyError, TypeError, ValueError):
-            return
-        own.unlink(missing_ok=True)
+        for own in _own_runs(os.getpid()):
+            r = _read_run(own)
+            try:
+                if r:
+                    _write_run(pid, int(r.get("cpus") or 1), float(r["started_ts"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            own.unlink(missing_ok=True)

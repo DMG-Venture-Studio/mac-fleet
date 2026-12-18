@@ -14,6 +14,7 @@ import pytest
 from fleet_lib import cli, config, detach, local
 from test_detach import nowhere  # noqa: F401  (fixture)
 from test_offload import worker  # noqa: F401  (fixture)
+from test_fleet_test import suite  # noqa: F401  (fixture)
 
 SITE = '''
 import os
@@ -105,7 +106,8 @@ def test_shards_started_here_by_one_process_add_up():
     finally:
         starter.kill()
         starter.wait()
-        (config.STATE / "local-jobs" / f"{starter.pid}.json").unlink(missing_ok=True)
+        for f in (config.STATE / "local-jobs").glob(f"{starter.pid}.*.json"):
+            f.unlink()
 
 
 def _admit_direct(cpus: int) -> None:
@@ -150,3 +152,81 @@ def test_a_process_counts_its_own_runs_just_started_here(first, second, load, cp
     assert local.recent_local_threads() == cpus
     assert _refused(ENTRIES[second], cpus) is refused
     assert local.recent_local_threads() == (cpus if refused else 2 * cpus)
+
+
+# ---------- a run that stops leaves no record behind ----------
+
+def _exec_here(rc: int):
+    def go(capsys) -> None:
+        assert cli.main(["exec", "--wait-max", "0", "--", f"exit {rc}"]) == rc
+    return go
+
+
+def _exec_detached_here(how: str):
+    def go(capsys) -> None:
+        handle = f"end-{how}"
+        assert cli.main(["exec", "--detach", "-q", "--wait-max", "0", "--id", handle, "--",
+                         "sleep 30" if how == "stopped" else "exit 3"]) == 0
+        _until(lambda: (detach.record(handle) or {}).get("wrapper_pid"), "the wrapper to start")
+        wrapper = detach.record(handle)["wrapper_pid"]
+        if how == "stopped":
+            assert cli.main(["stop", handle]) == 0
+        _until(lambda: not _pid_alive(wrapper), "the job to end")
+        cli.main(["wait", handle])
+    return go
+
+
+def _test_run_here(capsys) -> None:
+    from test_fleet_test import RUNNER
+    assert cli.main(["test", "--interval", "0.2", "--runner", RUNNER, "--shards", "1", "--wait-max", "0", "--",
+                     "-m", "not serial", "tests"]) == 1  # the suite's one failing test
+
+
+def _test_shards_held_here(capsys) -> None:
+    from fleet_lib import testrun
+    from test_fleet_test import RUNNER
+
+    def hold_all(self):
+        self._pack(self.wanted)
+        for s in self.shards:
+            s.state = "held"
+        return len(self.shards)
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(testrun.Run, "place", hold_all)
+    mp.setattr(testrun.Run, "_try_place", lambda self, pieces, fresh, first=False: ("here", "none fits", False))
+    try:
+        assert cli.main(["test", "--interval", "0.2", "--runner", RUNNER, "--shards", "2", "--wait-max", "0",
+                         "--collect-local", "--", "-m", "not serial", "tests"]) == 1
+    finally:
+        mp.undo()
+
+
+STOPS = {
+    "exec-here-succeeds": (_exec_here(0), "nowhere"),
+    "exec-here-fails": (_exec_here(3), "nowhere"),
+    "exec-detach-here-ends": (_exec_detached_here("ended"), "nowhere"),
+    "exec-detach-here-stopped": (_exec_detached_here("stopped"), "nowhere"),
+    "test-run-here": (_test_run_here, "suite"),
+    "test-shards-held-here": (_test_shards_held_here, "suite"),
+}
+
+
+@pytest.mark.parametrize("entry", STOPS)
+def test_a_run_that_stopped_here_leaves_no_load_record(entry, request, monkeypatch, capsys):
+    """Every way a run fleet admits here starts and stops: once it has stopped, nothing of it counts in the next check."""
+    import shutil
+
+    if entry.startswith("test-") and not shutil.which("tmux"):
+        pytest.skip("needs tmux")
+    start, fixture = STOPS[entry]
+    request.getfixturevalue(fixture)
+    if fixture == "suite":
+        from fleet_lib import probe
+        monkeypatch.setattr(probe, "cached", lambda *a, **k: [])  # no workers: the run is admitted here
+    for f in (config.STATE / "local-jobs").glob("*.json"):
+        f.unlink()
+    monkeypatch.setenv("FLEET_TEST_LOAD", "1.0/8")
+    start(capsys)
+    assert sorted(p.name for p in (config.STATE / "local-jobs").glob("*.json")) == []
+    assert local.recent_local_threads() == 0

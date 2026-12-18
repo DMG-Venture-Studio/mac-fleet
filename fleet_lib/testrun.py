@@ -43,7 +43,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import agents, config, events, exec_, fairshare, lanes, loadguard, out, probe, remote, wait, waitroom
+from . import agents, config, events, exec_, fairshare, lanes, loadguard, local, out, probe, remote, wait, waitroom
 from .place import Needs, outcome
 
 PLUGIN = Path(__file__).with_name("fleet_test_plugin.py")
@@ -529,6 +529,7 @@ class Shard:
     proc: subprocess.Popen | None = None
     placed_ts: float = 0.0  # when its lane was reserved
     ended_ts: float | None = None  # when its lane ended on the worker
+    load_record: Path | None = None  # its load record, when it was admitted here on its own; ended when it stops
 
 
 class Run:
@@ -573,6 +574,7 @@ class Run:
             raise ValueError(f"--wait-max: {e}") from None
         self.waited_s = float(getattr(args, "carried_waited_s", 0))  # a retry carries what the first try waited
         self.state = "placing"
+        self.load_record: Path | None = None  # the whole run's, when it was admitted here at once
         self.local = False  # set once the run is decided to run here: it then takes nothing from the fleet
         self.share_shards: int | None = None
         self.sha: str | None = None
@@ -598,15 +600,16 @@ class Run:
         if self.local:
             return
         if check:
-            self._admit_here(loadguard.local_cpus())
+            self.load_record = self._admit_here(loadguard.local_cpus())
         self.local, self.fallback = True, why
         self.note(f"running here: {why}")
         self.set_state("local")
 
-    def _admit_here(self, cpus: int) -> None:
-        """Wait for this Mac's load to allow `cpus` more threads, within what --wait-max has left; else exit 120."""
+    def _admit_here(self, cpus: int) -> Path:
+        """Wait for this Mac's load to allow `cpus` more threads, within what --wait-max has left; else exit 120.
+        Returns the load record, which the caller ends when what it admitted stops."""
         try:
-            loadguard.admit(cpus, self.wait_max - self.waited_s, self.note, getattr(self.args, "interval", 3.0),
+            return loadguard.admit(cpus, self.wait_max - self.waited_s, self.note, getattr(self.args, "interval", 3.0),
                             self.cfg)
         except loadguard.MainMacBusy as e:
             raise TestRunError(str(e), wait.NOTHING_FITS, "main_mac_busy") from None
@@ -1023,8 +1026,7 @@ class Run:
         remote.parallel(go, firsts)
         remote.parallel(go, [s for v in by_host.values() for s in v if s not in firsts])
         lanes.ensure_watcher()
-        local = [s for s in shards if s.host == "local" and s.state == "reserved"]
-        for s in local:
+        for s in [s for s in shards if s.host == "local" and s.state == "reserved"]:
             self.note(f"shard {s.index + 1} runs here: {s.reason}")
             self._start_here(s, total, os.cpu_count() or 1)
         hosts = sorted({s.host for s in shards if s.state == "running" and s.host != "local"})
@@ -1037,7 +1039,7 @@ class Run:
         out = self.dir / f"shard-{s.index + 1}"
         cpus = max(1, min(s.cpus, budget))
         if not self.local:  # a run already here was admitted whole; a shard falling back here asks for itself
-            self._admit_here(cpus)
+            s.load_record = self._admit_here(cpus)
         (out / "payload" / "files").mkdir(parents=True, exist_ok=True)  # where the script looks, as in a lane
         shutil.copyfile(job["files"][IDS_FILE], out / "payload" / "files" / IDS_FILE)
         s.proc = run_here(self.repo, job["script"], out, {"FLEET_CPUS": str(cpus)})
@@ -1131,6 +1133,7 @@ class Run:
             self._clean(s.lane)
 
     def _finish_here(self, s: Shard) -> None:
+        local.end_local_run(s.load_record)
         s.rc = s.proc.returncode
         self._read_outputs(s, self.dir / f"shard-{s.index + 1}")
         s.state = "done" if s.rc == 0 else "failed"
@@ -1164,6 +1167,12 @@ class Run:
             s.state = "stopped"
 
         remote.parallel(stop, [s for s in self.shards if s.state == "running"])
+        self.end_load_records()
+
+    def end_load_records(self) -> None:
+        """Nothing of this run runs here any more: none of its load records counts in a later check."""
+        for record in [self.load_record, *(s.load_record for s in self.shards)]:
+            local.end_local_run(record)
 
     # ----- 4. the whole suite here -----
 
@@ -1347,6 +1356,7 @@ def main(args: argparse.Namespace) -> int:
     try:
         return _run(run, args)
     finally:
+        run.end_load_records()
         fairshare.remove(run.id)
         if old_term is not None:
             signal.signal(signal.SIGTERM, old_term)

@@ -47,9 +47,13 @@ def _no_load_record_carries_over():
     """This process's own local-run record counts in its next load check; one test's runs must not weigh on the next."""
     from fleet_lib import config
 
-    (config.STATE / "local-jobs" / f"{os.getpid()}.json").unlink(missing_ok=True)
+    def clear():
+        for f in (config.STATE / "local-jobs").glob(f"{os.getpid()}.*json"):
+            f.unlink(missing_ok=True)
+
+    clear()
     yield
-    (config.STATE / "local-jobs" / f"{os.getpid()}.json").unlink(missing_ok=True)
+    clear()
 
 
 FAKE_BOOT_AGE_S = 30 * 86400

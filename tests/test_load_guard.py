@@ -79,7 +79,7 @@ def test_admit_writes_a_record_the_next_caller_counts(monkeypatch):
     notes = []
     loadguard.admit(4, 0, notes.append)
     assert local.recent_local_threads() == 4  # this process's own run counts in its own next check too
-    assert (config.STATE / "local-jobs" / f"{__import__('os').getpid()}.json").exists()
+    assert list((config.STATE / "local-jobs").glob(f"{__import__('os').getpid()}.*.json"))
 
 
 def test_admit_refuses_past_wait_max_naming_the_load(monkeypatch):
