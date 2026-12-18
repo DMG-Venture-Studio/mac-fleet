@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import tomllib
 from datetime import datetime
@@ -228,18 +229,36 @@ def save(lease: dict) -> None:
     tmp.replace(_path(lease["id"]))
 
 
+_held = threading.local()  # how deep this thread is in lock(): a signal handler runs on the thread it interrupts
+
+
 @contextlib.contextmanager
 def lock():
     """One driver-wide lock for read-decide-write on leases: placement + reservation, and state changes.
 
-    Held only for local file work, never across an SSH call."""
-    config.LANES.mkdir(parents=True, exist_ok=True)
-    with open(config.LANES / ".lock", "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+    Held only for local file work, never across an SSH call. Re-entrant on one thread, so a signal handler
+    that takes it while the code it interrupted holds it goes on instead of waiting on itself for ever."""
+    depth = getattr(_held, "depth", 0)
+    if depth:
+        _held.depth = depth + 1
         try:
             yield
         finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+            _held.depth -= 1
+        return
+    config.LANES.mkdir(parents=True, exist_ok=True)
+    with open(config.LANES / ".lock", "a") as f:
+        # Counted before the flock and uncounted after the unlock: a handler landing in between then goes on
+        # without the lock (its process is ending) rather than blocking on this thread's own descriptor.
+        _held.depth = 1
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+        finally:
+            _held.depth = 0
 
 
 def _pid_alive(pid) -> bool:
