@@ -597,14 +597,18 @@ class Run:
         if self.local:
             return
         if check:
-            try:
-                loadguard.admit(loadguard.local_cpus(), self.wait_max - self.waited_s, self.note,
-                                getattr(self.args, "interval", 3.0), self.cfg)
-            except loadguard.MainMacBusy as e:
-                raise TestRunError(str(e), wait.NOTHING_FITS, "main_mac_busy") from None
+            self._admit_here(loadguard.local_cpus())
         self.local, self.fallback = True, why
         self.note(f"running here: {why}")
         self.set_state("local")
+
+    def _admit_here(self, cpus: int) -> None:
+        """Wait for this Mac's load to allow `cpus` more threads, within what --wait-max has left; else exit 120."""
+        try:
+            loadguard.admit(cpus, self.wait_max - self.waited_s, self.note, getattr(self.args, "interval", 3.0),
+                            self.cfg)
+        except loadguard.MainMacBusy as e:
+            raise TestRunError(str(e), wait.NOTHING_FITS, "main_mac_busy") from None
 
     def _until_room(self, attempt):
         """Call attempt(fresh) until it is not ("wait", why, reprobe_now); a waiting run holds nothing.
@@ -1031,6 +1035,8 @@ class Run:
         job = self._shard_job(s, total)
         out = self.dir / f"shard-{s.index + 1}"
         cpus = max(1, min(s.cpus, budget))
+        if not self.local:  # a run already here was admitted whole; a shard falling back here asks for itself
+            self._admit_here(cpus)
         (out / "payload" / "files").mkdir(parents=True, exist_ok=True)  # where the script looks, as in a lane
         shutil.copyfile(job["files"][IDS_FILE], out / "payload" / "files" / IDS_FILE)
         s.proc = run_here(self.repo, job["script"], out, {"FLEET_CPUS": str(cpus)})
@@ -1405,7 +1411,7 @@ def _run(run: Run, args: argparse.Namespace) -> int:
         fairshare.remove(run.id)  # the retry is a new run: it must not count beside this one
         return main(args)
     except TestRunError as e:
-        if e.state == "timeout":
+        if e.state in ("timeout", "main_mac_busy"):  # the run ends failed: the shards on workers stop with it
             run.stop_all()
         res = run.results() if any(s.state != "planned" for s in run.shards) else None  # planned only: nothing ran
         if e.state is None and e.code != 130:
