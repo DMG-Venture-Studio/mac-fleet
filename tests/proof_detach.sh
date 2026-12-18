@@ -4,7 +4,8 @@
 # Needs the real fleet. Leaves the tree and the fleet as it found them.
 set -u
 cd "$(dirname "$0")/.." || exit 1
-tmp=$(mktemp -d)
+# A temp folder that failed to appear must stop the proof: its cleanup deletes "$tmp".
+tmp=$(mktemp -d) && [ -d "$tmp" ] || { echo "FAIL: mktemp -d failed (is TMPDIR writable?)" >&2; exit 1; }
 handles=""
 fail() { echo "FAIL: $*" >&2; exit 1; }
 

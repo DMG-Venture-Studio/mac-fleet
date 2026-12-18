@@ -3,12 +3,14 @@
 # changed test list collects afresh. Needs the real fleet. Leaves the tree as it found it.
 set -u
 cd "$(dirname "$0")/.." || exit 1
-tmp=$(mktemp -d)
-extra=tests/test_proof_cache_tmp.py
+# A temp folder that failed to appear must stop the proof: its cleanup deletes "$tmp".
+tmp=$(mktemp -d) && [ -d "$tmp" ] || { echo "FAIL: mktemp -d failed (is TMPDIR writable?)" >&2; exit 1; }
+# A name no earlier run used: the cache is keyed by the tree, so a reused name would be a legitimate hit.
+extra=tests/test_proof_cache_tmp_$$_$(date +%s).py
 cleanup() { rm -f "$extra"; rm -rf "$tmp"; }
 trap cleanup EXIT INT TERM
 fail() { echo "FAIL: $*" >&2; exit 1; }
-sel='test_exec.py or test_proof_cache_tmp.py'
+sel='test_exec.py or test_proof_cache_tmp'
 
 field() { python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))
 print(sum(v["counts"].values()) if sys.argv[2]=="tests" else v[sys.argv[2]])' "$tmp/out.json" "$1"; }

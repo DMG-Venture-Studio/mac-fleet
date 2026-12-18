@@ -5,7 +5,10 @@
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$here" || exit 1
-tmp=$(cd "$(mktemp -d)" && pwd -P) # the real path: lanes record the repository by it
+# A temp folder that failed to appear must stop the proof: its cleanup deletes "$tmp".
+# (An empty mktemp once made `cd ""` stay in the repo, and the cleanup deleted the whole checkout.)
+tmp=$(mktemp -d) && tmp=$(cd "$tmp" && pwd -P) && [ -d "$tmp" ] || { echo "FAIL: mktemp -d failed (is TMPDIR writable?)" >&2; exit 1; }
+case "$tmp" in "$here" | "$here"/* | / | "$HOME") echo "FAIL: temp folder $tmp is not a temp folder" >&2; exit 1 ;; esac # the real path: lanes record the repository by it
 pids=""
 runner="uv run --no-project --with pytest --with pytest-xdist pytest"
 cleanup() {
