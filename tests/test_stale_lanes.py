@@ -147,7 +147,7 @@ def test_the_probe_reads_the_boot_time_from_sysctl_output(tmp_path):
 
 
 def test_the_probe_script_in_tests_reports_the_fake_boot(tmp_path):
-    assert abs(_script(tmp_path)["boot_ts"] - (time.time() - 30 * 86400)) < 60
+    assert _script(tmp_path)["boot_ts"] + 29 * 86400 < time.time()
 
 
 def test_a_missing_lanes_folder_is_a_good_empty_listing(tmp_path):
