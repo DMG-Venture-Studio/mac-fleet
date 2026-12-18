@@ -18,3 +18,15 @@ Attempts that found nothing:
 - [T8] A placer killed with SIGKILL reads as lost, and its reservation is dropped because its process is dead. This is apart from the hang in the findings above.
 - [T9] Old records in `test-runs/active/` are still read by `fairshare.records()`; an old record without `wrapper_pid` is still collected by its lock and exit-code file.
 - [T10] Read every path that runs here in `_blocking`: `fall_back`, `here()` and `d.host == "local"` all go through `busy_refusal`, attached and detached. The one exception is `--here`, which skips the check by design.
+
+Red run: 2026-12-18, 7 attempts, 1 findings. Source: `red-driver-load-guard-2026-12-18-2`. Delta run. Cut from `256d11a`. Cost: 3m 37s, 66.8k tokens.
+
+- red-dlg-own-shards-not-counted: [T10] Commit d457af3 makes each shard that falls back here ask the load check for itself, but that check leaves out the shards its own run has just started. The fallback covers held shards and shards whose worker refused the hand-off. With the load at 11.5 on 8 cores (limit 12.0) and `--wait-max 0`, both held shards start here on the same reading. Once the first one has started, any other caller would be told the Mac is over its limit. So a busy main Mac still takes the whole suite, one shard at a time. Kind: `a process's own recent local runs are left out of its next load check`. Test: `tests/test_red_dlg_own_shards_not_counted.py@514da655901a54eaa9909242ab45a13496f3869c`. Reproduce: `uv run --group dev pytest tests/test_red_dlg_own_shards_not_counted.py -q -p no:cacheprovider`.
+
+Attempts that found nothing:
+- [T8] Re-entrant lane lock: checked nesting depth, the threads `fleet test` uses to start shards (each thread opens its own file, so they still exclude each other), and the stop handler, which ends the process with `os._exit` before the interrupted code can overwrite the lease. Nothing reproduced.
+- [T2] Moving the detached job's load record to its wrapper: covered the normal path, the waiting-job placer path (it moves the placer's record to the wrapper) and `--here` (no record, nothing to move). A wrapper record keeps the start time the check admitted it at. Nothing wrong found.
+- [T2] One process's records adding up: read `record_local_run`. Each new shard resets the start time on the combined record, so earlier shards are counted longer than 60 s. That errs on the safe side, so it is not a finding.
+- [T1] `--can-start` against config errors: read `load_unwritten` for a first run (no fleet.toml yet), checkout mode with no fleet.toml, and `FLEET_CONFIG`. In each case it reads and refuses the same file `config.load` does.
+- [T9] Old folder names: `remove_noindexed` is used at both places the detached job's checkout is removed. `cache_file` removes the old collect-cache folder. The only other folders named with `.noindex` are temporary folders, which delete themselves. Old `test-runs/<id>` folders stay, but no test-run folder is ever pruned under either name, so the fix made nothing worse.
+- [T10] Whole run falling back here: `go_local` admits the run once and then skips the per-shard checks. Read it, no gap there.
