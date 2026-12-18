@@ -12,4 +12,11 @@ Seen by this intake the same evening:
 
 - `fleet doctor`, a few minutes later: "6 error(s), 5 warning(s), 74 note(s) · i9a up, i9b DOWN". "harness auth" errors with "keychain" on i9a (lane 1216-8454-6) and on i9b (lanes 1216-64c4-3, 1216-d026-5, 1216-f45a-2, 1216-9fb5-1). "reachable [i9b]: Can't reach it: timeout". "flapping [i9a]: Went up and down 12 times in the probe history; fix: Check sleep settings and Wi-Fi vs Ethernet". "lost lanes": 10 on i9a, 11 on i9b.
 - A `fleet test` run of this repository's suite about half an hour earlier: "no worker fits (i9a: unreachable (ssh: connect to host 100.88.8.89 port 22: Operation timed out); i9b: on battery)", so the whole suite ran on the main Mac.
-- Provisioning keeps a worker awake only on its charger when the worker is a laptop (`pmset -c sleep 0`); both Intel workers report a battery.
+- Provisioning already keeps a laptop worker awake on battery as well as on its charger: `fleet.toml` sets `[laptop] lid_closed = true`, so `fleet up` runs `pmset -a disablesleep 1` after `pmset -c sleep 0`. Sleep on battery therefore does not explain the drops on its own. Provisioning also asks, as a hands-on step, for the battery manager AlDente's charge limit to be set to 60%; AlDente can run a plugged-in Mac from its battery, and fleet decides "on battery" only from `pmset -g ps`.
+- The settings the sender asked for (each worker's `pmset -g`, network service order, Tailscale path, and whether `~/.fleet/secrets.env` holds the Claude token) were not read: i9a was unreachable while this was filed, and fleet does not change or inspect a worker by hand.
+
+Fili's own words, relayed by the same prove-land session afterwards:
+
+> they're both on, i think i9a was borking because the battery manager was set at 60 and something wonky was going on with it turning off the display, i changed that in settings
+
+So both workers were on their chargers; i9a's battery manager (a 60% charge limit) and a display-sleep setting are Fili's suspected cause, and he changed them by hand.
