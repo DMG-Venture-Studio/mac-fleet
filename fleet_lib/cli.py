@@ -14,14 +14,14 @@ from pathlib import Path
 
 from . import audit as audit_mod
 from . import board as board_mod
-from . import config, discover, doctor, drain, engines, events, insights, lanes, loadguard, logs, mesh, probe, queue, wait
+from . import config, discover, doctor, drain, engines, events, insights, lanes, loadguard, logs, mesh, probe, queue, wait, waitroom
 from . import init as init_mod
 from . import out
 from . import roles as roles_mod
 from . import worker_setup as ws
 from .config import ADMIN_KEY, HOSTS, KEYS, RETIRED, ROOT, STATE, TARGETS
 from .exec_ import DEFAULT_EXEC_CPUS
-from .place import Needs, place
+from .place import Needs, outcome, place
 
 
 def _ssh_dir() -> Path:
@@ -359,6 +359,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         return _run_wait(args)
     if args.timeout:
         raise ValueError("--timeout only applies with --wait")
+    if args.here:
+        raise ValueError("--here only applies with --wait")
     cfg = config.load()
     job = lanes.load_job(args.job)
     if args.host:
@@ -393,8 +395,19 @@ def _note(msg: str) -> None:
     print(f"fleet: {msg}", file=sys.stderr, flush=True)
 
 
+def _here_conflict(args: argparse.Namespace) -> bool:
+    """--here runs at once on this Mac, so it can't also be sent to a worker; says so and returns True."""
+    if getattr(args, "here", False) and (getattr(args, "remote_only", False) or args.host):
+        print("fleet: --here can't be used with --remote-only or --host: it runs on this Mac, those send it to a worker",
+              file=sys.stderr)
+        return True
+    return False
+
+
 def _run_wait(args: argparse.Namespace) -> int:
     """`fleet run --wait`: block until the job ends and exit with its status (codes in fleet_lib/wait.py)."""
+    if _here_conflict(args):
+        return 2
     return _blocking(args, lambda cfg: lanes.load_job(args.job))
 
 
@@ -520,11 +533,33 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
                 raise lanes.LaneError(f"{host} is not in the fleet")
             with lanes.lock():
                 lanes.reserve(job, host, reason, lid)
+        elif getattr(args, "here", False):
+            note("running here: asked to with --here")
+            return here(job, None, "asked to with --here")
         else:
+            def attempt(fresh: bool):
+                try:
+                    d = _decide(cfg, job, fresh, reserve=lid, fast=True)
+                except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as e:
+                    return "error", e, False
+                if d.host is not None:
+                    return "ok", (d, None), False
+                how, why = outcome(d)
+                return how, (d, why), "stale_probe" in d.rejected_kinds.values()
+
+            def waiting(res):
+                return ("wait", res[1][1], res[2]) if res[0] == "wait" else res
+
             try:
-                d = _decide(cfg, job, args.fresh, reserve=lid, fast=True)
-            except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as e:
-                return fall_back(job, None, f"couldn't check the workers ({e})", "nothing_fits", wait.NOTHING_FITS)
+                res, _ = waitroom.until_room(
+                    lambda fresh: waiting(attempt(fresh)), wait.parse_duration(getattr(args, "wait_max", None) or "30m"),
+                    getattr(args, "interval", 3.0), args.fresh, note)
+            except waitroom.NoRoom as e:
+                return done({"dispatched": False, "state": "nothing_fits", "exit": wait.NOTHING_FITS,
+                             "why": f"no lane came free within {getattr(args, 'wait_max', None) or '30m'} ({e.why})"})
+            if res[0] == "error":
+                return fall_back(job, None, f"couldn't check the workers ({res[1]})", "nothing_fits", wait.NOTHING_FITS)
+            d = res[1][0]
             if d.host is None:
                 return fall_back(job, d, _why_nothing(d), "nothing_fits", wait.NOTHING_FITS)
             if d.host == "local":
@@ -614,6 +649,8 @@ def cmd_exec(args: argparse.Namespace) -> int:
     """`fleet exec -- <command...>`: run a command on a worker against the working tree, exit with its status."""
     from . import exec_
 
+    if _here_conflict(args):
+        return 2
     if args.detach:
         for flag, on in (("--pull", args.pull), ("--timeout", args.timeout)):
             if on:
@@ -1492,6 +1529,8 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--timeout", metavar="DURATION", help="with --wait: stop waiting after e.g. 90s, 30m, 2h (exit 124)")
             p.add_argument("--remote-only", action="store_true",
                            help="with --wait: exit 120/125 instead of running here when no worker can take it")
+            p.add_argument("--here", action="store_true",
+                           help="with --wait: run it on this Mac at once, without asking the workers or the load")
             p.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)
             p.add_argument("--wait-max", default="30m", metavar="DURATION",
                            help="when this Mac is busy or every worker is full, wait up to this long (default 30m; 0 = don't "
@@ -1505,6 +1544,8 @@ def main(argv: list[str] | None = None) -> int:
     ex.add_argument("--timeout", metavar="DURATION", help="stop waiting after e.g. 90s, 30m, 2h (exit 124)")
     ex.add_argument("--remote-only", action="store_true",
                     help="never run it here: exit 120 when no worker fits or answers, 125 when the hand-off fails")
+    ex.add_argument("--here", action="store_true",
+                    help="run it on this Mac at once, without asking the workers or checking this Mac's load")
     ex.add_argument("--local-ok", action="store_true", help=argparse.SUPPRESS)  # the default now; kept so old calls work
     ex.add_argument("--cpus", type=int, metavar="N",
                     help=f"CPU threads the command uses (default {DEFAULT_EXEC_CPUS}); exported as $FLEET_CPUS")

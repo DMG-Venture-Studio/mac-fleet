@@ -43,14 +43,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import agents, config, events, exec_, fairshare, lanes, loadguard, out, probe, remote, wait
+from . import agents, config, events, exec_, fairshare, lanes, loadguard, out, probe, remote, wait, waitroom
 from .place import Needs, outcome
 
 PLUGIN = Path(__file__).with_name("fleet_test_plugin.py")
 DEFAULT_SERIAL = ["serial"]
 DEFAULT_MAX_SHARDS = 16
 DEFAULT_WAIT_MAX = "30m"
-REPROBE_S = 15.0  # a waiting run asks the workers again at most this often
+REPROBE_S = waitroom.REPROBE_S  # a waiting run asks the workers again at most this often
 DEFAULT_MIN_SHARD_S = 10.0
 UNKNOWN_S = 1.0  # a test nobody has timed yet, when nothing in the repo has been timed either
 EMA = 0.5  # weight of the newest timing in the store
@@ -610,37 +610,23 @@ class Run:
         """Call attempt(fresh) until it is not ("wait", why, reprobe_now); a waiting run holds nothing.
         Returns the attempt's last answer, or raises when --wait-max or --timeout passes first. --wait-max
         bounds the run's waiting in all: each wait gets only what earlier waits left (`waited_s`)."""
-        fresh, t_wait, last_probe = getattr(self.args, "fresh", False), None, time.time()
-        while True:
-            res = attempt(fresh)
-            if res[0] != "wait":
-                if t_wait is not None:
-                    self.waited_s = mark + time.time() - t_wait  # the last nap was waiting too
-                    if self.state == "waiting":  # a placing that succeeded has already left the counted states
-                        self.set_state("placing")
-                return res
-            why = res[1]
-            if t_wait is None:
-                budget = self.wait_max - self.waited_s
-                if budget <= 0:
-                    raise TestRunError(f"no lane came free within {self.wait_max_text} ({why})", wait.NOTHING_FITS,
-                                       "nothing_fits")
-                t_wait, mark = time.time(), self.waited_s
-                self.note(f"waiting for a lane ({why})")
-                self.set_state("waiting")
-            elapsed = time.time() - t_wait
-            self.waited_s = mark + elapsed
-            if elapsed >= budget:
-                raise TestRunError(f"no lane came free within {self.wait_max_text} ({why})", wait.NOTHING_FITS,
-                                   "nothing_fits")
-            left = self._left()
-            if left is not None and left <= 0:
-                raise TestRunError(f"--timeout {self.args.timeout} passed", wait.TIMEOUT, "timeout")
-            nap = min(self.args.interval, budget - elapsed)
-            time.sleep(max(0.0, min(nap, left) if left is not None else nap))
-            fresh = res[2] or time.time() - last_probe >= REPROBE_S
-            if fresh:
-                last_probe = time.time()
+        def placed() -> None:
+            if self.state == "waiting":  # a placing that succeeded has already left the counted states
+                self.set_state("placing")
+
+        try:
+            res, waited = waitroom.until_room(
+                attempt, self.wait_max - self.waited_s, self.args.interval, getattr(self.args, "fresh", False),
+                self.note, on_wait=lambda: self.set_state("waiting"), on_placed=placed, left=self._left)
+        except waitroom.NoRoom as e:
+            self.waited_s += e.waited
+            raise TestRunError(f"no lane came free within {self.wait_max_text} ({e.why})", wait.NOTHING_FITS,
+                               "nothing_fits") from None
+        except waitroom.Overtime as e:
+            self.waited_s += e.waited
+            raise TestRunError(f"--timeout {self.args.timeout} passed", wait.TIMEOUT, "timeout") from None
+        self.waited_s += waited
+        return res
 
     def _job(self, title: str, command: str, text: str, cpus: int, ids: Path | None = None,
              collect: bool = False) -> dict:
