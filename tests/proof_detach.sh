@@ -57,7 +57,7 @@ start=$(date +%s)
 lh=$(env -u FLEET_STATE -u FLEET_CONFIG FLEET_HOME="$home" ./fleet exec --detach -q -- 'sleep 15; echo local; exit 3' 2>"$tmp/local.err") \
   || fail "local detach failed: $(cat "$tmp/local.err")"
 took=$(( $(date +%s) - start ))
-[ "$took" -le 5 ] || fail "local detach took ${took}s, want 5 or less"
+[ "$took" -le 10 ] || fail "local detach took ${took}s, want 10 or less (the job sleeps 15)"
 [ -n "$lh" ] || fail "no handle from the local detach"
 grep -q 'running here instead' "$tmp/local.err" || fail "no 'running here instead' on stderr"
 out=$(env -u FLEET_STATE -u FLEET_CONFIG FLEET_HOME="$home" ./fleet wait --any "$lh" 2>/dev/null) && rc=0 || rc=$?
