@@ -21,7 +21,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config, events, exec_, lanes, wait
+from . import config, events, exec_, lanes, local, wait
 
 TREE = "tree" + config.NOINDEX  # the job's checkout: Spotlight skips folders named so
 HANDLE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
@@ -90,9 +90,10 @@ def _spawn_wrapper(d: Path, fd: int) -> None:
     code = "import sys; from fleet_lib import detach; detach.wrapper(sys.argv[1])"
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(Path(__file__).resolve().parent.parent),
                                                                       os.environ.get("PYTHONPATH")]))}
-    subprocess.Popen([sys.executable, "-c", code, str(d)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, pass_fds=[fd],
-                     env=env, cwd=str(d))
+    proc = subprocess.Popen([sys.executable, "-c", code, str(d)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, pass_fds=[fd],
+                            env=env, cwd=str(d))
+    local.hand_over_local_run(proc.pid)  # the caller exits now; the load check must go on counting the job
 
 
 def start_local(handle: str, job: dict, repo: str, sha: str, keep: bool, held_fd: int | None = None) -> None:

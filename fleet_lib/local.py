@@ -174,12 +174,50 @@ def recent_local_threads(now: float | None = None) -> int:
     return total
 
 
-def record_local_run(cpus: int, pid: int | None = None) -> Path:
-    """Write this run's record so the next caller's load check counts it. Call under lanes.lock()."""
-    pid = os.getpid() if pid is None else pid
+def _read_run(p: Path) -> dict | None:
+    try:
+        r = json.loads(p.read_text())
+        return r if isinstance(r, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_run(pid: int, cpus: int, started_ts: float) -> Path:
     _jobs_dir().mkdir(parents=True, exist_ok=True)
     p = _jobs_dir() / f"{pid}.json"
     tmp = p.with_name(f".{p.name}.tmp")
-    tmp.write_text(json.dumps({"cpus": max(1, int(cpus)), "started_ts": time.time(), "pid": pid}) + "\n")
+    tmp.write_text(json.dumps({"cpus": max(1, int(cpus)), "started_ts": started_ts, "pid": pid}) + "\n")
     tmp.replace(p)
     return p
+
+
+def record_local_run(cpus: int, pid: int | None = None) -> Path:
+    """Write this run's record so the next caller's load check counts it. Call under lanes.lock().
+
+    A process that starts several runs here (a test run's shards) adds each to its one record."""
+    pid = os.getpid() if pid is None else pid
+    p = _jobs_dir() / f"{pid}.json"
+    now = time.time()
+    prev = _read_run(p)
+    try:
+        if prev and now - float(prev["started_ts"]) <= RECENT_S:
+            cpus += max(1, int(prev.get("cpus") or 1))
+    except (KeyError, TypeError, ValueError):
+        pass
+    return _write_run(pid, cpus, now)
+
+
+def hand_over_local_run(pid: int) -> None:
+    """The run this process was admitted for now lives in `pid` (a detached job's wrapper): its record goes there,
+    so it still counts once this process exits. Nothing to do when this process has no record (`--here`)."""
+    from . import lanes
+    with lanes.lock():
+        own = _jobs_dir() / f"{os.getpid()}.json"
+        r = _read_run(own)
+        if not r:
+            return
+        try:
+            _write_run(pid, int(r.get("cpus") or 1), float(r["started_ts"]))
+        except (KeyError, TypeError, ValueError):
+            return
+        own.unlink(missing_ok=True)
