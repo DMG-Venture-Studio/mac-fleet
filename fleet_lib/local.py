@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -137,3 +138,49 @@ def load_verdict(load1: float | None, cpus: int | None, threshold: float, own_th
     shown = f"{eff:.1f}"
     out["why"] = (f"load {shown} is within {limit:.1f}" if out["safe"] else f"load {shown} is over {limit:.1f}")
     return out
+
+
+RECENT_S = 60  # a local run's CPU threads count on top of load1 this long: load1 has not caught up with them
+
+
+def _jobs_dir() -> Path:
+    return config.STATE / "local-jobs"
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def recent_local_threads(now: float | None = None) -> int:
+    """CPU threads of fleet's own local runs started in the last RECENT_S seconds whose process is alive."""
+    now = time.time() if now is None else now
+    total = 0
+    try:
+        files = list(_jobs_dir().glob("*.json"))
+    except OSError:
+        return 0
+    for f in files:
+        try:
+            r = json.loads(f.read_text())
+            if now - float(r["started_ts"]) <= RECENT_S and _pid_alive(r["pid"]):
+                total += max(1, int(r.get("cpus") or 1))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return total
+
+
+def record_local_run(cpus: int, pid: int | None = None) -> Path:
+    """Write this run's record so the next caller's load check counts it. Call under lanes.lock()."""
+    pid = os.getpid() if pid is None else pid
+    _jobs_dir().mkdir(parents=True, exist_ok=True)
+    p = _jobs_dir() / f"{pid}.json"
+    tmp = p.with_name(f".{p.name}.tmp")
+    tmp.write_text(json.dumps({"cpus": max(1, int(cpus)), "started_ts": time.time(), "pid": pid}) + "\n")
+    tmp.replace(p)
+    return p

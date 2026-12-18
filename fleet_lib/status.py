@@ -123,6 +123,46 @@ def _leases() -> list[dict]:
     return out
 
 
+def main_mac(now: float | None = None) -> dict:
+    """This Mac's load against its limit (`[local] load_max_per_core`), from the load reading and files only."""
+    from . import local
+    try:
+        limit = config.load_local((tomllib.loads(config.CONFIG.read_text()) if config.CONFIG.exists() else {}).get("local"))
+    except (OSError, tomllib.TOMLDecodeError, ValueError):
+        limit = config.DEFAULT_LOAD_MAX_PER_CORE
+    load = local.read_load()
+    own = local.recent_local_threads(now) if load else 0
+    return local.load_verdict(*(load or (None, None)), limit, own)
+
+
+def lane_figure(views: list[dict], ts: float | None) -> dict:
+    """Lanes a new caller may take: what placement would put on the online workers (lanes and CPU threads free),
+    and the caller's max-min share beside the fleet test runs now counted."""
+    from . import fairshare, lanes
+    from .place import Needs
+    with lanes.lock():
+        pending = lanes.pending_by_host(ts or 0)
+        recs = fairshare.records()
+        counted = {r["run"] for r in recs if r.get("state") in fairshare.COUNTED}
+        held, holding = fairshare.held_by_run(counted)
+        free = fairshare.pool_slots(views, Needs(), pending, lanes.cpus_by_host(), {})
+        pool = fairshare.pool_slots(views, Needs(), pending, lanes.cpus_by_host(), held)
+    share, runs = fairshare.newcomer_share(recs, pool, holding)
+    return {"free": free, "share": min(share, free), "runs": runs}
+
+
+def main_mac_line(m: dict) -> str:
+    if m["safe"] is None:
+        return f"this Mac: load unreadable ({m['why']}): a local run goes ahead"
+    head = f"this Mac: load {m['load1']:.1f} on {m['cpus']} cores ({m['load_per_core']:g} per core, limit {m['threshold']:g})"
+    return f"{head}: safe to start another local driver or stack: " + ("yes" if m["safe"] else f"no: {m['why']}")
+
+
+def lanes_line(f: dict) -> str:
+    return (f"a new caller may take {f['share']} of {f['free']} free lanes "
+            f"(fair share beside {f['runs']} run{'s' if f['runs'] != 1 else ''})")
+
+
 def _repo_root(cwd: str | None) -> Path | None:
     """The enclosing git work tree, found without running git."""
     p = Path(cwd or os.getcwd()).resolve()
@@ -153,6 +193,7 @@ def summary(cwd: str | None = None, now: float | None = None) -> dict:
     st = _settings()
     out: dict = {"state": "", "verdict": "", "local_below_min": st["local_below_min"],
                  "probe": {"ts": None, "age_s": None, "refreshing": False}, "workers": [], "totals": {}, "repo": None}
+    out["main_mac"] = main_mac(now)
     if _is_worker():
         out.update(state="worker", verdict="this Mac is a fleet worker; workers don't drive the fleet")
         return out
@@ -221,6 +262,9 @@ def summary(cwd: str | None = None, now: float | None = None) -> dict:
         "tools": tools,
     }
 
+    out["lanes_for_new_caller"] = lane_figure(
+        [{**views[w["name"]], "provisioned": w["provisioned"]} for w in workers if w["online"]], ts)
+
     root = _repo_root(cwd)
     if root is not None:
         mine = [lease for lease in leases if lease.get("state") in ACTIVE
@@ -272,6 +316,10 @@ def brief(s: dict) -> str:
     if repo.get("lanes_running"):
         ids = ", ".join(f"{x['id']} on {x['host']}" for x in repo["lanes_running"])
         lines.append(f"{repo['name']}: {len(repo['lanes_running'])} lane(s) running ({ids})")
+    if s.get("main_mac"):
+        lines.append(main_mac_line(s["main_mac"]))
+    if s.get("lanes_for_new_caller") and s["state"] in ("ready", "busy", "stale"):
+        lines.append(lanes_line(s["lanes_for_new_caller"]))
     if s["probe"].get("refreshing"):
         lines.append("refreshing the probe in the background")
     return "\n".join(x for x in lines if x)
@@ -402,8 +450,16 @@ def table(s: dict) -> str:
     return "\n".join("  ".join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows)
 
 
+def can_start() -> int:
+    m = main_mac()
+    print(main_mac_line(m))
+    return 2 if m["safe"] is None else (0 if m["safe"] else 1)
+
+
 def run(brief_only: bool = False, as_json: bool = False, hook: bool = False, refresh: bool = True,
-        cwd: str | None = None) -> int:
+        cwd: str | None = None, can_start_only: bool = False) -> int:
+    if can_start_only:
+        return can_start()
     s = summary(cwd)
     if refresh:
         s["probe"]["refreshing"] = maybe_refresh(s)
@@ -425,6 +481,8 @@ def run(brief_only: bool = False, as_json: bool = False, hook: bool = False, ref
 def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--brief", action="store_true", help="verdict and one line of capacity")
     p.add_argument("--hook", action="store_true", help=argparse.SUPPRESS)  # the plugin's SessionStart text
+    p.add_argument("--can-start", action="store_true",
+                   help="one line, exit 0 if this Mac may start another local driver or stack, 1 if not, 2 if unreadable")
     p.add_argument("--no-refresh", action="store_true", help="don't start a background probe even if the last one is old")
 
 
@@ -440,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     out.setup_from_args(a, "status")
     try:
-        rc = run(a.brief, a.json, a.hook, not a.no_refresh)
+        rc = run(a.brief, a.json, a.hook, not a.no_refresh, can_start_only=a.can_start)
     except Exception as e:  # noqa: BLE001 - status must never crash a session start
         if a.hook:
             return 0

@@ -245,7 +245,7 @@ def _table(rows: list[tuple]) -> None:
 
 def cmd_status(args: argparse.Namespace) -> int:
     from . import status
-    return status.run(args.brief, args.json, args.hook, not args.no_refresh)
+    return status.run(args.brief, args.json, args.hook, not args.no_refresh, can_start_only=args.can_start)
 
 
 def cmd_preflight(args: argparse.Namespace) -> int:
