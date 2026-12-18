@@ -4,7 +4,7 @@ Builds: a project can run its build lanes on the workers instead of on the main 
 
 Demo: An agent asks how many build lanes the fleet can host and gets a number above two with both workers up. It starts three build lanes of a small practice repository, each with a prompt that makes a commit and pushes it, then ends its own session; from a new session it lists the three handles, sees each running on a worker, waits for them, and finds the three branches pushed to the remote with the main Mac's checkout untouched. Break it: start more lanes than the count allowed; stop one in the middle and see its clone cleaned up and its branch left as last pushed; start one with both workers offline and see a fleet error, not a build lane on the main Mac.
 
-Depends on: driver-load-guard, lane-sizing-by-use.
+Depends on: driver-load-guard, lane-sizing-by-use, worker-stays-reachable.
 
 Decided: The fleet stays optional (see `project-scope`, the scope of the product): a caller with no worker reachable gets a fleet error and runs its lanes itself. Getting work onto idle workers comes before the rest of the stage (see `fleet-work-first`, Fili's priority on this finding). Secrets reach a worker on SSH stdin only, never on a command line (a floor of the project).
 
