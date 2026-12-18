@@ -242,27 +242,53 @@ def placer(dir_: str, fd: int) -> None:
 
 
 def wrapper(dir_: str) -> None:
-    """The background process of a local job: run it, then write its exit code. Holds the lock throughout."""
+    """The background process of a local job: run it in its own process group, then write its exit code. Holds
+    the lock throughout. SIGTERM or SIGINT signals the job's group, waits 10 s, then kills it (143 or 130)."""
+    import signal
+
     d = Path(dir_)
     rec = json.loads((d / "record.json").read_text())
+    _write_record(d.name, {**rec, "wrapper_pid": os.getpid()})
     tree = d / "tree"
     env = {**os.environ, "FLEET_LOCAL": "1", "FLEET_WORKTREE": str(tree),
            "FLEET_CPUS": str(min(int(rec.get("cpus") or 1), os.cpu_count() or 1))}
     # A cold lane: no .git, no ignored files, so the repo's own setup runs first, as on a worker.
     pre = ". ./.fleet/lane-pre.sh && " if (tree / ".fleet" / "lane-pre.sh").exists() else ""
     line = f"{wait.SHELL_PRELUDE}cd {shlex.quote(str(tree))} && {pre}{rec['run']}"
+    asked: list[tuple[int, float]] = []
+    proc = None
+    signal.signal(signal.SIGTERM, lambda sig, _f: asked.append((sig, time.time())) or (proc and _signal_group(proc, sig)))
+    signal.signal(signal.SIGINT, lambda sig, _f: asked.append((sig, time.time())) or (proc and _signal_group(proc, sig)))
     with open(d / "log", "wb") as log:
         try:
-            rc = subprocess.run([wait.login_shell(), "-lc", line], env=env, stdin=subprocess.DEVNULL, stdout=log,
-                                stderr=subprocess.STDOUT).returncode
+            proc = subprocess.Popen([wait.login_shell(), "-lc", line], env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=subprocess.STDOUT, process_group=0)
+            if asked:  # a signal that came before the job existed
+                _signal_group(proc, asked[0][0])
+            while True:
+                try:
+                    rc = proc.wait(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    if asked and time.time() - asked[0][1] > 10:
+                        _signal_group(proc, signal.SIGKILL)
         except OSError as e:
             log.write(f"fleet: could not start the job: {e}\n".encode())
             rc = 127
     if rc < 0:
         rc = 128 - rc
+    if asked:
+        rc = 130 if asked[0][0] == signal.SIGINT else 143
     tmp = d / "rc.tmp"
     tmp.write_text(json.dumps({"rc": rc, "ended": events.now_iso(), "ended_at": time.time()}))
     tmp.replace(d / "rc")
+
+
+def _signal_group(proc: subprocess.Popen, sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass  # the group is already gone
 
 
 def _local_state(handle: str) -> dict | None:

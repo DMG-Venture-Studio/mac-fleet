@@ -297,3 +297,22 @@ def test_wait_hands_back_jobs_in_finishing_order_whichever_poll_they_end_during(
     first_to_last = sorted(ends, key=ends.__getitem__)
     rc, out = _scripted_wait(monkeypatch, capsys, ends, any_)
     assert out == (first_to_last[:1] if any_ else first_to_last)
+
+
+def test_fleet_stop_ends_a_local_job_and_its_children_with_143(nowhere, capsys):
+    import os
+    import signal
+    _detach("--id", "stp", "--", "sleep 300 & echo $! > child.pid; wait", capsys=capsys)
+    end = time.time() + 20
+    while time.time() < end and not (detach.record("stp") or {}).get("wrapper_pid"):
+        time.sleep(0.1)
+    tree = config.STATE / "detached" / "stp" / "tree"
+    while time.time() < end and not (tree / "child.pid").exists():
+        time.sleep(0.1)
+    child = int((tree / "child.pid").read_text())
+    assert cli.main(["stop", "stp"]) == 0
+    rc, out, err = _wait("stp", capsys=capsys)
+    assert rc == 143
+    time.sleep(0.3)
+    with pytest.raises(OSError):
+        os.kill(child, signal.SIGKILL if False else 0)

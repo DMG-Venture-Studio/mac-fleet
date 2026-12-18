@@ -40,3 +40,43 @@ def _no_real_machine_load(monkeypatch):
         raise AssertionError("a test read the real machine's load: set FLEET_TEST_LOAD instead")
 
     monkeypatch.setattr(os, "getloadavg", real_load)
+
+
+@pytest.fixture(autouse=True)
+def _no_wrapper_outlives_its_test():
+    """A detached local job a test started must not outlive it: signal each wrapper, then fail naming any left."""
+    import json
+    import signal
+    import time
+
+    from fleet_lib import config
+
+    def wrappers() -> dict[int, str]:
+        found = {}
+        for rec in (config.STATE / "detached").glob("*/record.json"):
+            try:
+                pid = json.loads(rec.read_text()).get("wrapper_pid")
+            except (OSError, ValueError):
+                continue
+            if pid:
+                found[int(pid)] = rec.parent.name
+        return found
+
+    before = wrappers()
+    yield
+    mine = {p: h for p, h in wrappers().items() if p not in before}
+    for pid in mine:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    end = time.time() + 15
+    alive = dict(mine)
+    while alive and time.time() < end:
+        for pid in list(alive):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                del alive[pid]
+        time.sleep(0.1)
+    assert not alive, f"detached local jobs still running after the test: {sorted(alive.values())}"
