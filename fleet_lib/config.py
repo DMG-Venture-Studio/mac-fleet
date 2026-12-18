@@ -108,6 +108,21 @@ class Secrets:
     names: list[str] = field(default_factory=list)  # names every probe checks, so doctor can warn early
 
 
+DEFAULT_LOAD_MAX_PER_CORE = 1.5  # [local] load_max_per_core; decision `load-threshold` replaces it once measured
+
+
+def load_local(raw: dict | None) -> float:
+    """[local] load_max_per_core in fleet.toml: load per core above which this Mac starts no more fleet work."""
+    raw = dict(raw or {})
+    unknown = sorted(set(raw) - {"load_max_per_core"})
+    if unknown:
+        raise ValueError(f"[local] in fleet.toml: unknown keys {', '.join(unknown)} (it takes load_max_per_core)")
+    v = raw.get("load_max_per_core", DEFAULT_LOAD_MAX_PER_CORE)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0 or v != v or v == float("inf"):
+        raise ValueError(f"[local] load_max_per_core must be a number above 0, not {v!r}")
+    return float(v)
+
+
 @dataclass
 class Config:
     prefix: str
@@ -138,6 +153,7 @@ class Config:
     test: dict = field(default_factory=dict)  # [test]: `fleet test` (runner, serial_markers, max_shards, min_shard_s)
     agent_allow_bypass: bool = False  # [agent] allow_bypass: agent roles may use bypassPermissions without each job saying so
     agent_models: list[str] = field(default_factory=list)  # [agent] models: model ids lanes may use (empty: agents.DEFAULT_MODELS)
+    load_max_per_core: float = DEFAULT_LOAD_MAX_PER_CORE  # [local] load_max_per_core: the main Mac's busy line
 
 
 def check_secret_names(names, where: str = "secrets") -> list[str]:
@@ -227,4 +243,5 @@ def load(path: Path | None = None) -> Config:
         test=dict(raw.get("test", {})),
         agent_allow_bypass=agent_allow_bypass,
         agent_models=agent_models,
+        load_max_per_core=load_local(raw.get("local")),
     )

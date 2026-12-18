@@ -103,3 +103,37 @@ def probe_driver(cfg: config.Config) -> dict:
         "load1": round(load1, 2), "cpus": cpus, "load_ratio": round(load1 / cpus, 2),
         "mem_free_pct": _mem_free_pct(), "sessions": sessions, "sessions_by_repo": by_repo,
     }
+
+
+def read_load() -> tuple[float, int] | None:
+    """(load1, cpu count) of this Mac, or None when unreadable. FLEET_TEST_LOAD=<load1>/<cpus> fakes it."""
+    fake = os.environ.get("FLEET_TEST_LOAD")
+    try:
+        if fake:
+            a, b = fake.split("/")
+            load1, cpus = float(a), int(b)
+        else:
+            load1, cpus = os.getloadavg()[0], os.cpu_count() or 0
+    except (OSError, ValueError):
+        return None
+    if not (load1 >= 0 and load1 != float("inf")) or cpus < 1:  # negative, NaN, infinite, no cores
+        return None
+    return load1, cpus
+
+
+def load_verdict(load1: float | None, cpus: int | None, threshold: float, own_threads: int = 0) -> dict:
+    """Is this Mac free to start another local driver or stack?
+
+    own_threads: CPU threads of fleet's own local runs started in the last 60 s; load1 does not show
+    them yet, so they count on top. `safe` is None when the load could not be read."""
+    out = {"safe": None, "load1": load1, "cpus": cpus, "load_per_core": None, "threshold": threshold, "why": ""}
+    if load1 is None or not cpus or cpus < 1 or not (load1 >= 0) or load1 == float("inf"):
+        out["why"] = "the load could not be read"
+        return out
+    eff = load1 + max(0, own_threads)
+    limit = threshold * cpus
+    out["load_per_core"] = round(eff / cpus, 2)
+    out["safe"] = eff <= limit
+    shown = f"{eff:.1f}"
+    out["why"] = (f"load {shown} is within {limit:.1f}" if out["safe"] else f"load {shown} is over {limit:.1f}")
+    return out

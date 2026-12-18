@@ -58,6 +58,11 @@ watch_interval_s = 15
 # Binaries each probe looks for. Jobs can require them with needs.tools.
 tools = ["claude", "codex", "docker", "uv", "git"]
 
+[local]
+# This Mac's busy line: above this much load per core, fleet starts no more drivers or stacks here
+# (it waits, or exits 120 past --wait-max; --here runs at once). Must be above 0.
+# load_max_per_core = 1.5
+
 [secrets]
 # Where lanes get the secrets a job names in [needs] secrets. Fleet handles names only, never values.
 # Every worker reads ~/.fleet/secrets.env (export NAME=value, mode 600; you write it, fleet never does).
