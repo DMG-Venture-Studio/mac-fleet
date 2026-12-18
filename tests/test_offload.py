@@ -247,6 +247,8 @@ def test_failing_notifier_never_breaks_the_core(tmp_path, monkeypatch):
 
 FAKE_CMUX = r"""#!/bin/sh
 echo "$@" >> "$CALLS"
+[ -n "$CMUX_QUIET" ] || echo "cmux: added a shell alias for cmux (set CMUX_QUIET=1 to hide this)" >&2
+echo "cmux: a newer version is available" >&2
 case "$*" in
   *"new-workspace"*"--focus false"*) [ -n "$NO_FOCUS" ] && { echo "unknown flag --focus" >&2; exit 2; }
      echo '{"workspace":{"ref":"workspace:7","id":"11111111-2222-3333-4444-555555555555"}}' ;;
