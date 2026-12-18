@@ -560,7 +560,7 @@ class Run:
         dest = args.junitxml or junit_arg
         self.junit_out = Path(os.path.abspath(os.path.expanduser(dest))) if dest else None
         self.id = f"{datetime.now():%m%d-%H%M%S}-{secrets.token_hex(2)}"
-        self.dir = config.TEST_RUNS / self.id
+        self.dir = config.TEST_RUNS / (self.id + config.NOINDEX)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.deadline = self.t0 + wait.parse_duration(args.timeout) if args.timeout else None
         self.wait_max_text = getattr(args, "wait_max", None)

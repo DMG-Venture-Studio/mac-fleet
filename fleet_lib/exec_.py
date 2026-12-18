@@ -77,7 +77,7 @@ def snapshot(repo: str, message: str = "fleet exec snapshot") -> tuple[str, bool
     """
     head = head_sha(repo)
     index = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-path", "index"))
-    with tempfile.TemporaryDirectory(prefix="fleet-exec-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="fleet-exec-", suffix=config.NOINDEX) as tmp:
         tmp_index = str(Path(tmp) / "index")
         env = {"GIT_INDEX_FILE": tmp_index, "GIT_OPTIONAL_LOCKS": "0", **_IDENTITY}
         if index.exists():

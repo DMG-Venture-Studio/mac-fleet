@@ -23,6 +23,7 @@ from pathlib import Path
 
 from . import config, events, exec_, lanes, wait
 
+TREE = "tree" + config.NOINDEX  # the job's checkout: Spotlight skips folders named so
 HANDLE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
 
 
@@ -107,8 +108,8 @@ def start_local(handle: str, job: dict, repo: str, sha: str, keep: bool, held_fd
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
     else:
-        shutil.rmtree(d / "tree", ignore_errors=True)
-    _checkout(repo, sha, d / "tree", d)
+        shutil.rmtree(d / TREE, ignore_errors=True)
+    _checkout(repo, sha, d / TREE, d)
     (d / "index").unlink(missing_ok=True)
     rec = {"handle": handle, "kind": "local", "command": (job.get("exec") or {}).get("command") or job["command"],
            "run": job["command"], "snapshot": sha, "host": "local", "keep": bool(keep),
@@ -249,7 +250,7 @@ def wrapper(dir_: str) -> None:
     d = Path(dir_)
     rec = json.loads((d / "record.json").read_text())
     _write_record(d.name, {**rec, "wrapper_pid": os.getpid()})
-    tree = d / "tree"
+    tree = d / TREE
     env = {**os.environ, "FLEET_LOCAL": "1", "FLEET_WORKTREE": str(tree),
            "FLEET_CPUS": str(min(int(rec.get("cpus") or 1), os.cpu_count() or 1))}
     # A cold lane: no .git, no ignored files, so the repo's own setup runs first, as on a worker.
@@ -393,7 +394,7 @@ def _finish(cfg, handle: str, rec: dict, note) -> tuple[dict, bytes]:
     st = _local_state(handle)
     data = (_dir(handle) / "log").read_bytes() if (_dir(handle) / "log").exists() else b""
     with _tidy_lock(handle):
-        shutil.rmtree(_dir(handle) / "tree", ignore_errors=True)
+        shutil.rmtree(_dir(handle) / TREE, ignore_errors=True)
     code = wait.LOST if st["state"] == "lost" else st["rc"]
     return {**st, "exit": code, "host": "here", "fleet_error": st["state"] == "lost"}, data
 

@@ -156,7 +156,7 @@ def test_local_detach_runs_the_snapshot_not_the_live_tree(nowhere, capsys):
     (repo / "a.txt").write_text("edited after\n")  # the live tree moves on; the job must not see it
     rc, out, err = _wait("--any", "loc", capsys=capsys)
     assert rc == 3 and out == "at detach\npresent\n" and "loc failed rc=3" in err
-    assert not (config.STATE / "detached" / "loc" / "tree").exists()
+    assert not (config.STATE / "detached" / "loc" / detach.TREE).exists()
     assert _wait("loc", capsys=capsys)[:2] == (3, "at detach\npresent\n")
 
 
@@ -306,7 +306,7 @@ def test_fleet_stop_ends_a_local_job_and_its_children_with_143(nowhere, capsys):
     end = time.time() + 20
     while time.time() < end and not (detach.record("stp") or {}).get("wrapper_pid"):
         time.sleep(0.1)
-    tree = config.STATE / "detached" / "stp" / "tree"
+    tree = config.STATE / "detached" / "stp" / detach.TREE
     while time.time() < end and not (tree / "child.pid").exists():
         time.sleep(0.1)
     child = int((tree / "child.pid").read_text())

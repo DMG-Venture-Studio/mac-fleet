@@ -355,7 +355,7 @@ def _bundle(repo: str, sha: str, ref: str, exclude: list[str]) -> bytes:
     for s in exclude:  # only commits the driver also has can be left out
         if subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{s}^{{commit}}"], capture_output=True).returncode == 0:
             have.append(s)
-    with tempfile.TemporaryDirectory(prefix="fleet-handoff-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="fleet-handoff-", suffix=config.NOINDEX) as tmp:
         scratch = Path(tmp) / "h.git"
         subprocess.run(["git", "init", "-q", "--bare", str(scratch)], check=True, capture_output=True)
         (scratch / "objects" / "info" / "alternates").write_text(str(common / "objects") + "\n")

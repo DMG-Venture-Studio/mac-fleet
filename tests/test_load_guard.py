@@ -147,3 +147,14 @@ def test_load_check_is_not_slow_to_refuse(provisioned, monkeypatch):
     t = time.time()
     cli.main(["exec", "--wait-max", "0", "--", "true"])
     within(time.time() - t, 10, "refusing with --wait-max 0")
+
+
+# ---------- Spotlight: only the bulky folders carry the skip ending ----------
+
+def test_bulky_folders_end_in_noindex_and_the_state_root_and_records_do_not():
+    assert config.NOINDEX == ".noindex"
+    from fleet_lib import detach
+    assert detach.TREE.endswith(".noindex") and config.COLLECT_CACHE.name.endswith(".noindex")
+    for stays in (config.STATE, config.LANES, config.KEYS, config.TEST_RUNS):
+        assert not stays.name.endswith(".noindex")
+    assert not (config.TEST_RUNS / "active").name.endswith(".noindex") and detach.root().name == "detached"
