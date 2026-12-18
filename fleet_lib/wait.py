@@ -43,6 +43,17 @@ EXIT = {
 
 _CHUNK = 4_000_000  # most log bytes fetched per poll
 FIRST_POLL = 0.3  # seconds before the first status check; each wait after grows 1.6x up to --interval
+HEARTBEAT_S = 600.0  # a followed lane silent this long gets one line, -q or not, so a hung job is never silent
+
+
+def minutes(seconds: float) -> str:
+    m = int(seconds // 60)
+    return f"{m // 60}h {m % 60}m" if m >= 60 else f"{m}m"
+
+
+def heartbeat_line(lane_id: str, host: str, ran_s: float, silent_s: float) -> str:
+    return (f"lane {lane_id} still running on {host} after {minutes(ran_s)}, no new output for {minutes(silent_s)}; "
+            f"fleet logs {lane_id} · fleet stop {lane_id}")
 
 
 def parse_duration(text: str) -> float:
@@ -137,6 +148,7 @@ def follow(cfg: config.Config, lane_id: str, sink=None, note=None, timeout: floa
     stream = _Stream(sink)
     complete = False
     deadline = time.time() + timeout if timeout else None
+    started = heard = beat = time.time()  # heard: the last new output; beat: the last heartbeat line
     try:
         # Poll quickly at first (short commands finish in a second or two), then back off to `interval`.
         delay = min(FIRST_POLL, interval)
@@ -147,7 +159,9 @@ def follow(cfg: config.Config, lane_id: str, sink=None, note=None, timeout: floa
             # Status and new output in one SSH call; only this lane is reconciled.
             status, data = _poll(lease, stream.offset if sink else None)
             lanes.reconcile_one(cfg, lane_id, status)
+            now = time.time()
             if data:
+                heard = now
                 stream.feed(data)
                 if len(data) >= _CHUNK:
                     stream.pull(lease)
@@ -160,6 +174,9 @@ def follow(cfg: config.Config, lane_id: str, sink=None, note=None, timeout: floa
                 break
             if deadline and time.time() >= deadline:
                 return {"state": "timeout", "exit": TIMEOUT, "lane": lease, "log": None}
+            if now - max(heard, beat) >= HEARTBEAT_S:
+                note(heartbeat_line(lane_id, lease["host"], now - started, now - heard))
+                beat = now
             time.sleep(delay)
             delay = min(interval, delay * 1.6)
     except KeyboardInterrupt:

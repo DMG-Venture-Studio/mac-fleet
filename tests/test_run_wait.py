@@ -65,6 +65,34 @@ def test_wait_json(worker, tmp_path, capsys):
 
 
 @needs_tmux
+def test_a_silent_lane_gets_a_heartbeat_line_even_under_quiet(worker, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(wait, "HEARTBEAT_S", 0.5)
+    job = _job(tmp_path, worker, "echo started; sleep 2; echo ended")
+    assert _run("-q", "--host", "w1", "--id", "hb", job) == 0
+    out, err = capsys.readouterr()
+    assert out == "started\nended\n"
+    beats = [x for x in err.splitlines() if "still running on w1" in x]
+    assert beats and beats[0].startswith("fleet: lane hb still running on w1 after 0m, no new output for 0m; ")
+    assert "fleet logs hb · fleet stop hb" in beats[0]
+
+
+@needs_tmux
+def test_a_silent_exec_with_quiet_and_remote_only_gets_the_heartbeat_line(worker, monkeypatch, capsys):
+    monkeypatch.setattr(wait, "HEARTBEAT_S", 0.5)
+    monkeypatch.chdir(worker)
+    rc = cli.main(["exec", "-q", "--remote-only", "--interval", "0.2", "--host", "w1", "--id", "hx", "--",
+                   "echo a; sleep 2; echo b"])
+    out, err = capsys.readouterr()
+    assert (rc, out) == (0, "a\nb\n"), err
+    assert "fleet: lane hx still running on w1 after 0m, no new output for 0m; " in err
+
+
+def test_heartbeat_line_counts_hours():
+    assert wait.heartbeat_line("x", "i9b", 3725, 1800) == (
+        "lane x still running on i9b after 1h 2m, no new output for 30m; fleet logs x · fleet stop x")
+
+
+@needs_tmux
 def test_wait_timeout_leaves_lane_running(worker, tmp_path, capsys):
     assert _run("--host", "w1", "--id", "wt", "--timeout", "1s", _job(tmp_path, worker, "sleep 60")) == wait.TIMEOUT
     _, err = capsys.readouterr()

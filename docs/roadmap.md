@@ -27,6 +27,8 @@ Later:
 - detach-and-fast-tests: `fleet exec --detach`, which returns a handle at once, and `fleet wait --any`, which returns as soon as the first of several handles finishes; and a `fleet test` whose fixed start-up cost is cut by caching the collected test list.
 - fair-test-placement: two test runs at once share the workers fairly, and a busy fleet makes a run wait rather than run a whole suite on the main Mac.
 - driver-load-guard: callers can read how many lanes they may take and whether the main Mac can take more work, and fleet never runs work on a busy main Mac.
+- lane-sizing-by-use: lanes that are booked but use no CPU stop blocking new work: a worker's free lanes come from its measured free CPU threads and memory.
+- build-lanes-on-workers: a project's build lanes (a clone plus a headless Claude session) run on workers, and a project's lane script sizes itself by the fleet's free room, not the main Mac's memory.
 - lane-env-hygiene: test lanes see the worker's working Docker, get their own port range per shard, and reuse past test times across checkouts of one repository.
 - pg-template: every test lane gets a fresh, migrated PostGIS database in under a second.
 - speed-aware-sharding: the test planner knows each Mac's speed and gives the main Mac the shards it is fast at.
