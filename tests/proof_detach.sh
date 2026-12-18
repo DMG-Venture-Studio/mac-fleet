@@ -54,6 +54,7 @@ grep -q 'FLEET-ERROR' "$tmp/err" || fail "no FLEET-ERROR line for an unknown han
 # No worker at all (an empty home): it runs here, in the background, and is still waitable.
 home="$tmp/home"
 mkdir "$home"
+printf '[local]\nload_max_per_core = 1000\n' >"$home/fleet.toml" # a busy main Mac must not hang the run-here step
 start=$(date +%s)
 lh=$(env -u FLEET_STATE -u FLEET_CONFIG FLEET_HOME="$home" ./fleet exec --detach -q -- 'sleep 15; echo local; exit 3' 2>"$tmp/local.err") \
   || fail "local detach failed: $(cat "$tmp/local.err")"

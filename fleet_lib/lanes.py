@@ -698,6 +698,7 @@ def reconcile_probe(cfg: config.Config, view: dict, listed: list[dict]) -> list[
             elif view.get("lane_ids_ok", True) and item["id"] not in ids:
                 why = "lane missing on host"
             if why:
+                cur["lost_why"] = why
                 moved.append((cur, _set_state(cur, "lost", why)))
     return [events.emit(cfg, "lane.lost", cur, text) for cur, text in moved]
 

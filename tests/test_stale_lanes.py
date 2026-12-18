@@ -158,3 +158,9 @@ def test_two_hundred_lane_folders_fit_the_fast_probe(tmp_path):
     v = _script(tmp_path, sessions="lane-l1")
     within(time.time() - t, probe.FAST["script"] / 2, "counting 200 lane folders")
     assert v["lanes_running"] == 1 and len(v["lane_ids"]) == 200
+
+
+def test_the_reason_is_kept_on_the_lease(cfg):
+    _lease("why")
+    _run(cfg, "why", _view(boot=None, ids=[]))
+    assert lanes.get("why")["lost_why"] == "lane missing on host"
