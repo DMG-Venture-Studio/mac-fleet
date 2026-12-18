@@ -1,5 +1,5 @@
 {
-  "ledger": {"layout": "files"},
+  "ledger": {"layout": "files", "gate_bytes": 15000},
   "version": 1,
   "lanes": {},
   "owner": { "name": "Fili" },
