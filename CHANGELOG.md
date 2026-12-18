@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 (2026-12-17)
+
+Release v0.2.0 of the serial-build ledger: the fair-test-placement gate, and the detach-and-fast-tests regression restored.
 
 - **`fleet test` shares the fleet and waits instead of swamping this Mac.** When every reachable worker is busy it prints `fleet: waiting for a lane (...)` and waits, up to `--wait-max` (default 30m, `0` = don't wait), then exits 120 with `FLEET-ERROR 120 nothing_fits` and runs nothing here. Runs started together share the workers max-min through run records under `<state>/test-runs/active/`, so two big runs both get shards; a run starts the shards its share allows and holds the rest back, split as planned, until one of its own lanes frees. It runs here only when no worker is reachable, every one is a misfit for the suite, or with the new `--here`; the first stderr line, even under `-q`, is `fleet: running here: <why>`, and the run is split across local processes bounded by this Mac's threads (or `$FLEET_CPUS` in a lane) divided by `--cpus`. Every summary says where it ran: the first line ends `· on the workers`, `· here: <why>` or `· on the workers and here: <why>`, and `--json` adds `where`, `waited_s`, `share_shards` and `fallback`. Placement now says why a worker was rejected as one of `unreachable`, `capacity`, `misfit`, `stale_probe` (`rejected_kinds` in `fleet place --json`), and every lane of a run names its run (`test.run`). A run cancelled while waiting leaves nothing behind (exit 130). The old `running the whole suite here instead` line is gone.
+- **Timing tests no longer fail under load.** The detach and session-start hook tests wait on files instead of wall-clock bounds, and a test refuses any new wall-clock bound not written through `timing.within`, so the suite stays green on busy workers.
+- **cmux:** a lane's workspace closes when the lane ends, and only cmux's stdout is read as its answer, so its stderr notices no longer break every list.
 
 ## 0.9.0 (2026-12-16)
 
