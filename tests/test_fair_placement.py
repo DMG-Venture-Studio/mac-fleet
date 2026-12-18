@@ -127,6 +127,11 @@ def _free(n=0):
     return [_w("w1"), _w("w2")]
 
 
+def _first_line(err: str) -> str:
+    """The first stderr line, leaving out the note a session's first config load prints."""
+    return [x for x in err.splitlines() if "from the defaults" not in x][0]
+
+
 def _active():
     d = config.TEST_RUNS / "active"
     return sorted(d.glob("*.json")) if d.exists() else []
@@ -212,7 +217,7 @@ def test_here_runs_split_on_this_mac_even_with_free_workers_and_is_never_counted
         rc, out, err = _test(capsys, "-q", "--here", "--json", *extra, "--shards", "4", "--cpus", "2", "--",
                              "-m", "not serial", "tests")
         r = json.loads(out)
-        assert err.strip().splitlines()[0] == "fleet: running here: asked to with --here", err
+        assert _first_line(err) == "fleet: running here: asked to with --here", err
         assert r["where"] == "here" and r["fallback"] == "asked to with --here" and "share_shards" in r
         assert {s["host"] for s in r["shards"]} == {"local"} and lanes.all_leases() == []
         assert 1 < len(r["shards"]) <= max(1, (os.cpu_count() or 1) // 2) or (os.cpu_count() or 1) < 4
@@ -228,7 +233,7 @@ def test_a_run_inside_a_lane_runs_here_bounded_by_its_cpus(suite, monkeypatch, c
     monkeypatch.setenv("FLEET_CPUS", "2")
     rc, out, err = _test(capsys, "-q", "--json", "--shards", "4", "--cpus", "1", "--", "-m", "not serial", "tests")
     r = json.loads(out)
-    assert err.strip().splitlines()[0] == "fleet: running here: this is a lane; lanes don't start lanes"
+    assert _first_line(err) == "fleet: running here: this is a lane; lanes don't start lanes"
     assert 1 <= len(r["shards"]) <= 2 and r["where"] == "here"
 
 
@@ -257,7 +262,7 @@ def test_a_local_split_never_exceeds_threads_over_cpus(suite, monkeypatch, capsy
     rc, out, err = _test(capsys, "-q", "--json", "--shards", "16", "--cpus", "2", "--", "-m", "not serial", "tests")
     r = json.loads(out)
     assert len(r["shards"]) == 2 and r["fallback"] == "no workers set up"
-    assert err.strip().splitlines()[0] == "fleet: running here: no workers set up"
+    assert _first_line(err) == "fleet: running here: no workers set up"
 
 
 @needs_tmux
@@ -576,3 +581,21 @@ def test_a_run_takes_no_lane_beyond_its_share(suite, monkeypatch, label, free, o
     assert run.id not in still_counted
     assert all(n <= run.share_shards and left >= owed for n, left in later), later
     assert all(s.state != "held" for s in run.shards), [(s.index, s.state) for s in run.shards]  # all ran
+
+
+@needs_tmux
+def test_a_test_run_with_no_worker_on_a_busy_mac_exits_120_naming_the_load(suite, monkeypatch, capsys):
+    _set_views(monkeypatch, lambda n: [_w("w1", reachable=False, error="timeout")])
+    monkeypatch.setenv("FLEET_TEST_LOAD", "14.0/8")
+    rc, out, err = _test(capsys, "-q", "--wait-max", "0", "--shards", "2", "--cpus", "1", "--", "tests/test_math.py")
+    assert rc == 120
+    assert "main_mac_busy: load 14.0 on 8 cores is over 12.0" in err and "running here" not in err
+    assert not _active()
+
+
+@needs_tmux
+def test_here_on_a_busy_mac_starts_at_once(suite, monkeypatch, capsys):
+    _set_views(monkeypatch, _busy)
+    monkeypatch.setenv("FLEET_TEST_LOAD", "40.0/8")
+    rc, out, err = _test(capsys, "-q", "--here", "--shards", "2", "--cpus", "1", "--", "-m", "not serial", "tests/test_math.py")
+    assert "running here: asked to with --here" in err and rc in (0, 1)
