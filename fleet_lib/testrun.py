@@ -6,13 +6,16 @@
    (<state>/durations/<repo>.json), fed by every run; unknown ids get the median known duration
    (or 1 s). Longest-processing-time-first packing onto shards x CPUs. Serial-marked tests get a
    shard of their own, run with -n 0.
-3. Run: the working tree is snapshotted once and handed to each worker once; every shard is a lane
+3. Place: runs started together share the free lanes max-min (fleet_lib/fairshare.py); a run that finds
+   every reachable worker busy waits, holding nothing, and never packs the whole suite onto the first lane
+   that frees.
+   Run: the working tree is snapshotted once and handed to each worker once; every shard is a lane
    (warm slot, the repo's .fleet/lane-pre.sh / lane-post.sh) running pytest on its ids, read from a
    file, with -n $FLEET_CPUS when xdist is there and --junitxml into the lane's directory.
 4. Merge: each shard's junit and per-test report come back; one junit, a short summary, exit 0
    (all passed) or 1 (test failures). Fleet failures keep their FLEET-ERROR codes (fleet_lib/wait.py).
 
-Never a hard dependency: with no worker to take it, the whole suite runs here with your args.
+Never a hard dependency, never a swamp: with every reachable worker busy the run waits (--wait-max, then exit 120); only with no worker reachable, every one a misfit, or --here does it run here, split across local processes.
 """
 
 from __future__ import annotations
@@ -40,12 +43,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import agents, config, events, exec_, lanes, out, probe, remote, wait
-from .place import Needs
+from . import agents, config, events, exec_, fairshare, lanes, out, probe, remote, wait
+from .place import Needs, outcome
 
 PLUGIN = Path(__file__).with_name("fleet_test_plugin.py")
 DEFAULT_SERIAL = ["serial"]
 DEFAULT_MAX_SHARDS = 16
+DEFAULT_WAIT_MAX = "30m"
+REPROBE_S = 15.0  # a waiting run asks the workers again at most this often
 DEFAULT_MIN_SHARD_S = 10.0
 UNKNOWN_S = 1.0  # a test nobody has timed yet, when nothing in the repo has been timed either
 EMA = 0.5  # weight of the newest timing in the store
@@ -513,7 +518,7 @@ class Shard:
     lane: str | None = None
     host: str | None = None  # a worker, or "local"
     reason: str = ""
-    state: str = "planned"  # planned, reserved, running, done, failed, lost, stopped, dispatch_error, local...
+    state: str = "planned"  # planned, held, reserved, running, done, failed, lost, stopped, dispatch_error, local...
     rc: int | None = None
     report: dict = field(default_factory=dict)
     junit: Path | None = None
@@ -521,6 +526,8 @@ class Shard:
     error: str = ""
     host_was: str = ""
     proc: subprocess.Popen | None = None
+    placed_ts: float = 0.0  # when its lane was reserved
+    ended_ts: float | None = None  # when its lane ended on the worker
 
 
 class Run:
@@ -556,6 +563,17 @@ class Run:
         self.dir = config.TEST_RUNS / self.id
         self.dir.mkdir(parents=True, exist_ok=True)
         self.deadline = self.t0 + wait.parse_duration(args.timeout) if args.timeout else None
+        self.wait_max_text = getattr(args, "wait_max", None)
+        if self.wait_max_text is None:
+            self.wait_max_text = DEFAULT_WAIT_MAX
+        try:
+            self.wait_max = wait.parse_duration(self.wait_max_text)
+        except ValueError as e:
+            raise ValueError(f"--wait-max: {e}") from None
+        self.waited_s = float(getattr(args, "carried_waited_s", 0))  # a retry carries what the first try waited
+        self.state = "placing"
+        self.local = False  # set once the run is decided to run here: it then takes nothing from the fleet
+        self.share_shards: int | None = None
         self.sha: str | None = None
         self.base_refs: dict[str, str] = {}  # worker -> ref its copy of the snapshot is under
         self.bad_hosts: dict[str, str] = {}
@@ -569,16 +587,66 @@ class Run:
 
     # ----- helpers -----
 
-    def _job(self, title: str, command: str, text: str, cpus: int, ids: Path | None = None) -> dict:
+    def set_state(self, state: str, **fields) -> None:
+        self.state = state
+        fairshare.write(self.id, state, **fields)
+
+    def go_local(self, why: str) -> None:
+        """From here on the whole run is on this Mac, announced on the first line even under -q."""
+        if self.local:
+            return
+        self.local, self.fallback = True, why
+        self.note(f"running here: {why}")
+        self.set_state("local")
+
+    def _until_room(self, attempt):
+        """Call attempt(fresh) until it is not ("wait", why, reprobe_now); a waiting run holds nothing.
+        Returns the attempt's last answer, or raises when --wait-max or --timeout passes first. --wait-max
+        bounds the run's waiting in all: each wait gets only what earlier waits left (`waited_s`)."""
+        fresh, t_wait, last_probe = getattr(self.args, "fresh", False), None, time.time()
+        while True:
+            res = attempt(fresh)
+            if res[0] != "wait":
+                if t_wait is not None:
+                    self.waited_s = mark + time.time() - t_wait  # the last nap was waiting too
+                    if self.state == "waiting":  # a placing that succeeded has already left the counted states
+                        self.set_state("placing")
+                return res
+            why = res[1]
+            if t_wait is None:
+                budget = self.wait_max - self.waited_s
+                if budget <= 0:
+                    raise TestRunError(f"no lane came free within {self.wait_max_text} ({why})", wait.NOTHING_FITS,
+                                       "nothing_fits")
+                t_wait, mark = time.time(), self.waited_s
+                self.note(f"waiting for a lane ({why})")
+                self.set_state("waiting")
+            elapsed = time.time() - t_wait
+            self.waited_s = mark + elapsed
+            if elapsed >= budget:
+                raise TestRunError(f"no lane came free within {self.wait_max_text} ({why})", wait.NOTHING_FITS,
+                                   "nothing_fits")
+            left = self._left()
+            if left is not None and left <= 0:
+                raise TestRunError(f"--timeout {self.args.timeout} passed", wait.TIMEOUT, "timeout")
+            nap = min(self.args.interval, budget - elapsed)
+            time.sleep(max(0.0, min(nap, left) if left is not None else nap))
+            fresh = res[2] or time.time() - last_probe >= REPROBE_S
+            if fresh:
+                last_probe = time.time()
+
+    def _job(self, title: str, command: str, text: str, cpus: int, ids: Path | None = None,
+             collect: bool = False) -> dict:
         job = {"title": title[:60], "command": command, "script": text, "repo": self.repo,
-               "needs": {**self.needs, "cpus": cpus}}
+               "needs": {**self.needs, "cpus": cpus}, "test": {"run": self.id, **({"collect": True} if collect else {})}}
         if ids:
             job["files"] = {IDS_FILE: str(ids)}
         return job
 
-    def _decide(self, job: dict, lid: str):
+    def _decide(self, job: dict, lid: str, fresh: bool | None = None):
         from . import cli  # cli imports this module lazily; placement lives there
-        return cli._decide(self.cfg, job, getattr(self.args, "fresh", False), reserve=lid, fast=True)
+        fresh = getattr(self.args, "fresh", False) if fresh is None else fresh
+        return cli._decide(self.cfg, job, fresh, reserve=lid, fast=True)
 
     def _snapshot(self) -> None:
         if self.sha:
@@ -595,8 +663,6 @@ class Run:
         job["ref"] = self.sha  # the snapshot, never HEAD: every lane of the run tests the same tree
         lease = lanes.dispatch(self.cfg, job, host, reason, lid, base_ref=self.base_refs.get(host))
         self.base_refs.setdefault(host, f"refs/fleet/base/{lid}")
-        lease["test"] = {"run": self.id}
-        lanes.save(lease)
         return lease
 
     def _fetch(self, host: str, lid: str, names: list[str]) -> dict[str, bytes]:
@@ -658,30 +724,33 @@ class Run:
         return data
 
     def _collect_fresh(self) -> dict | None:
-        """{"items": [[typed id, pytest node id, serial]], "xdist", "args"}; None = no worker, run here."""
+        """{"items": [[typed id, pytest node id, serial]], "xdist", "args"}; None = the collection failed
+        here as a fallback, so the whole suite runs here."""
+        if self.args.collect_local or self.local:
+            return self._collect_here()
         text = script(self.rel, self.runner, self.pyargs, "collect", self.serial_markers)
-        out = self.dir / "collect"
-        if self.args.collect_local:
-            proc = run_here(self.repo, text, out, {"FLEET_CPUS": "1"})
-            try:
-                rc = proc.wait(timeout=self._left())
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                raise TestRunError("collection timed out", wait.TIMEOUT, "timeout") from None
-            return self._collected(rc, out / "collect.json", out / "log", "here")
         lid = f"{lanes.new_id()}-c"
         job = self._job(f"fleet test: collect {self.name}", f"fleet test {self.id}: {shlex.join(self.runner)} "
-                        f"--collect-only -q {shlex.join(self.pyargs)}".rstrip(), text, 1)
-        try:
-            d = self._decide(job, lid)
-        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as e:
-            self.fallback = f"couldn't check the workers ({e})"
-            return None
-        if d.host in (None, "local"):
+                        f"--collect-only -q {shlex.join(self.pyargs)}".rstrip(), text, 1, collect=True)
+
+        def attempt(fresh: bool):
+            try:
+                d = self._decide(job, lid, fresh)
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as e:
+                return "here", f"couldn't check the workers ({e})", False
+            if d.host is not None and d.host != "local":
+                return "ok", d, False
             lanes.release(lid)
-            from .cli import _why_nothing
-            self.fallback = _why_nothing(d) if d.host is None else d.reason
-            return None
+            if d.host == "local":
+                return "here", d.reason, False
+            how, why = outcome(d)
+            return how, why, "stale_probe" in d.rejected_kinds.values()
+
+        how, d, _ = self._until_room(attempt)
+        if how == "here":
+            self.go_local(d)
+            return self._collect_here()
+        out = self.dir / "collect"
         try:
             self._snapshot()
             self._start(job, d.host, d.reason, lid)
@@ -690,8 +759,8 @@ class Run:
             if e.started is None:
                 raise TestRunError(f"collection lane: {e}", wait.DISPATCH_ERROR, "dispatch_error") from e
             probe.mark_unreachable(d.host, str(e))
-            self.fallback = f"hand-off to {d.host} failed ({str(e).strip().splitlines()[0][:160] if str(e).strip() else 'no answer'})"
-            return None
+            self.go_local(f"hand-off to {d.host} failed ({str(e).strip().splitlines()[0][:160] if str(e).strip() else 'no answer'})")
+            return self._collect_here()
         except (lanes.LaneError, ValueError, OSError, subprocess.SubprocessError) as e:
             lanes.release(lid)
             raise TestRunError(f"collection lane: {e}", wait.DISPATCH_ERROR, "dispatch_error") from e
@@ -715,6 +784,25 @@ class Run:
             shutil.copyfile(log, out / "log")
         self._clean(lid)
         return self._collected(wait.job_rc(r["lane"]), out / "collect.json", out / "log", d.host)
+
+    def _collect_here(self) -> dict | None:
+        """Collect on this Mac. Asked for with --collect-local, a failure is the user's to see; as the way a run
+        that is already here collects, a failure runs the whole suite here, where pytest shows it."""
+        text = script(self.rel, self.runner, self.pyargs, "collect", self.serial_markers)
+        out = self.dir / "collect"
+        proc = run_here(self.repo, text, out, {"FLEET_CPUS": "1"})
+        try:
+            rc = proc.wait(timeout=self._left())
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise TestRunError("collection timed out", wait.TIMEOUT, "timeout") from None
+        try:
+            return self._collected(rc, out / "collect.json", out / "log", "here")
+        except TestRunError as e:
+            if self.args.collect_local or e.code == 5:
+                raise
+            self.note(f"collection failed here (pytest exit {e.code}); running the whole suite here instead")
+            return None
 
     def _collected(self, rc: int, path: Path, log: Path, where: str) -> dict:
         try:
@@ -757,6 +845,8 @@ class Run:
         self.wanted = k
         self.serial_ids = serial
         self.par_ids = par
+        n = k + (1 if serial else 0)
+        fairshare.write(self.id, self.state, shards=k, threads=k * cpus + (1 if serial else 0), lanes=n)
 
     def _pack(self, k: int) -> None:
         c = self.cpus if self.xdist else 1
@@ -787,60 +877,122 @@ class Run:
     # ----- 3. place and start -----
 
     def place(self) -> int:
-        """Reserve a worker for each shard, as many as fit; repack to what fits. Returns parallel shards placed."""
+        """Reserve a worker for as many shards as the run's share allows, waiting when the workers are full. The
+        suite is split as it would be with the whole fleet; the shards beyond the share are held back (`held`)
+        and start in follow() as the run's own lanes free up, never merged into the placed ones. Returns shards
+        placed; 0 means the run goes here (`self.local`)."""
         self._pack(self.wanted)
-        par = [s for s in self.shards if not s.serial]
-        placed: list[tuple[str, str, str]] = []  # (lane, host, reason)
-        for s in par:
-            lid = f"{lanes.new_id()}-{s.index + 1}"
-            try:
-                d = self._decide(self._shard_job(s, len(par)), lid)
-            except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as e:
-                self.fallback = self.fallback or f"couldn't check the workers ({e})"
-                break
-            if d.host in (None, "local"):
-                lanes.release(lid)
-                if not placed:
-                    from .cli import _why_nothing
-                    self.fallback = _why_nothing(d) if d.host is None else d.reason
-                break
-            placed.append((lid, d.host, d.reason))
-        if par and not placed:
+        order = sorted(self.shards, key=lambda s: (-s.predicted_s, s.serial, s.index))  # longest first
+        how, got, _ = self._until_room(lambda fresh: self._try_place(order, fresh, first=True))
+        if how == "here":
+            self.go_local(got)
             return 0
-        if par and len(placed) < len(par):
-            self.info(f"{len(placed)} of {len(par)} shards fit on the workers now; packing into {len(placed)}")
-            # The reservations stand; only which ids go where changes.
-            self._pack(len(placed))
-        par = [s for s in self.shards if not s.serial]
-        for s, (lid, host, reason) in zip(par, placed):
-            s.lane, s.host, s.reason, s.state = lid, host, reason, "reserved"
-        serial = next((s for s in self.shards if s.serial), None)
-        if serial:
-            lid = f"{lanes.new_id()}-serial"
-            job = self._shard_job(serial, len(par))
-            try:
-                d = self._decide(job, lid)
-            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-                d = None
-            if d is not None and d.host not in (None, "local"):
-                serial.lane, serial.host, serial.reason = lid, d.host, d.reason
-            else:
-                if d is not None:
-                    lanes.release(lid)
-                if placed:  # it is one lane on one CPU: squeeze it in next to a parallel shard
-                    host = placed[0][1]
-                    with lanes.lock():
-                        lanes.reserve(job, host, "serial shard, next to a parallel shard", lid)
-                    serial.lane, serial.host, serial.reason = lid, host, "serial shard, next to a parallel shard"
-                else:
-                    serial.host, serial.reason = "local", "no worker free"
-            serial.state = "reserved" if serial.host != "local" else "planned"
-        return len(placed) or (1 if serial and serial.host != "local" else 0)
+        held = [s for s in self.shards if s.state == "planned"]
+        for s in held:
+            s.state = "held"
+        if held:
+            self.info(f"{got} of {len(self.shards)} shards fit in this run's share now; the other {len(held)} "
+                      "start as its lanes free up")
+        return got
 
-    def start(self) -> None:
-        self._snapshot()
-        by_host: dict[str, list[Shard]] = {}
+    def _pending(self, ts: float) -> dict[str, int]:
+        """Lanes placement counts beyond the probe taken at `ts`: those started since, less this run's own lanes
+        that the probe saw running and that have ended since, so a lane this run frees is free to it at once."""
+        pending = lanes.pending_by_host(ts)
         for s in self.shards:
+            if s.ended_ts is not None and s.placed_ts <= ts < s.ended_ts and s.host and s.host != "local":
+                pending[s.host] = pending.get(s.host, 0) - 1
+        return pending
+
+    def _holding(self) -> int:
+        return len([s for s in self.shards if s.lane and s.state in ("reserved", "running") and s.host != "local"])
+
+    def _try_place(self, pieces: list[Shard], fresh: bool, first: bool = False):
+        """One attempt, as _until_room wants it: ("ok", shards reserved, False), else ("wait" | "here", why,
+        reprobe_now) with nothing held. The first placing reserves the smaller of the pieces and the run's share
+        or nothing, and leaves the counted states in the same lock hold, so what it holds is all it takes. A
+        later one (held pieces) reserves what fits, up to the share less what the run holds, at most its first
+        share: a held piece only ever takes a lane the run has given back or that no counted run is owed."""
+        from . import cli
+        from .place import place as place_job
+        total = len([s for s in self.shards if not s.serial])
+        jobs = {s.index: self._shard_job(s, total) for s in pieces}
+        widest = max(pieces, key=lambda s: s.cpus)
+        try:
+            views, ts = cli._views(self.cfg, fresh, cli._job_needs(jobs[widest.index]).secrets, True)
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as e:
+            return "here", f"couldn't check the workers ({e})", False
+        placed: list[Shard] = []
+        d = None
+        with lanes.lock():
+            share = fairshare.share_now(self.id, views, cli._job_needs(jobs[widest.index]), ts, self._pending(ts))
+            if first:
+                self.share_shards = share
+                target = min(len(pieces), share)
+            else:
+                target = min(len(pieces), min(share, self.share_shards or share) - self._holding())
+            for s in pieces[:max(0, target)]:
+                lid = f"{lanes.new_id()}-{'serial' if s.serial else s.index + 1}"
+                needs = cli._job_needs(jobs[s.index])
+                d = place_job(needs, views, self._pending(ts), self.cfg.local_below_min, lanes.cpus_by_host())
+                cli._log_placement(needs, jobs[s.index], d)
+                if d.host in (None, "local"):
+                    break
+                lanes.reserve(jobs[s.index], d.host, d.reason, lid)
+                s.lane, s.host, s.reason, s.state, s.placed_ts = lid, d.host, d.reason, "reserved", time.time()
+                placed.append(s)
+            if first and len(placed) < target:
+                for s in placed:
+                    lanes._path(s.lane).unlink(missing_ok=True)  # the lock is ours; release() would take it again
+                    s.lane, s.host, s.reason, s.state = None, None, "", "planned"
+                placed = []
+            elif placed:
+                fairshare.write(self.id, "placed", locked=True)
+                self.state = "placed"
+        if placed:
+            return "ok", len(placed), False
+        if d is None:
+            return "wait", "this run holds its share", False
+        how, why = outcome(d) if d.host is None else ("here", d.reason)
+        return how, why, "stale_probe" in d.rejected_kinds.values()
+
+    def _start_held(self, fresh: bool = False, block: bool = False) -> None:
+        """Start held shards in lanes the run's share has room for: once a try (`block`: waiting as placing
+        does, when nothing of the run is running), on the workers, or here when no worker can take them."""
+        held = [s for s in self.shards if s.state == "held"]
+        if not held:
+            return
+        res = (self._until_room(lambda f: self._try_place(held, f)) if block else self._try_place(held, fresh))
+        if res[0] == "ok":
+            self.start([s for s in held if s.state == "reserved"])
+        elif res[0] == "here":
+            if self.state == "waiting":
+                self.set_state("placed")  # it takes nothing more from the fleet
+            self.note(f"{len(held)} held shard(s) run here: {res[1]}")
+            total = len([s for s in self.shards if not s.serial])
+            for s in held:
+                s.host, s.reason = "local", res[1]
+                self._start_here(s, total, os.cpu_count() or 1)
+
+    def run_local(self) -> None:
+        """Split the suite across local processes, no more than this Mac's (or the lane's) threads divided by --cpus."""
+        budget = int(os.environ.get("FLEET_CPUS") or 0) or os.cpu_count() or 1
+        k = max(1, min(self.wanted, budget // self.cpus))
+        if self.serial_ids and k > 1:
+            k -= 1  # the serial shard is one more process
+        self._pack(k)
+        total = len([s for s in self.shards if not s.serial])
+        for s in self.shards:
+            s.host, s.reason = "local", self.fallback or ""
+            self._start_here(s, total, budget)
+
+    def start(self, shards: list[Shard] | None = None) -> None:
+        """Hand off the reserved shards (`shards`, else every one) to their workers; those whose hand-off fails
+        run here."""
+        self._snapshot()
+        shards = self.shards if shards is None else shards
+        by_host: dict[str, list[Shard]] = {}
+        for s in shards:
             if s.host and s.host != "local":
                 by_host.setdefault(s.host, []).append(s)
         total = len([s for s in self.shards if not s.serial])
@@ -873,19 +1025,19 @@ class Run:
         remote.parallel(go, firsts)
         remote.parallel(go, [s for v in by_host.values() for s in v if s not in firsts])
         lanes.ensure_watcher()
-        local = [s for s in self.shards if s.host == "local" and s.state not in ("dispatch_error",)]
+        local = [s for s in shards if s.host == "local" and s.state == "reserved"]
         for s in local:
             self.note(f"shard {s.index + 1} runs here: {s.reason}")
-            self._start_here(s, total)
-        hosts = sorted({s.host for s in self.shards if s.state == "running" and s.host != "local"})
+            self._start_here(s, total, os.cpu_count() or 1)
+        hosts = sorted({s.host for s in shards if s.state == "running" and s.host != "local"})
         if hosts:
-            n = len([s for s in self.shards if s.state == "running" and s.host != "local"])
+            n = len([s for s in shards if s.state == "running" and s.host != "local"])
             self.info(f"{n} shard(s) on {', '.join(hosts)}; predicted {self.predicted:.1f}s; run {self.id}")
 
-    def _start_here(self, s: Shard, total: int) -> None:
+    def _start_here(self, s: Shard, total: int, budget: int) -> None:
         job = self._shard_job(s, total)
         out = self.dir / f"shard-{s.index + 1}"
-        cpus = min(s.cpus, os.cpu_count() or s.cpus)
+        cpus = max(1, min(s.cpus, budget))
         (out / "payload" / "files").mkdir(parents=True, exist_ok=True)  # where the script looks, as in a lane
         shutil.copyfile(job["files"][IDS_FILE], out / "payload" / "files" / IDS_FILE)
         s.proc = run_here(self.repo, job["script"], out, {"FLEET_CPUS": str(cpus)})
@@ -905,10 +1057,14 @@ class Run:
 
     def follow(self) -> None:
         delay = min(wait.FIRST_POLL, self.args.interval)
+        tried = time.time()
         while True:
             active = [s for s in self.shards if s.state == "running"]
             if not active:
-                return
+                if not any(s.state == "held" for s in self.shards):
+                    return
+                self._start_held(block=True)  # nothing of the run is running: wait for room as placing does
+                continue
             by_host: dict[str, list[Shard]] = {}
             for s in active:
                 if s.host == "local":
@@ -940,6 +1096,9 @@ class Run:
                     ended.append((s, lease, state))
             remote.parallel(lambda t: self._finish_remote(*t), ended)
             self._check_stale()
+            if any(s.state == "held" for s in self.shards) and (ended or time.time() - tried >= REPROBE_S):
+                tried = time.time()
+                self._start_held()  # a lane of the run's own came free, or another may have
             if self.deadline and time.time() >= self.deadline and any(s.state == "running" for s in self.shards):
                 raise TestRunError(f"--timeout {self.args.timeout} passed", wait.TIMEOUT, "timeout")
             time.sleep(delay)
@@ -964,6 +1123,10 @@ class Run:
             shutil.copyfile(lease["log"], out / "log")
         self._read_outputs(s, out)
         s.state = state
+        try:
+            s.ended_ts = float(lease.get("ended_at") or time.time())
+        except (TypeError, ValueError):
+            s.ended_ts = time.time()
         if state in ("done", "failed"):
             self._clean(s.lane)
 
@@ -1055,8 +1218,14 @@ class Run:
             "guessed_durations": self.guessed, "shards": shards, "failures": failures,
             "not_run": not_run[:200], "junit": str(junit), "dir": str(self.dir),
         }
-        if self.fallback:
-            out["fallback"] = self.fallback
+        here = [s for s in self.shards if s.host == "local"]
+        remote_ = [s for s in self.shards if s.host and s.host != "local"]
+        out["where"] = "workers and here" if here and remote_ else "here" if here else "workers"
+        out["waited_s"] = round(self.waited_s, 1)
+        out["share_shards"] = self.share_shards
+        fallback = self.fallback or (here[0].reason if here else None)
+        if fallback and (here or self.local):
+            out["fallback"] = fallback
         (self.dir / "summary.json").write_text(json.dumps(out, indent=2) + "\n")
         _save_last(self.name, {
             "run": self.id, "rel": self.rel, "runner": self.runner, "options": self.options,
@@ -1125,7 +1294,11 @@ def render(res: dict, lines: int = SUMMARY_LINES) -> str:
     how = res.get("collection")
     if how:
         head += " · " + {"cached": "collection cached", "collected": f"collected in {res.get('collect_s') or 0:.1f}s",
-                         "none": "no collection" + (" (whole suite here)" if res.get("fallback") else "")}[how]
+                         "none": "no collection"}[how]
+    why = res.get("fallback") or "no reason recorded"
+    where = {"workers": "on the workers", "here": f"here: {why}", "workers and here": f"on the workers and here: {why}"}
+    if res.get("where") in where:
+        head += " · " + where[res["where"]]
     out = [head]
     budget = max(0, lines)
     shown = 0
@@ -1160,27 +1333,48 @@ def render(res: dict, lines: int = SUMMARY_LINES) -> str:
 # ---------- entry point ----------
 
 def main(args: argparse.Namespace) -> int:
-    def finish(res: dict | None, code: int, state: str | None, why: str) -> int:
-        if state in wait.FLEET_FAILURES:
-            first = str(why).strip().splitlines()[0] if str(why).strip() else state
-            print(f"fleet: FLEET-ERROR {code} {state}: {first}", file=sys.stderr, flush=True)
-        if args.json:
-            out.emit_json({**(res or {}), "exit": code, **({"fleet_error": state} if state in wait.FLEET_FAILURES
-                                                            else {}), **({"error": why} if why else {})})
-        elif res is not None:
-            print(render(res, args.summary_lines))
-        return code
-
+    """Run the suite; the run's record under test-runs/active/ is there from the start to the end of this call."""
     try:
         run = Run(args)
     except (ValueError, lanes.LaneError, OSError) as e:
-        return finish(None, wait.DISPATCH_ERROR, "dispatch_error", str(e))
+        return _finish(args, None, wait.DISPATCH_ERROR, "dispatch_error", str(e))
+    old_term = None
+    try:
+        old_term = signal.signal(signal.SIGTERM, signal.default_int_handler)  # a cancelled wait leaves nothing behind
+    except ValueError:
+        pass  # not the main thread (in-process callers)
+    fairshare.write(run.id, "placing")
+    try:
+        return _run(run, args)
+    finally:
+        fairshare.remove(run.id)
+        if old_term is not None:
+            signal.signal(signal.SIGTERM, old_term)
+
+
+def _finish(args: argparse.Namespace, res: dict | None, code: int, state: str | None, why: str) -> int:
+    if state in wait.FLEET_FAILURES:
+        first = str(why).strip().splitlines()[0] if str(why).strip() else state
+        print(f"fleet: FLEET-ERROR {code} {state}: {first}", file=sys.stderr, flush=True)
+    if args.json:
+        out.emit_json({**(res or {}), "exit": code, **({"fleet_error": state} if state in wait.FLEET_FAILURES
+                                                        else {}), **({"error": why} if why else {})})
+    elif res is not None:
+        print(render(res, args.summary_lines))
+    return code
+
+
+def _run(run: Run, args: argparse.Namespace) -> int:
+    def finish(res: dict | None, code: int, state: str | None, why: str) -> int:
+        return _finish(args, res, code, state, why)
+
     note = run.note
     try:
-        if os.environ.get("FLEET_LANE"):
-            run.fallback = "this is a lane; lanes don't start lanes"
-            data = None
-        elif args.rerun_failed:
+        if getattr(args, "here", False):
+            run.go_local("asked to with --here")
+        elif os.environ.get("FLEET_LANE"):
+            run.go_local("this is a lane; lanes don't start lanes")
+        if args.rerun_failed:
             last = load_last(run.name)
             if not last or not last.get("failed"):
                 print(f"fleet test: the last run of {run.name} had no failures to rerun"
@@ -1197,31 +1391,30 @@ def main(args: argparse.Namespace) -> int:
             data = run.collect()
             options = None
         if data is None:
-            note(f"{run.fallback}; running the whole suite here instead")
             run.whole_here()
         else:
             if options is None:
                 options = strip_positionals(run.pyargs, data.get("args") or [])
             items = [[to_repo(run.rel, typed), nodeid, bool(serial)] for typed, nodeid, serial in data["items"]]
             run.plan(items, bool(data.get("xdist")), options)
-            if run.place() == 0 and not any(s.host == "local" for s in run.shards):
-                note(f"{run.fallback or 'no worker fits'}; running the whole suite here instead")
-                for s in run.shards:
-                    if s.lane:
-                        lanes.release(s.lane)
-                run.whole_here()
+            if not run.local:
+                run.place()
+            if run.local:
+                run.run_local()
             else:
                 run.start()
-                run.follow()
+            run.follow()
     except StaleCollection as e:
         run.stop_all()
         note(f"{e}; the cached collection is dropped. Collecting afresh and running once more")
         args.recollect = True
+        args.carried_waited_s = run.waited_s
+        fairshare.remove(run.id)  # the retry is a new run: it must not count beside this one
         return main(args)
     except TestRunError as e:
         if e.state == "timeout":
             run.stop_all()
-        res = run.results() if run.shards else None
+        res = run.results() if any(s.state != "planned" for s in run.shards) else None  # planned only: nothing ran
         if e.state is None and e.code != 130:
             print(f"fleet test: {e}", file=sys.stderr)
         return finish(res, e.code, e.state, str(e))

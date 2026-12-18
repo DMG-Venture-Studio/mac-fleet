@@ -1,5 +1,0 @@
-# exec-fallback-when-workers-full
-
-When every worker is reachable but full, `fleet exec` runs the command on the main Mac today, unless the caller passes `--remote-only`, which makes it give up instead. `fleet test` will wait for a lane in that case once fair-test-placement ships, but `fleet exec` has no such rule. It matters because a session that counts on the workers can swamp the main Mac: after both workers restarted, lanes from before the restart made them look full, and `fleet exec` ran its work on the main Mac until it reached a load of 180. The requester says running on the main Mac is the worst outcome for them and now passes `--remote-only` every time.
-
-Recommendation: when at least one worker is reachable but full, `fleet exec` waits for a lane, printing a waiting line, up to a time limit, as `fleet test` will; it runs here only when no worker is reachable at all or a flag asks for it. With no worker reachable the work still runs here, so the fleet stays optional (see `project-scope`).

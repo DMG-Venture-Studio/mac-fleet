@@ -271,11 +271,13 @@ def test_fleet_test_collects_here_and_reports_collection_errors(suite, capsys):
 
 
 def test_fleet_test_runs_here_when_no_worker_fits(suite, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "_decide", lambda *a, **k: Decision(None, "no host fits", [], {"w1": "on battery"}))
+    monkeypatch.setattr(cli, "_decide", lambda *a, **k: Decision(None, "no host fits", [], {"w1": "on battery"},
+                                                                       {"w1": "misfit"}))
     rc, out, err = _test(capsys, "--", "-m", "not serial", "tests/test_math.py")
     assert rc == 1
-    assert err.strip().splitlines()[-1] == "fleet: no worker fits (w1: on battery); running the whole suite here instead"
-    assert out.startswith("fleet test: 1 failed, 6 passed, 1 skipped") and "1 shard on local" in out
+    assert err.strip().splitlines()[0] == "fleet: running here: no worker fits (w1: on battery)"
+    assert out.startswith("fleet test: 1 failed, 6 passed, 1 skipped")
+    assert out.splitlines()[0].endswith("· here: no worker fits (w1: on battery)")
     assert lanes.all_leases() == []
 
 
@@ -293,10 +295,13 @@ def test_fleet_test_script_reads_ids_from_a_file():
 
 @needs_tmux
 def test_fleet_test_timeout_stops_the_shards(suite, capsys):
-    (suite / "pkg" / "tests" / "test_wait.py").write_text("import time\n\ndef test_long():\n    time.sleep(60)\n")
-    rc, out, err = _test(capsys, "--timeout", "3s", "--shards", "1", "--", "tests/test_wait.py")
+    # `--timeout` counts collection too. Collecting this one file took about 0.4 s here, unloaded; the budget
+    # is 30 s (at least four times a collection under load), so only the sleeping test can overrun it.
+    (suite / "pkg" / "tests" / "test_wait.py").write_text("import time\n\ndef test_long():\n    time.sleep(300)\n")
+    rc, out, err = _test(capsys, "--timeout", "30s", "--shards", "1", "--", "tests/test_wait.py")
     assert rc == wait.TIMEOUT
-    assert "fleet: FLEET-ERROR 124 timeout: --timeout 3s passed" in err
+    assert "collection timed out" not in err
+    assert "fleet: FLEET-ERROR 124 timeout: --timeout 30s passed" in err
     leases = [x for x in lanes.all_leases() if x["id"].endswith("-1")]
     assert leases and all(x.get("outcome") == "stopped" for x in leases)
 
@@ -385,7 +390,7 @@ def test_fleet_test_with_docker_runs_here_when_no_worker_has_it(suite, monkeypat
     views = [view(n, lanes_running=0, lanes_capacity=2, cpus=8, docker=False) for n in ("w1", "w2")]
     monkeypatch.setattr(probe, "cached", lambda cfg, *a: views)
     rc, out, err = _test(capsys, "--docker", "--collect-local", "--", "-m", "not serial", "tests/test_math.py")
-    assert rc == 1 and "isn't running" in err and "running the whole suite here instead" in err
+    assert rc == 1 and "fleet: running here: no worker fits" in err and "isn't running" in err
     assert out.startswith("fleet test: 1 failed, 6 passed, 1 skipped") and lanes.all_leases() == []
 
 
@@ -500,7 +505,7 @@ def test_a_second_run_uses_the_cached_collection(suite, capsys):
     rc, third, _ = _run(capsys, "--recollect")
     assert third["collection"] == "collected" and third["counts"] == first["counts"]
     rc, out, err = _test(capsys, "--collect-local", "--shards", "1", "--", "-m", "not serial", "tests")
-    assert out.splitlines()[0].endswith("collection cached")
+    assert out.splitlines()[0].endswith("collection cached · on the workers")
 
 
 @needs_tmux
@@ -661,4 +666,4 @@ def test_the_summary_names_the_collection():
     line = lambda **kw: testrun.render({**base, **kw}).splitlines()[0]  # noqa: E731
     assert line(collection="cached").endswith("collection cached")
     assert line(collection="collected", collect_s=2.34).endswith("collected in 2.3s")
-    assert line(collection="none", fallback="no workers").endswith("no collection (whole suite here)")
+    assert line(collection="none", fallback="no workers").endswith("no collection")

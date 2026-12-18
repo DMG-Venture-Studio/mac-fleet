@@ -9,5 +9,5 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq tmux shellcheck
-      - run: shellcheck bootstrap.sh fleet worker/lane tests/proof_detach.sh tests/proof_collect_cache.sh plugin/bin/fleet plugin/hooks/*.sh plugin/skills/*/scripts/*.sh
+      - run: shellcheck bootstrap.sh fleet worker/lane tests/proof_detach.sh tests/proof_collect_cache.sh tests/proof_fair_placement.sh plugin/bin/fleet plugin/hooks/*.sh plugin/skills/*/scripts/*.sh
       - run: uv run --group dev pytest -q

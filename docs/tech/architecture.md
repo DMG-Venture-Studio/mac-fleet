@@ -22,7 +22,7 @@ changes; the history is in `docs/decisions/`. Never holds status or plans.
 
 **Python through uv, pinned by `uv.lock`.** Every command runs as `uv run`; nothing is installed globally.
 
-**The suite runs on the fleet.** `./fleet test -q -- tests` splits it across every free worker lane; with no worker it runs here. Continuous integration runs the same suite on Linux with shellcheck.
+**The suite runs on the fleet.** `./fleet test -q -- tests` splits it across the free worker lanes, waits (up to `--wait-max`, then exit 120) when every reachable worker is busy, and runs here, split across local processes, only when no worker is reachable, every one is a misfit, or `--here` is given. Runs started together share the workers max-min, each keeping a record under `<state>/test-runs/active/`; a run here is never counted. Placement says why a worker was rejected as one of `unreachable`, `capacity`, `misfit` or `stale_probe`, and the waiting logic reads that kind, never the text. Continuous integration runs the same suite on Linux with shellcheck.
 
 **Generated files are never hand-edited.** `uv.lock`, from `pyproject.toml` by `uv lock`; committed so every machine resolves the same versions. Each generated path and the command
 that regenerates it are listed in `.claude/serial-build.json`; a hook refuses a hand edit to one

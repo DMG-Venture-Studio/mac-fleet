@@ -305,9 +305,7 @@ def _views(cfg: config.Config, fresh: bool, secrets: list[str] | None = None, fa
     return views, ts
 
 
-def _decide(cfg: config.Config, job: dict, fresh: bool, reserve: str | None = None, fast: bool = False):
-    """Place the job. With `reserve` (a lane id), a chosen worker is held for it before this returns:
-    placement and the reservation happen under one lock, so parallel execs see each other."""
+def _job_needs(job: dict) -> Needs:
     needs = Needs.from_dict(job.get("needs"))
     needs.scoped_secrets = lanes.scoped(job)
     if needs.repo is None:
@@ -315,14 +313,25 @@ def _decide(cfg: config.Config, job: dict, fresh: bool, reserve: str | None = No
             needs.repo = lanes.repo_info(job.get("repo"))[1]
         except lanes.LaneError:
             pass
+    return needs
+
+
+def _decide(cfg: config.Config, job: dict, fresh: bool, reserve: str | None = None, fast: bool = False):
+    """Place the job. With `reserve` (a lane id), a chosen worker is held for it before this returns:
+    placement and the reservation happen under one lock, so parallel execs see each other."""
+    needs = _job_needs(job)
     views, ts = _views(cfg, fresh, needs.secrets, fast)
     with lanes.lock():
         d = place(needs, views, lanes.pending_by_host(ts), cfg.local_below_min, lanes.cpus_by_host())
         if reserve and d.host not in (None, "local"):
             lanes.reserve(job, d.host, d.reason, reserve)
+    _log_placement(needs, job, d)
+    return d
+
+
+def _log_placement(needs: Needs, job: dict, d) -> None:
     logs.placement({"source": "place", "repo": needs.repo, "title": job.get("title") or job["command"][:60],
                     "host": d.host, "reason": d.reason, "rejected": d.rejected})
-    return d
 
 
 def _job_from_args(args: argparse.Namespace) -> dict:
@@ -393,7 +402,7 @@ def _why_nothing(d) -> str:
     """One short reason no worker took the job, for the fallback line."""
     if not d.rejected:
         return "no workers set up" if not d.ranked else d.reason
-    if all(r.startswith("unreachable") for r in d.rejected.values()):
+    if all(d.rejected_kinds.get(h) == "unreachable" for h in d.rejected):
         return "no worker reachable"
     return "no worker fits (" + "; ".join(f"{h}: {r}" for h, r in list(d.rejected.items())[:3]) + ")"
 
@@ -1182,7 +1191,8 @@ EXIT_CODES: dict[str, str] = {
     "wait": "the job's own status (the first non-zero one when waiting for several); 125 FLEET-ERROR when no handle is "
             "known; 121, 122, 124 as for exec. " + "Each ended job also prints `fleet: <handle> <state> rc=<n>`.",
     "test": "0 all passed, 1 test failures, pytest's own 2-5 when a shard's pytest couldn't run; "
-            "121, 122, 124, 125 with a `fleet: FLEET-ERROR` line; 130 Ctrl-C.",
+            "120 no lane came free within --wait-max (nothing ran here), 121, 122, 124, 125 with a "
+            "`fleet: FLEET-ERROR` line; 130 Ctrl-C.",
     "place": "0 placed, 2 nothing fits.",
     "preflight": "0 some worker can take a job, 1 none can, 2 not set up (or this Mac is a worker).",
     "doctor": "0 no errors (warnings are fine), 1 at least one error.",
@@ -1505,6 +1515,11 @@ def main(argv: list[str] | None = None) -> int:
                     help=f"CPU threads per shard, pytest -n $FLEET_CPUS with xdist (default {DEFAULT_EXEC_CPUS} "
                     "with pytest-xdist, else 1)")
     te.add_argument("--timeout", metavar="DURATION", help="give up after e.g. 90s, 30m, 2h: stop the shards, exit 124")
+    te.add_argument("--wait-max", default="30m", metavar="DURATION",
+                    help="when every worker is busy, wait up to this long for a lane (default 30m; 0 = don't wait), "
+                    "then exit 120 with nothing run here")
+    te.add_argument("--here", action="store_true",
+                    help="run the suite on this Mac, split across local processes, without asking the workers")
     te.add_argument("--rerun-failed", action="store_true", help="run only what failed in this repo's last run")
     te.add_argument("--summary-lines", type=int, default=20, metavar="K",
                     help="at most this many lines of failures in the summary (default 20)")

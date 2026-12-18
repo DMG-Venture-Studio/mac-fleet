@@ -16,7 +16,9 @@ os.environ["FLEET_STATE"] = tempfile.mkdtemp(prefix="fleet-state-")
 # lanes share the real lanes' id format and stopping one by name could kill a real lane.
 os.environ.pop("TMUX", None)
 os.environ.pop("TMUX_PANE", None)
-os.environ["TMUX_TMPDIR"] = tempfile.mkdtemp(prefix="fleet-tmux-")
+# Under /tmp, not TMPDIR: tmux's socket path must fit macOS's 104-byte limit, and a nested TMPDIR (a proof
+# runner's own temp folder) pushed it to 119 so no tmux test could start.
+os.environ["TMUX_TMPDIR"] = tempfile.mkdtemp(prefix="fleet-tmux-", dir="/tmp" if os.access("/tmp", os.W_OK) else None)
 _xdg = tempfile.mkdtemp(prefix="fleet-xdg-")
 os.environ["XDG_CONFIG_HOME"] = os.path.join(_xdg, "config")
 os.environ["XDG_DATA_HOME"] = os.path.join(_xdg, "data")

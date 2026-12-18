@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from fleet_lib import config, preflight, status
+from timing import within
 
 ROOT = Path(__file__).resolve().parent.parent
 HOOK = ROOT / "plugin" / "hooks" / "session-start.sh"
@@ -152,9 +153,7 @@ def test_status_never_contacts_workers(home, monkeypatch):
     def boom(*a, **k):
         raise AssertionError("status must not run anything")
     monkeypatch.setattr(subprocess, "run", boom)
-    started = time.monotonic()
     status.summary()
-    assert time.monotonic() - started < 0.5
 
 
 # ---------- background refresh ----------
@@ -165,9 +164,8 @@ def test_refresh_starts_once_detached_and_respects_the_lock(home, monkeypatch, t
     monkeypatch.setenv("FLEET_STATUS_REFRESH", "1")
     monkeypatch.setenv("FLEET_STATUS_REFRESH_CMD", f"sleep 1; touch {marker}")
     s = status.summary()
-    started = time.monotonic()
     assert status.maybe_refresh(s) is True
-    assert time.monotonic() - started < 0.5  # doesn't wait for the probe
+    assert not marker.exists()  # started the probe without waiting for it
     assert status.maybe_refresh(s) is False  # cooldown
     lock = home / "state" / status.REFRESH_LOCK
     old = time.time() - 3600
@@ -202,12 +200,18 @@ def _env(home: Path, **extra) -> dict:
     return env
 
 
+def _children_cpu() -> float:
+    import resource
+    r = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return r.ru_utime + r.ru_stime
+
+
 def test_cli_brief_json_and_fast(home):
     write_state(home / "state", [up("a"), up("b")])
-    started = time.monotonic()
+    cpu = _children_cpu()
     res = subprocess.run([sys.executable, "-m", "fleet_lib", "status", "--brief", "--json"], capture_output=True,
                          text=True, env=_env(home), cwd=ROOT)
-    assert time.monotonic() - started < 1.0
+    assert _children_cpu() - cpu < 1.5  # CPU time, not wall time: it holds on a loaded worker too
     assert res.returncode == 0 and res.stderr == ""
     assert json.loads(res.stdout)["state"] == "ready"
     res = subprocess.run([sys.executable, "-m", "fleet_lib", "status", "--brief"], capture_output=True, text=True,
@@ -242,13 +246,19 @@ def run_hook(home: Path, fleet: Path, **extra):
     return res, time.monotonic() - started
 
 
+# A loaded worker can take seconds to start Python; these tests check what the hook prints, so its
+# cut-off is set well out of the way. The cut-off itself is checked with a fake slow `fleet`.
+REAL_FLEET_LIMIT = "60"
+SLOW_LIMIT = 1.0  # the cut-off the fake-slow-fleet tests set
+DEFAULT_LIMIT = 1.5  # the cut-off the script promises when FLEET_HOOK_TIMEOUT is unset
+
+
 def test_hook_ready_injects_a_short_block_quickly(home, tmp_path):
     write_state(home / "state", [up("a"), up("b")])
-    res, secs = run_hook(home, _real_fleet(tmp_path))
+    res, _ = run_hook(home, _real_fleet(tmp_path), FLEET_HOOK_TIMEOUT=REAL_FLEET_LIMIT)  # not the cut-off's test
     assert res.returncode == 0 and res.stderr == ""
     lines = res.stdout.strip().splitlines()
     assert 2 <= len(lines) <= 6 and lines[0].startswith("fleet ready")
-    assert secs < 1.5
 
 
 @pytest.mark.parametrize("case", ["not_set_up", "offline", "worker_name", "worker_lane_runner", "opt_out", "in_lane"])
@@ -267,18 +277,25 @@ def test_hook_says_at_most_one_line_otherwise(home, tmp_path, case):
         extra["FLEET_HOOK"] = "0"
     if case == "in_lane":
         extra["FLEET_LANE"] = "1216-aaaa"
-    res, secs = run_hook(home, _real_fleet(tmp_path), **extra)
+    res, _ = run_hook(home, _real_fleet(tmp_path), FLEET_HOOK_TIMEOUT=REAL_FLEET_LIMIT, **extra)
     assert res.returncode == 0 and res.stderr == ""
     assert len(res.stdout.strip().splitlines()) == (1 if case == "offline" else 0)
-    assert secs < 1.5
 
 
+# The cut-off the script promises when nothing overrides it (plugin/README.md: "cut off at 1.5 s"), and
+# the one the fake-slow-fleet tests set. Each is checked against a `fleet` slower than both allow.
+CUT_OFFS = {"the default": (None, DEFAULT_LIMIT), "an override": (str(SLOW_LIMIT), SLOW_LIMIT)}
+
+
+@pytest.mark.parametrize("cut_off", CUT_OFFS)
 @pytest.mark.parametrize("body", ["sleep 10; echo late", "echo boom >&2; exit 3", "echo partial; kill -9 $$",
                                   "(sleep 10; echo orphan) & echo hi; exit 7"])
-def test_hook_never_fails_never_hangs_never_prints_errors(home, tmp_path, body):
-    res, secs = run_hook(home, _fake_fleet(tmp_path, body))
+def test_hook_never_fails_never_hangs_never_prints_errors(home, tmp_path, body, cut_off):
+    env, limit = CUT_OFFS[cut_off]
+    extra = {"FLEET_HOOK_REFRESH": "0"} if env is None else {"FLEET_HOOK_TIMEOUT": env, "FLEET_HOOK_REFRESH": "0"}
+    res, secs = run_hook(home, _fake_fleet(tmp_path, body), **extra)
     assert res.returncode == 0 and res.stderr == "" and res.stdout == ""
-    assert secs < 2.5
+    within(secs, limit, f"the hook's cut-off ({cut_off})")
 
 
 def test_hook_missing_fleet_is_silent(home, tmp_path):
@@ -364,32 +381,72 @@ def test_hook_runs_on_resume_too():
     assert set(hooks["hooks"]["SessionStart"][0]["matcher"].split("|")) >= {"startup", "resume", "clear", "compact"}
 
 
-def _wait_for(pred, secs=6.0):
+def _wait_for(pred, secs=30.0):
     end = time.monotonic() + secs
     while time.monotonic() < end and not pred():
         time.sleep(0.1)
     return pred()
 
 
+def _recording_fleet(tmp_path: Path, calls: Path, release: Path) -> Path:
+    """A slow `fleet` that notes each call in `calls` as `hook` (the script's own call, which writes to a
+    file) or `warm-up` (the background one, which writes to /dev/null), then holds until `release` exists.
+    On a loaded worker the script's own call may be cut off before its first line runs, so a test counts
+    only the warm-ups, and the warm-up lasts until the test lets it go, not for a guessed time."""
+    return _fake_fleet(tmp_path, f'if [ -c /dev/stdout ]; then echo "warm-up $FLEET_STATUS_REFRESH" >> "{calls}"; '
+                                 f'else echo "hook $FLEET_STATUS_REFRESH" >> "{calls}"; fi; '
+                                 f'for _ in $(seq 1200); do [ -e "{release}" ] && break; sleep 0.05; done; '
+                                 'echo "fleet ready"')
+
+
+def _warm_ups(calls: Path) -> list[str]:
+    return [c for c in calls.read_text().splitlines() if c.startswith("warm-up")] if calls.exists() else []
+
+
 def test_slow_status_warms_up_in_the_background_once(home, tmp_path):
-    calls = tmp_path / "calls"
-    slow = _fake_fleet(tmp_path, f'echo "$*" >> "{calls}"; sleep 2.5; echo "fleet ready"')
+    calls, release = tmp_path / "calls", tmp_path / "release"
+    slow = _recording_fleet(tmp_path, calls, release)
     lock = home / "home" / ".cache" / "fleet" / "hook-warm.lock"
-    env = {"XDG_CACHE_HOME": str(home / "home" / ".cache")}
+    env = {"XDG_CACHE_HOME": str(home / "home" / ".cache"), "FLEET_HOOK_TIMEOUT": str(SLOW_LIMIT)}
     res, secs = run_hook(home, slow, **env)
-    assert (res.returncode, res.stdout, res.stderr) == (0, "", "") and secs < 2.2
-    assert _wait_for(lambda: calls.exists() and len(calls.read_text().splitlines()) == 2)
-    assert lock.is_dir()  # the warm-up holds it while it runs
-    run_hook(home, slow, **env)  # a second slow session while it runs: no second warm-up
+    assert (res.returncode, res.stdout, res.stderr) == (0, "", "")
+    within(secs, SLOW_LIMIT, "the hook's cut-off")
+    assert lock.is_dir()  # taken before the script returns, held while the warm-up runs
+    assert _wait_for(lambda: len(_warm_ups(calls)) == 1)
+    res, _ = run_hook(home, slow, **env)  # a second slow session while it runs: no second warm-up
+    assert (res.returncode, res.stdout, res.stderr) == (0, "", "")
+    assert lock.is_dir()
+    release.touch()
     assert _wait_for(lambda: not lock.exists())
-    assert len(calls.read_text().splitlines()) == 3  # two hook runs + one warm-up
+    assert len(_warm_ups(calls)) == 1
 
 
 def test_hook_refresh_off_starts_nothing(home, tmp_path):
-    calls = tmp_path / "calls"
-    slow = _fake_fleet(tmp_path, f'echo "$FLEET_STATUS_REFRESH" >> "{calls}"; sleep 2.5')
-    res, _ = run_hook(home, slow, FLEET_HOOK_REFRESH="0", XDG_CACHE_HOME=str(home / "home" / ".cache"))
-    assert res.returncode == 0 and res.stdout == ""
-    time.sleep(1.5)
-    assert calls.read_text().splitlines() == ["0"]
+    calls, release = tmp_path / "calls", tmp_path / "release"
+    slow = _recording_fleet(tmp_path, calls, release)
+    env = {"FLEET_HOOK_REFRESH": "0", "XDG_CACHE_HOME": str(home / "home" / ".cache")}
+    res, _ = run_hook(home, slow, FLEET_HOOK_TIMEOUT=str(SLOW_LIMIT), **env)
+    assert (res.returncode, res.stdout, res.stderr) == (0, "", "")
+    release.touch()
     assert not (home / "home" / ".cache" / "fleet" / "hook-warm.lock").exists()
+    assert _warm_ups(calls) == []
+    # and the script tells `fleet status` not to start its own background probe either
+    calls.unlink(missing_ok=True)
+    res, _ = run_hook(home, slow, FLEET_HOOK_TIMEOUT=REAL_FLEET_LIMIT, **env)
+    assert res.returncode == 0 and res.stdout.strip() == "fleet ready"
+    assert calls.read_text().splitlines() == ["hook 0"]
+
+
+# A loaded worker can take longer than the cut-off just to start the fake `fleet`. Every test that counts
+# the calls the script makes must hold whether the fake gets to its first line before the cut-off or not.
+COUNTING_TESTS = {"warm-up once": test_slow_status_warms_up_in_the_background_once,
+                  "refresh off": test_hook_refresh_off_starts_nothing}
+
+
+@pytest.mark.parametrize("start", [0.0, 2 * SLOW_LIMIT], ids=["starts at once", "starts after the cut-off"])
+@pytest.mark.parametrize("name", COUNTING_TESTS)
+def test_call_counting_hook_tests_hold_when_fleet_is_slow_to_start(home, tmp_path, monkeypatch, name, start):
+    import test_status
+    plain = test_status._fake_fleet
+    monkeypatch.setattr(test_status, "_fake_fleet", lambda path, body: plain(path, f"sleep {start}; " + body))
+    COUNTING_TESTS[name](home, tmp_path)
