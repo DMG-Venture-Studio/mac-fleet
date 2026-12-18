@@ -669,6 +669,39 @@ def apply_status(cfg: config.Config, host: str, leases: list[dict], status: str 
     return [events.emit(cfg, f"lane.{state}", cur, text) for cur, state, text in moved]
 
 
+def listed_for_probe(host: str) -> list[dict]:
+    """(id, created_ts) of the host's active leases that have a lane started: the ones a probe may judge.
+    Call under lock(), just before the probe's SSH call."""
+    return [{"id": x["id"], "created_ts": x.get("created_ts", 0)} for x in all_leases()
+            if x["host"] == host and x["state"] in ACTIVE and x["state"] != "reserved"]
+
+
+def reconcile_probe(cfg: config.Config, view: dict, listed: list[dict]) -> list[dict]:
+    """Mark lost the listed leases a fresh probe shows the worker no longer has: started before it booted, or
+    with no lane folder. An unreadable boot time keeps those only the boot time would have dropped."""
+    if not view.get("reachable") or not listed:
+        return []
+    boot, ts, driver_ts = view.get("boot_ts"), view.get("ts"), view.get("driver_ts")
+    ids = set(view.get("lane_ids") or [])
+    moved = []
+    with lock():
+        for item in listed:
+            try:
+                cur = get(item["id"])
+            except LaneError:
+                continue
+            if cur["state"] not in ACTIVE or cur["state"] == "reserved" or cur["host"] != view["name"]:
+                continue
+            why = None
+            if boot and ts and driver_ts is not None and item["created_ts"] + (ts - driver_ts) < boot - 2 - (view.get("rtt_s") or 0):
+                why = "worker rebooted"
+            elif view.get("lane_ids_ok", True) and item["id"] not in ids:
+                why = "lane missing on host"
+            if why:
+                moved.append((cur, _set_state(cur, "lost", why)))
+    return [events.emit(cfg, "lane.lost", cur, text) for cur, text in moved]
+
+
 def reconcile_one(cfg: config.Config, lane_id: str, status: str | None) -> list[dict]:
     """reconcile() for one lane, from a status line already fetched (wait.follow's combined poll)."""
     lease = get(lane_id)

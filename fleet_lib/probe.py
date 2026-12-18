@@ -29,10 +29,24 @@ if pmset -g ps 2>/dev/null | grep -q "Battery Power"; then echo on_ac=0; else ec
 S=$(pmset -g therm 2>/dev/null | awk -F'= ' '/CPU_Speed_Limit/ {print $2}'); echo "cpu_speed_limit=${S:-100}"
 set -- $(df -k / | tail -n 1); echo "disk_free_kb=$4"
 if [ -S "$HOME/.orbstack/run/docker.sock" ] || [ -S /var/run/docker.sock ]; then echo docker=1; else echo docker=0; fi
-if [ -x "$L" ]; then echo "lane_runner=1"; echo "lanes_running=$($L count)"; echo "repos=$($L repos)"
+B=$(sysctl -n kern.boottime 2>/dev/null </dev/null | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p'); [ -n "$B" ] || B=$(awk '/^btime/ {print $2}' /proc/stat 2>/dev/null </dev/null); echo "boot_ts=$B"
+D="$HOME/.fleet/lanes"; IDS=; OK=1; N=0
+if [ -d "$D" ]; then IDS=$(ls -1 "$D" 2>/dev/null </dev/null) || OK=0; fi
+TS=$(tmux list-sessions -F '#{session_name}' 2>/dev/null </dev/null); NOW=$(date +%s)
+for i in $IDS; do
+  st=$(sed -n 's/^state=//p' "$D/$i/status" 2>/dev/null </dev/null | head -n 1)
+  case "$st" in
+    running) printf '%s\n' "$TS" | grep -qx "lane-$i" && N=$((N + 1)) ;;
+    starting) if printf '%s\n' "$TS" | grep -qx "lane-$i"; then N=$((N + 1))
+      else c=$(sed -n 's/^created_epoch=//p' "$D/$i/status" 2>/dev/null </dev/null | head -n 1)
+        case "$c" in ''|*[!0-9]*) ;; *) [ $((NOW - c)) -lt 600 ] && N=$((N + 1)) ;; esac; fi ;;
+  esac
+done
+echo "lane_ids_ok=$OK"; echo "lane_ids=$(printf '%s' "$IDS" | tr '\n' ,)"; echo "lanes_running=$N"
+if [ -x "$L" ]; then echo "lane_runner=1"; echo "repos=$($L repos)"
   H=$( (shasum -a 256 "$L" 2>/dev/null || sha256sum "$L" 2>/dev/null) | cut -d' ' -f1); echo "lane_sha=$H"
   F=$("$L" features 2>/dev/null) || F=; echo "lane_features=$F"
-else echo lane_runner=0; echo lanes_running=0; echo repos=; fi
+else echo lane_runner=0; echo repos=; fi
 for t in __TOOLS__; do if command -v "$t" >/dev/null 2>&1; then echo "tool_$t=1"; else echo "tool_$t=0"; fi; done
 """
 
@@ -115,6 +129,9 @@ def parse_probe(text: str, tools: list[str], cfg: config.Config | None = None) -
         "docker": d.get("docker") == "1",
         "lane_runner": d.get("lane_runner") == "1",
         "lanes_running": int(_f(d.get("lanes_running"))),
+        "boot_ts": int(_f(d.get("boot_ts"))) or None,
+        "lane_ids": [i for i in (d.get("lane_ids") or "").split(",") if i],
+        "lane_ids_ok": d.get("lane_ids_ok", "1") == "1",
         "repos": [r for r in (d.get("repos") or "").split(",") if r],
         "lane_sha": d.get("lane_sha", ""),
         # None: an older probe that didn't ask; []: a runner from before `lane features`
@@ -182,11 +199,16 @@ def probe_host(name: str, cfg: config.Config, secrets: list[str] | None = None, 
     cap, role = _capacity(name)
     view.update(lanes_capacity=cap, role=role, provisioned=role is not None)
     script = PROBE_SCRIPT.replace("__TOOLS__", " ".join(cfg.tools) or "true") + secrets_script(cfg, secrets or [])
+    from . import lanes
+    with lanes.lock():
+        view["_listed"] = lanes.listed_for_probe(name)  # leases this probe may judge; a later one is never judged
+    driver_ts = time.time()
     try:
         res = remote.run_script(name, script, timeout=t["script"], connect_timeout=t["connect"])
         ok = res.returncode == 0
     except (subprocess.TimeoutExpired, OSError):
         ok, res = False, None
+    view.update(driver_ts=driver_ts, rtt_s=round(time.time() - driver_ts, 3))
     if not ok:
         err = (res.stderr.decode(errors="replace").strip().splitlines() or ["timeout"])[-1] if res else "timeout"
         view.update(reachable=False, error=err, ts=int(time.time()))
@@ -203,10 +225,14 @@ def probe_all(cfg: config.Config, names: list[str] | None = None, secrets: list[
     wanted = secret_names(cfg, secrets)
     views = remote.parallel(lambda n: probe_host(n, cfg, wanted, fast), names, workers=16)
     driver = local.probe_driver(cfg)
+    listed = {v["name"]: v.pop("_listed", []) for v in views}
     config.PROBE.parent.mkdir(parents=True, exist_ok=True)
     tmp = config.PROBE.with_name(f".probe.{os.getpid()}.tmp")  # parallel `fleet exec`s may probe at once
     tmp.write_text(json.dumps({"ts": int(time.time()), "hosts": views, "driver": driver}, indent=2) + "\n")
     tmp.replace(config.PROBE)
+    from . import lanes
+    for v in views:
+        lanes.reconcile_probe(cfg, v, listed.get(v["name"], []))
     logs.probe(views, driver, queue.waiting_by_repo())
     return views
 
