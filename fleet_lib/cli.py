@@ -1520,6 +1520,8 @@ def main(argv: list[str] | None = None) -> int:
                     "then exit 120 with nothing run here")
     te.add_argument("--here", action="store_true",
                     help="run the suite on this Mac, split across local processes, without asking the workers")
+    te.add_argument("--remote-only", action="store_true",
+                    help="never run it here: exit 120 when no worker is reachable or fits, 125 when the hand-off fails")
     te.add_argument("--rerun-failed", action="store_true", help="run only what failed in this repo's last run")
     te.add_argument("--summary-lines", type=int, default=20, metavar="K",
                     help="at most this many lines of failures in the summary (default 20)")

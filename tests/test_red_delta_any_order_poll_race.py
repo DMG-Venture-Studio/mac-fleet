@@ -11,6 +11,7 @@ so `--any` returns `rb`, the later finisher; the earlier one is never compared. 
 import time
 
 from fleet_lib import config, lanes, remote
+import reap
 from test_detach import _detach, _wait
 from test_offload import needs_tmux, worker  # noqa: F401  (fixture)
 
@@ -20,7 +21,7 @@ def test_wait_any_returns_a_job_that_ended_during_the_poll_of_another(worker, mo
     monkeypatch.chdir(worker)
     go_a, go_b = tmp_path / "go_a", tmp_path / "go_b"
     for h, go in (("ra", go_a), ("rb", go_b)):
-        cmd = f"while [ ! -e {go} ]; do sleep 0.02; done; echo {h}"
+        cmd = reap.hold(go, 0.02) + f"echo {h}"
         rc, out, err = _detach("--host", "w1", "--id", h, "--", cmd, capsys=capsys)
         assert (rc, out) == (0, f"{h}\n"), err
         assert lanes.get(h)["host"] == "w1", err  # on the worker, not run here

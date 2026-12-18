@@ -26,3 +26,9 @@ os.environ["XDG_CACHE_HOME"] = os.path.join(_xdg, "cache")
 os.environ.pop("FLEET_HOME", None)
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Every detached job a test started here is stopped when the suite ends, however the test ended."""
+    import reap
+    reap.reap()

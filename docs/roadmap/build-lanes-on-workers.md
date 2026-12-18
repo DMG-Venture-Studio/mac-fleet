@@ -1,0 +1,19 @@
+# build-lanes-on-workers
+
+Builds: a project can run its build lanes on the workers instead of on the main Mac. A build lane is a fresh clone of the project on a branch with a headless Claude session (`claude -p`) driving it through hours of work: today prove-land's lane script starts each one on the main Mac, so with 16 GB of memory it gets one or two lanes while the workers have more than 100 GB free. After this gate, one fleet command starts such a lane on a worker: fleet clones the repository at the given branch on the worker, gives the session the worker's Claude sign-in, the project's Claude Code plugins and the named secrets (a GitHub token to push), starts `claude -p` with the given prompt and options in that clone, and returns a handle at once. The lane keeps running when the session that started it ends. `fleet wait` and `fleet logs` read it by its handle, `fleet stop` ends it, its branch is pushed to the project's remote as it works, and nothing is brought back to the main Mac's checkout. A second command answers, in one line and in JSON, how many build lanes the fleet can host now, from each worker's measured free CPU threads and memory and the memory one build lane needs, so a project's lane script sizes itself by the fleet and not by the main Mac. Fleet knows nothing about serial-build or prove-land: the prompt, the branch and the plugins are the caller's; the lane script in prove-land is changed in prove-land, to call these two commands.
+
+Demo: An agent asks how many build lanes the fleet can host and gets a number above two with both workers up. It starts three build lanes of a small practice repository, each with a prompt that makes a commit and pushes it, then ends its own session; from a new session it lists the three handles, sees each running on a worker, waits for them, and finds the three branches pushed to the remote with the main Mac's checkout untouched. Break it: start more lanes than the count allowed; stop one in the middle and see its clone cleaned up and its branch left as last pushed; start one with both workers offline and see a fleet error, not a build lane on the main Mac.
+
+Depends on: driver-load-guard, lane-sizing-by-use.
+
+Decided: The fleet stays optional (see `project-scope`, the scope of the product): a caller with no worker reachable gets a fleet error and runs its lanes itself. Getting work onto idle workers comes before the rest of the stage (see `fleet-work-first`, Fili's priority on this finding). Secrets reach a worker on SSH stdin only, never on a command line (a floor of the project).
+
+Decide by proof: how much memory one build lane needs (proposal: 6 GB), measured as the peak memory of a prove-land lane on a worker through one whole gate; the criterion is that the count the fleet gives never puts a worker into swap.
+
+Open: none.
+
+QA: A test that starts a build lane on a fake worker: the clone is at the branch, the prompt and options reach `claude -p` (a stand-in), the named secrets arrive on stdin and appear in no command line or log, and the handle answers `fleet wait`, `fleet logs` and `fleet stop`. A test that the count is the sum over workers of what their free threads and memory allow, and zero with no worker reachable. A test that a build lane is never started on the main Mac. A test that a lane outlives the process that started it. The suite passes on the fleet.
+
+Tried to break: two callers starting the last free build lane at once; a branch that does not exist on the remote; a push rejected by the remote; a worker that loses power mid-lane (the lane reads lost, its branch is as last pushed); a prompt holding quotes, newlines and shell characters; a secret named that the worker does not hold; a worker whose Claude sign-in has expired.
+
+Acceptance: prove-land's lane script, changed to ask the fleet, runs its lanes on the workers and gets more than the main Mac's one or two: "Build lanes run on the fleet, not on this Mac."

@@ -21,6 +21,7 @@ import time
 import pytest
 
 from fleet_lib import detach
+import reap
 from test_detach import _detach, _wait, nowhere  # noqa: F401  (fixture)
 from test_offload import worker  # noqa: F401  (fixture)
 
@@ -40,7 +41,7 @@ def test_wait_any_returns_the_earlier_job_while_its_wrapper_is_still_exiting(now
     gos = {}
     for h in ("ea", "eb"):
         gos[h] = nowhere.parent / f"go-{h}"
-        rc, out, err = _detach("--id", h, "--", f"while [ ! -e {gos[h]} ]; do sleep 0.01; done; echo {h}",
+        rc, out, err = _detach("--id", h, "--", reap.hold(gos[h]) + f"echo {h}",
                                capsys=capsys)
         assert (rc, out) == (0, f"{h}\n"), err
         assert detach.record(h)["kind"] == "local", err
