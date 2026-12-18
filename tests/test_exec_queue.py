@@ -7,7 +7,7 @@ import pytest
 from fleet_lib import cli, config, lanes, remote
 from fleet_lib.place import Decision
 from test_exec_robust import provisioned  # noqa: F401  (fixture)
-from test_offload import worker  # noqa: F401  (fixture)
+from test_offload import needs_tmux, worker  # noqa: F401  (fixture)
 from timing import within
 
 @pytest.fixture(autouse=True)
@@ -182,3 +182,23 @@ def test_a_detached_wait_past_its_wait_max_ends_120_in_fleet_wait(provisioned, m
     rc = cli.main(["wait", "--interval", "0.1", h])
     import re
     assert rc == 120 and re.search(r"FLEET-ERROR 120 main_mac_busy: load [0-9.]+ on 8 cores is over 12\.0", capsys.readouterr().err)
+
+
+@needs_tmux
+def test_a_detached_wait_that_dispatches_ends_done_for_a_waiter_started_during_it(provisioned, monkeypatch, capsys):
+    monkeypatch.chdir(provisioned)
+    (config.HOSTS / "w1.json").write_text(json.dumps({"profile": {"lanes": 1, "role": "worker"}}))
+    assert _exec("--detach", "--host", "w1", "--id", "hold", "--", "sleep 600") == 0
+    capsys.readouterr()
+    rc = _exec("--detach", "--cpus", "1", "--wait-max", "60s", "--id", "queued", "--", "echo through")
+    out = capsys.readouterr().out.strip().splitlines()
+    assert rc == 0 and out[-1] == "queued"
+    try:
+        assert detach.record("queued")["kind"] == "waiting"
+        cli.main(["stop", "hold"])
+        rc = cli.main(["wait", "--interval", "0.2", "--timeout", "60", "queued"])
+        out, err = capsys.readouterr()
+        assert rc == 0 and out.endswith("through\n")
+    finally:
+        _kill("queued")
+        cli.main(["stop", "hold"])

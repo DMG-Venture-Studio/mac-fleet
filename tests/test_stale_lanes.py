@@ -138,11 +138,16 @@ def test_the_probe_counts_only_lanes_with_a_live_session(tmp_path):
     assert v["lane_ids_ok"] is True
 
 
-def test_the_probe_reads_the_boot_time_where_the_system_gives_it(tmp_path):
-    got = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True).stdout
-    if "sec =" not in got and not __import__("os").path.exists("/proc/stat"):
-        pytest.skip("this environment does not show the boot time")
-    assert _script(tmp_path)["boot_ts"] > 1_000_000_000
+@pytest.mark.real_boot_line
+def test_the_probe_reads_the_boot_time_from_sysctl_output(tmp_path):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "sysctl").write_text("#!/bin/sh\n[ \"$2\" = kern.boottime ] && echo '{ sec = 1700000000, usec = 5 } Tue Nov 14'\n")
+    (tmp_path / "bin" / "sysctl").chmod(0o755)
+    assert _script(tmp_path)["boot_ts"] == 1700000000
+
+
+def test_the_probe_script_in_tests_reports_the_fake_boot(tmp_path):
+    assert abs(_script(tmp_path)["boot_ts"] - (time.time() - 30 * 86400)) < 60
 
 
 def test_a_missing_lanes_folder_is_a_good_empty_listing(tmp_path):

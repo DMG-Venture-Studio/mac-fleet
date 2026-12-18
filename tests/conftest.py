@@ -42,6 +42,28 @@ def _no_real_machine_load(monkeypatch):
     monkeypatch.setattr(os, "getloadavg", real_load)
 
 
+FAKE_BOOT_AGE_S = 30 * 86400
+
+
+@pytest.fixture(autouse=True)
+def _no_real_boot_time(request, monkeypatch):
+    """A probe run on this machine (local transport) reports a boot a month ago, not the real one.
+
+    A test of the script's own boot line opts out with `@pytest.mark.real_boot_line` and fakes `sysctl`.
+    """
+    if request.node.get_closest_marker("real_boot_line"):
+        return
+    import re
+    import time
+
+    from fleet_lib import probe
+
+    line = re.search(r'^B=.*boot_ts=\$B"$', probe.PROBE_SCRIPT, re.M)
+    assert line, "the probe script's boot line moved: update this fixture"
+    fake = f'echo "boot_ts={int(time.time()) - FAKE_BOOT_AGE_S}"'
+    monkeypatch.setattr(probe, "PROBE_SCRIPT", probe.PROBE_SCRIPT.replace(line.group(0), fake))
+
+
 @pytest.fixture(autouse=True)
 def _no_wrapper_outlives_its_test():
     """A detached local job a test started must not outlive it: signal each wrapper, then fail naming any left."""
