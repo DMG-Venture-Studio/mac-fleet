@@ -30,3 +30,15 @@ Attempts that found nothing:
 - [T1] `--can-start` against config errors: read `load_unwritten` for a first run (no fleet.toml yet), checkout mode with no fleet.toml, and `FLEET_CONFIG`. In each case it reads and refuses the same file `config.load` does.
 - [T9] Old folder names: `remove_noindexed` is used at both places the detached job's checkout is removed. `cache_file` removes the old collect-cache folder. The only other folders named with `.noindex` are temporary folders, which delete themselves. Old `test-runs/<id>` folders stay, but no test-run folder is ever pruned under either name, so the fix made nothing worse.
 - [T10] Whole run falling back here: `go_local` admits the run once and then skips the per-shard checks. Read it, no gap there.
+
+Red run: 2026-12-18, 7 attempts, 1 findings. Source: `red-driver-load-guard-2026-12-18-3`. Delta run. Cut from `aac578d`. Cost: 2m 13s, 72.3k tokens.
+
+- red-dlg2-stale-retry-counts-own-finished-run: [T10] When `fleet test` finds its cached test list is stale, it stops its first try and runs again in the same process. That retry is now counted against the first try's record for all 8 cores, so the run exits 120 `main_mac_busy` and never runs. This happens on 8 cores at a load of 5.0 (limit 12.0), a load at which the first try and any other caller are let through. Kind: `a process's own finished local runs keep counting in its next load check`. Test: `tests/test_red_dlg2_stale_retry_counts_own_finished_run.py@dbb053de51b8817500f6f73dd83f83e896c71360`. Reproduce: `uv run --group dev pytest tests/test_red_dlg2_stale_retry_counts_own_finished_run.py -q -p no:cacheprovider`.
+
+Attempts that found nothing:
+- [T10] Starting two runs here from one process through each pair of entry points (load check called directly, and a test shard falling back here): checked against the fix's enumerating test. Each second check counts the first, so nothing new.
+- A detached job started here (`fleet exec --detach`, no workers): the record is checked, written, then passed to the wrapper process by `hand_over_local_run`. Read `detach.start_local` and `_spawn_wrapper`. No double count, and nothing left under the caller's pid.
+- The background process that waits for a detached job's lane, then goes local: it is admitted under its own pid and passes the record to the wrapper. Read `detach.placer`. Nothing found.
+- Could `fleet exec` check the load twice for the same run, so it would now refuse itself? Read `_blocking`. `fall_back` checks once and then calls `here(checked=True)`, `here()` called directly checks once, and `--here` skips the check. Nothing found.
+- `fleet test` with the whole run here: `go_local` checks once and `_start_here` skips the check when `self.local` is set. Nothing found.
+- The pre-check for `--detach` in `busy_refusal`: it runs before this process has any record, so the change does not affect it. Nothing found.
