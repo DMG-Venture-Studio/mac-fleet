@@ -92,8 +92,11 @@ def call(*args: str) -> tuple[int, str]:
     if not exe:
         return 127, ""
     try:
-        res = subprocess.run([exe, *args], capture_output=True, text=True, timeout=10)
-        out = (res.stdout or "") + (res.stderr or "")
+        # cmux prints notices (an alias it set up, a newer version) on stderr: they must never reach a JSON parse,
+        # or every list comes back unreadable and nothing gets closed. stderr only stands in when cmux failed.
+        res = subprocess.run([exe, *args], capture_output=True, text=True, timeout=10,
+                             env={**os.environ, "CMUX_QUIET": "1"})
+        out = (res.stdout or "") if res.returncode == 0 else (res.stdout or "") + (res.stderr or "")
         _log(f"rc={res.returncode} cmux {shlex.join(args)} -> {out.strip()[:300]}")
         return res.returncode, out
     except (OSError, subprocess.TimeoutExpired) as e:
