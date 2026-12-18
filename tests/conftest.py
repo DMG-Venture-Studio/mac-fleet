@@ -42,6 +42,16 @@ def _no_real_machine_load(monkeypatch):
     monkeypatch.setattr(os, "getloadavg", real_load)
 
 
+@pytest.fixture(autouse=True)
+def _no_load_record_carries_over():
+    """This process's own local-run record counts in its next load check; one test's runs must not weigh on the next."""
+    from fleet_lib import config
+
+    (config.STATE / "local-jobs" / f"{os.getpid()}.json").unlink(missing_ok=True)
+    yield
+    (config.STATE / "local-jobs" / f"{os.getpid()}.json").unlink(missing_ok=True)
+
+
 FAKE_BOOT_AGE_S = 30 * 86400
 
 

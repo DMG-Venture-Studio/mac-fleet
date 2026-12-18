@@ -157,7 +157,10 @@ def _pid_alive(pid) -> bool:
 
 
 def recent_local_threads(now: float | None = None) -> int:
-    """CPU threads of fleet's own local runs started in the last RECENT_S seconds whose process is alive."""
+    """CPU threads of fleet's own local runs started in the last RECENT_S seconds whose process is alive.
+
+    This process's own record counts too: a run that starts several here (a test run's shards, one by one)
+    must see the ones it has just started, as any other caller would."""
     now = time.time() if now is None else now
     total = 0
     try:
@@ -167,7 +170,7 @@ def recent_local_threads(now: float | None = None) -> int:
     for f in files:
         try:
             r = json.loads(f.read_text())
-            if r["pid"] != os.getpid() and now - float(r["started_ts"]) <= RECENT_S and _pid_alive(r["pid"]):
+            if now - float(r["started_ts"]) <= RECENT_S and _pid_alive(r["pid"]):
                 total += max(1, int(r.get("cpus") or 1))
         except (OSError, ValueError, KeyError, TypeError):
             continue

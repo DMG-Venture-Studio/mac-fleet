@@ -106,3 +106,47 @@ def test_shards_started_here_by_one_process_add_up():
         starter.kill()
         starter.wait()
         (config.STATE / "local-jobs" / f"{starter.pid}.json").unlink(missing_ok=True)
+
+
+def _admit_direct(cpus: int) -> None:
+    from fleet_lib import loadguard
+    loadguard.admit(cpus, 0, lambda _: None, interval=0.05)
+
+
+def _admit_as_test_shard(cpus: int) -> None:
+    """A `fleet test` shard falling back here: held, or its worker refused the hand-off; both go through _admit_here."""
+    from types import SimpleNamespace
+
+    from fleet_lib import testrun
+    run = SimpleNamespace(wait_max=0, waited_s=0, note=lambda _: None, args=SimpleNamespace(interval=0.05), cfg=None)
+    testrun.Run._admit_here(run, cpus)
+
+
+def _refused(start, cpus: int) -> bool:
+    from fleet_lib import loadguard, testrun
+    try:
+        start(cpus)
+    except (loadguard.MainMacBusy, testrun.TestRunError):
+        return True
+    return False
+
+
+ENTRIES = {"admit": _admit_direct, "test-shard": _admit_as_test_shard}
+
+
+@pytest.mark.parametrize("second", ENTRIES, ids=lambda k: f"then-{k}")
+@pytest.mark.parametrize("first", ENTRIES, ids=lambda k: f"first-{k}")
+@pytest.mark.parametrize("load, cpus, refused", [
+    ("11.5/8", 1, True),   # limit 12.0: the second check reads 11.5 + the first's 1 = 12.5, over: it must not start
+    ("10.0/8", 1, False),  # the second reads 10.0 + 1 = 11.0, within the limit: both start
+    ("10.5/8", 2, True),   # the second reads 10.5 + 2 = 12.5, over: it must not start
+])
+def test_a_process_counts_its_own_runs_just_started_here(first, second, load, cpus, refused, monkeypatch):
+    """Every pair of entry points by which one process starts two runs here in a row: the second check counts the first."""
+    for f in (config.STATE / "local-jobs").glob("*.json"):
+        f.unlink()
+    monkeypatch.setenv("FLEET_TEST_LOAD", load)
+    assert not _refused(ENTRIES[first], cpus)
+    assert local.recent_local_threads() == cpus
+    assert _refused(ENTRIES[second], cpus) is refused
+    assert local.recent_local_threads() == (cpus if refused else 2 * cpus)

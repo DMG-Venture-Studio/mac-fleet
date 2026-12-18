@@ -78,7 +78,7 @@ def test_admit_writes_a_record_the_next_caller_counts(monkeypatch):
     monkeypatch.setenv("FLEET_TEST_LOAD", "10.0/8")
     notes = []
     loadguard.admit(4, 0, notes.append)
-    assert local.recent_local_threads() == 0  # this process's own record is not a second caller
+    assert local.recent_local_threads() == 4  # this process's own run counts in its own next check too
     assert (config.STATE / "local-jobs" / f"{__import__('os').getpid()}.json").exists()
 
 
