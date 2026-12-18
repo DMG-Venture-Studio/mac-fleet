@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import audit as audit_mod
 from . import board as board_mod
-from . import config, discover, doctor, drain, engines, events, insights, lanes, logs, mesh, probe, queue, wait
+from . import config, discover, doctor, drain, engines, events, insights, lanes, loadguard, logs, mesh, probe, queue, wait
 from . import init as init_mod
 from . import out
 from . import roles as roles_mod
@@ -444,7 +444,21 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
             _json(result)
         return result["exit"]
 
-    def here(job: dict, d, why: str | None = None) -> int:
+    def busy_refusal(job: dict) -> int | None:
+        """Wait for this Mac to be free of load before a run starts here; None when it may go."""
+        if getattr(args, "here", False):
+            return None
+        wait_max = wait.parse_duration(getattr(args, "wait_max", None) or "30m")
+        try:
+            loadguard.admit(lanes.lease_cpus(job), wait_max, note, getattr(args, "interval", 3.0), cfg_)
+        except loadguard.MainMacBusy as e:
+            return done({"dispatched": False, "state": "main_mac_busy", "exit": wait.NOTHING_FITS, "why": str(e)})
+        return None
+
+    def here(job: dict, d, why: str | None = None, checked: bool = False) -> int:
+        refused = None if checked else busy_refusal(job)
+        if refused is not None:
+            return refused
         if getattr(args, "detach", False):
             return detached_here(job)
         local = job.get("local") or {}
@@ -463,8 +477,12 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
                     note(f"  not {h}: {r}")
             return done({"dispatched": False, "state": state, "exit": code, "why": why, **extra,
                          **(d.to_dict() if d else {})})
+        refused = busy_refusal(job)
+        if refused is not None:
+            note(why)
+            return refused
         note(f"{why}; running here instead")
-        return here(job, d, why)
+        return here(job, d, why, checked=True)
 
     def detached(handle: str, where: str, **extra) -> int:
         if args.json:
@@ -489,9 +507,10 @@ def _blocking(args: argparse.Namespace, make_job, prepare=None, after=None) -> i
         return exec_.snapshot(job["repo"], f"fleet exec snapshot: {job['title']}")
 
     lid = None
+    cfg_ = None
     try:
         timeout = wait.parse_duration(args.timeout) if args.timeout else None
-        cfg = config.load()
+        cfg = cfg_ = config.load()
         job = make_job(cfg)
         lid = args.id or job.get("id") or lanes.new_id()
         d = None
@@ -1474,6 +1493,9 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--remote-only", action="store_true",
                            help="with --wait: exit 120/125 instead of running here when no worker can take it")
             p.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)
+            p.add_argument("--wait-max", default="30m", metavar="DURATION",
+                           help="when this Mac is busy or every worker is full, wait up to this long (default 30m; 0 = don't "
+                           "wait), then exit 120 with nothing run here")
             p.add_argument("-q", "--quiet", action="store_true",
                            help="with --wait: drop fleet's progress lines on stderr (FLEET_QUIET=1 too)")
     ex = add("exec", cmd_exec, "run a command on a worker against your working tree; exit with its status", True)
@@ -1501,6 +1523,9 @@ def main(argv: list[str] | None = None) -> int:
                     "FLEET-ERROR lines stay")
     ex.add_argument("--id", help=argparse.SUPPRESS)
     ex.add_argument("--interval", type=float, default=3.0, help=argparse.SUPPRESS)
+    ex.add_argument("--wait-max", default="30m", metavar="DURATION",
+                    help="when this Mac is busy or every worker is full, wait up to this long (default 30m; 0 = don't "
+                    "wait), then exit 120 with nothing run here")
     ex.add_argument("command", nargs=argparse.REMAINDER, help="-- then the command, e.g. -- make test")
     wt = add("wait", cmd_wait, "wait for detached jobs by handle; print each one's output and exit with its status")
     wt.add_argument("handles", nargs="+", metavar="HANDLE", help="what `fleet exec --detach` printed")

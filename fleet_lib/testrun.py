@@ -43,7 +43,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import agents, config, events, exec_, fairshare, lanes, out, probe, remote, wait
+from . import agents, config, events, exec_, fairshare, lanes, loadguard, out, probe, remote, wait
 from .place import Needs, outcome
 
 PLUGIN = Path(__file__).with_name("fleet_test_plugin.py")
@@ -591,10 +591,17 @@ class Run:
         self.state = state
         fairshare.write(self.id, state, **fields)
 
-    def go_local(self, why: str) -> None:
-        """From here on the whole run is on this Mac, announced on the first line even under -q."""
+    def go_local(self, why: str, check: bool = True) -> None:
+        """From here on the whole run is on this Mac, announced on the first line even under -q. Unless the
+        caller asked for it (`check` False), it first waits for this Mac's load to allow it (exit 120)."""
         if self.local:
             return
+        if check:
+            try:
+                loadguard.admit(loadguard.local_cpus(), self.wait_max - self.waited_s, self.note,
+                                getattr(self.args, "interval", 3.0), self.cfg)
+            except loadguard.MainMacBusy as e:
+                raise TestRunError(str(e), wait.NOTHING_FITS, "main_mac_busy") from None
         self.local, self.fallback = True, why
         self.note(f"running here: {why}")
         self.set_state("local")
@@ -1371,9 +1378,9 @@ def _run(run: Run, args: argparse.Namespace) -> int:
     note = run.note
     try:
         if getattr(args, "here", False):
-            run.go_local("asked to with --here")
+            run.go_local("asked to with --here", check=False)
         elif os.environ.get("FLEET_LANE"):
-            run.go_local("this is a lane; lanes don't start lanes")
+            run.go_local("this is a lane; lanes don't start lanes", check=False)
         if args.rerun_failed:
             last = load_last(run.name)
             if not last or not last.get("failed"):

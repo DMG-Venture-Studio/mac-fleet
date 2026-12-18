@@ -26,3 +26,17 @@ os.environ["XDG_CACHE_HOME"] = os.path.join(_xdg, "cache")
 os.environ.pop("FLEET_HOME", None)
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+
+import pytest  # noqa: E402 - after the environment above is set
+
+
+@pytest.fixture(autouse=True)
+def _no_real_machine_load(monkeypatch):
+    """Every test sees a quiet 8-core Mac and a process that fails if it reads the real load."""
+    monkeypatch.setenv("FLEET_TEST_LOAD", "0.0/8")
+
+    def real_load(*_):
+        raise AssertionError("a test read the real machine's load: set FLEET_TEST_LOAD instead")
+
+    monkeypatch.setattr(os, "getloadavg", real_load)

@@ -83,8 +83,7 @@ def agent_processes(ps_text: str, agents: list[str]) -> list[tuple[int, str]]:
 
 
 def probe_driver(cfg: config.Config) -> dict:
-    load1 = os.getloadavg()[0]
-    cpus = os.cpu_count() or 1
+    load1, cpus = read_load() or (0.0, os.cpu_count() or 1)
     sessions = []
     try:
         procs = agent_processes(_ps(), cfg.agents)
@@ -168,7 +167,7 @@ def recent_local_threads(now: float | None = None) -> int:
     for f in files:
         try:
             r = json.loads(f.read_text())
-            if now - float(r["started_ts"]) <= RECENT_S and _pid_alive(r["pid"]):
+            if r["pid"] != os.getpid() and now - float(r["started_ts"]) <= RECENT_S and _pid_alive(r["pid"]):
                 total += max(1, int(r.get("cpus") or 1))
         except (OSError, ValueError, KeyError, TypeError):
             continue

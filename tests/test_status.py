@@ -501,5 +501,5 @@ def test_can_start_counts_a_local_run_started_just_now(home, monkeypatch):
     from fleet_lib import local
     monkeypatch.setenv("FLEET_TEST_LOAD", "10.0/8")
     assert status.run(can_start_only=True) == 0
-    local.record_local_run(3)
+    local.record_local_run(3, pid=os.getppid())
     assert status.run(can_start_only=True) == 1

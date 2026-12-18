@@ -51,3 +51,93 @@ def test_config_default_and_bad_values(tmp_path):
         p.write_text(f"[local]\nload_max_per_core = {bad}\n")
         with pytest.raises(ValueError, match="load_max_per_core"):
             config.load(p)
+
+
+# ---------- the check on runs fleet starts here on its own ----------
+
+import subprocess  # noqa: E402
+import time  # noqa: E402
+
+from fleet_lib import cli, lanes, loadguard, remote  # noqa: E402
+from timing import within  # noqa: E402
+from test_exec_robust import provisioned  # noqa: E402,F401  (fixture)
+from test_offload import worker  # noqa: E402,F401  (fixture)
+
+
+def _offline(monkeypatch):
+    monkeypatch.setattr(remote, "run_script", lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired("ssh", 1)))
+
+
+def test_admit_writes_a_record_the_next_caller_counts(monkeypatch):
+    monkeypatch.setenv("FLEET_TEST_LOAD", "10.0/8")
+    notes = []
+    loadguard.admit(4, 0, notes.append)
+    assert local.recent_local_threads() == 0  # this process's own record is not a second caller
+    assert (config.STATE / "local-jobs" / f"{__import__('os').getpid()}.json").exists()
+
+
+def test_admit_refuses_past_wait_max_naming_the_load(monkeypatch):
+    monkeypatch.setenv("FLEET_TEST_LOAD", "14.0/8")
+    notes = []
+    with pytest.raises(loadguard.MainMacBusy, match=r"load 14\.0 on 8 cores is over 12\.0; --here runs it here now"):
+        loadguard.admit(1, 0.3, notes.append, interval=0.1)
+    assert len(notes) == 1 and "14.0" in notes[0]
+
+
+def test_admit_goes_when_the_load_drops_while_waiting(monkeypatch):
+    monkeypatch.setenv("FLEET_TEST_LOAD", "14.0/8")
+    calls = []
+
+    def quiet_soon(_):
+        calls.append(1)
+        monkeypatch.setenv("FLEET_TEST_LOAD", "2.0/8")
+
+    loadguard.admit(1, 5, quiet_soon, interval=0.1)
+    assert calls == [1]
+
+
+def test_unreadable_load_goes_with_a_line(monkeypatch):
+    monkeypatch.setenv("FLEET_TEST_LOAD", "nan/8")
+    notes = []
+    loadguard.admit(1, 0, notes.append)
+    assert len(notes) == 1 and "could not be read" in notes[0]
+
+
+def test_exec_with_no_worker_on_a_busy_mac_exits_120_and_runs_nothing(provisioned, monkeypatch, capsys):
+    _offline(monkeypatch)
+    monkeypatch.setenv("FLEET_TEST_LOAD", "14.0/8")
+    monkeypatch.chdir(provisioned)
+    rc = cli.main(["exec", "--wait-max", "0", "--", "echo ran > marker"])
+    err = capsys.readouterr().err
+    assert rc == 120
+    assert "fleet: FLEET-ERROR 120 main_mac_busy: load 14.0 on 8 cores is over 12.0; --here runs it here now" in err
+    assert "running here instead" not in err and not (provisioned / "marker").exists()
+
+
+def test_exec_detach_refuses_the_same_way_before_any_handle(provisioned, monkeypatch, capsys):
+    _offline(monkeypatch)
+    monkeypatch.setenv("FLEET_TEST_LOAD", "14.0/8")
+    monkeypatch.chdir(provisioned)
+    rc = cli.main(["exec", "--detach", "--wait-max", "0", "--", "true"])
+    out, err = capsys.readouterr()
+    assert rc == 120 and out == "" and "main_mac_busy" in err
+
+
+def test_the_limit_comes_from_fleet_toml(provisioned, monkeypatch, capsys):
+    _offline(monkeypatch)
+    monkeypatch.setenv("FLEET_TEST_LOAD", "14.0/8")
+    monkeypatch.chdir(provisioned)
+    conf = provisioned / "own.toml"
+    conf.write_text("[local]\nload_max_per_core = 2.0\n")
+    monkeypatch.setattr(config, "CONFIG", conf)
+    monkeypatch.setenv("FLEET_CONFIG", str(conf))
+    assert cli.main(["exec", "--wait-max", "0", "--", "true"]) == 0
+
+
+def test_load_check_is_not_slow_to_refuse(provisioned, monkeypatch):
+    _offline(monkeypatch)
+    monkeypatch.setenv("FLEET_TEST_LOAD", "14.0/8")
+    monkeypatch.chdir(provisioned)
+    t = time.time()
+    cli.main(["exec", "--wait-max", "0", "--", "true"])
+    within(time.time() - t, 10, "refusing with --wait-max 0")

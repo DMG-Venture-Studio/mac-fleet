@@ -238,7 +238,8 @@ def test_every_worker_unreachable_or_a_misfit_runs_here_with_the_why(suite, monk
     rc, out, err = _test(capsys, "-q", "--docker", "--shards", "3", "--cpus", "1", "--json", "--", "-m", "not serial",
                          "tests/test_math.py")
     r = json.loads(out)
-    assert err.strip().splitlines()[0].startswith("fleet: running here: no worker fits (w1: OrbStack")
+    first = [x for x in err.splitlines() if "from the defaults" not in x][0]  # that line only on a session's first config load
+    assert first.startswith("fleet: running here: no worker fits (w1: OrbStack")
     assert r["where"] == "here" and r["waited_s"] == 0 and len(r["shards"]) >= 1
 
 
