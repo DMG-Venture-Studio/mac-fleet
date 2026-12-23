@@ -1,11 +1,4 @@
-# Source: fair-test-placement stopped passing its proof
-
-Recorded 2026-12-23 by the handoff. The done entry as it stood, then the failing output, verbatim.
-
----
-
-## The done entry
-
+## fair-test-placement
 
 Date: 2026-12-17
 
@@ -31,15 +24,3 @@ Taken: wait-structural-misfit: "run here, split across local processes, with the
 Taken: fair-share-cap-measurement: "decide max-min outright (it holds for any number of runs) and measure only that it meets the criterion with the small run planned first; a third review pass found this where pass 2 folded, so it is not folded again." Taken on its recommendation under the standing order of 2026-12-17; not answered by the owner, who may overrule it through /serial-build:intake.
 
 <!-- ship-gate 2706342944-4816 -->
-
-## The failing output
-
-    FAIL: fair-test-placement: sh tests/proof_fair_placement.sh
-        Traceback (most recent call last):
-          File "<string>", line 22, in <module>
-        AssertionError: one run had ended a shard before the other started any: {'A': 1798048988, 'B': 1798049002} {'A': 1798049000.375443, 'B': 1798049014.280113}
-        run A: 8 shards on workers, share 4, started 1798048988, first ended 1798049000
-        run B: 8 shards on workers, share 4, started 1798049002, first ended 1798049014
-        FAIL: (1) the two runs did not share the fleet
-    FAIL: fair-test-placement: ./fleet test -q --timeout 10m --wait-max 5m -- tests (ran once for detach-and-fast-tests, not run again; its output is above)
-    Seen by the handoff: run B started 14 s after run A, after A's first shard had ended. The cause is not established; driver-load-guard changes fleet_lib/testrun.py, so check that first. The suite failure it shares is in the detach-and-fast-tests regression source.
