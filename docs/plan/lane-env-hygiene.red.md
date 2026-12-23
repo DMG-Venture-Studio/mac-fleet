@@ -17,3 +17,14 @@ Attempts that found nothing:
 - [T8] Two checkouts' runs finishing together: `save_durations` reads, merges and writes under one flock on `durations/.lock`, with a per-pid temp file and an atomic replace, so both runs' timings are kept.
 - [T9] A worker with no docker CLI at all: `docker_env` prints `no Docker engine here (no docker CLI)` and the refresh records it as `docker_why`. A docker CLI with no engine and a dangling `/var/run/docker.sock` link reads as "socket … missing", which names the context. The stale-socket case is the finding above.
 - Supporting: `fleet doctor` and `fleet preflight --docker` both read `docker_why` through `place.docker_reason`, and preflight calls the same `lane docker-check` as the probe, so they cannot contradict `fleet status`.
+
+Red run: 2026-12-23, 6 attempts, 1 findings. Source: `red-lane-env-hygiene-2026-12-23-2`. Delta run. Cut from `5b82efc`. Cost: 3m28s, 118k tokens.
+
+- red-tcp-context-no-engine-not-named: When the worker's active Docker context is a tcp context with nothing listening, the lane runner still exports `DOCKER_HOST=tcp://…` and logs nothing, even though the write check already reads that worker as `docker=0`. A Docker test in that lane fails on a refused connection, and the lane never says the engine is missing. The new ping check in `docker_lane_env` runs only for `unix://` endpoints; tcp and ssh ones are trusted as they stand, and the fix's enumerating test covers only unix-socket modes. Kind: `lane runner trusts a socket file as a working engine`. Test: `tests/test_red_leh_tcp_context_no_engine_not_named.py@0227c49e7b66e2dfba3e4b85b57575112f36f135`. Reproduce: `uv run --group dev pytest tests/test_red_leh_tcp_context_no_engine_not_named.py -q -p no:cacheprovider`.
+
+Attempts that found nothing:
+- TLS fix (8492599): I read `docker_env` and `docker_apply` for the verified-with-certs, CA-only, skip-verify and ssh cases, and for clearing leftover variables. Each exports what the docker CLI and the Go and Python clients read; the builder's TLS_CASES cover them, and the reproduction passes.
+- Socket check (402bb84): socket answers, file only, hangs, missing. In each, the lane gets the socket only when something answers, and otherwise logs a named reason.
+- Write check through `docker_volume` and `docker_endpoint` after the multi-line `docker_env` change: the endpoint parse takes the first line only, and `docker_fresh` still compares by endpoint. Nothing found.
+- Port block held while a stopped lane's session lives (2ee3d09): I traced `cmd_run`. The block is released only after `lane-post.sh` and after a stop interrupt, and `cmd_stop` waits for the teardown. I found no state where another lane takes the block while the session is alive.
+- Slot holding under the new `lane_active`: a dead session in state done, failed or stopped frees the slot; starting with no session for under 10 minutes still holds it. Matches the intent, apart from the prefix match noted above.
