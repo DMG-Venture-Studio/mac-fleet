@@ -343,6 +343,49 @@ def test_with_every_block_held_a_lane_runs_without_one(worker):
     assert "lane: every block of 100 ports from 20000 is taken" in log
 
 
+# ---------- what a lane holds, and for how long ----------
+
+@pytest.mark.parametrize("state", ["starting", "running", "stopped", "done", "failed"])
+@pytest.mark.parametrize("alive", [True, False])
+def test_a_lane_holds_its_port_block_exactly_while_its_session_lives(worker, state, alive):
+    """A stopped lane's session lives on through its teardown; a lane holds its block until the session ends."""
+    worker.make_lane("held", "true")
+    (worker.fleet / "lanes" / "held" / "status").write_text(f"state={state}\ncreated_epoch=0\n")
+    if not alive:
+        (worker.bin / "alive" / "held").unlink()
+    (worker.fleet / "ports" / "0").mkdir(parents=True)
+    (worker.fleet / "ports" / "0" / "owner").write_text("held\n")
+    got = blocks(worker.lane_run("n1", PORTS))
+    assert got == ("base=20100 count=100" if alive else "base=20000 count=100")
+
+
+@pytest.mark.parametrize("state", ["running", "stopped", "done"])
+@pytest.mark.parametrize("alive", [True, False])
+def test_a_lane_holds_its_warm_slot_exactly_while_its_session_lives(worker, state, alive):
+    """The slot, the other thing a lane holds, follows the same rule: a teardown still runs in it."""
+    bare = worker.fleet / "repos" / "repo.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(worker.repo), str(bare)], check=True)
+
+    def start(lane_id: str) -> str:
+        d = worker.home / f"payload-{lane_id}"
+        d.mkdir()
+        (d / "cmd.sh").write_text("true\n")
+        (d / "lane.conf").write_text("cpus=1\nslots=1\n")
+        tar = subprocess.run(["tar", "-czf", "-", "-C", str(d), "."], capture_output=True, check=True).stdout
+        res = subprocess.run([worker.lane, "start", lane_id, "repo", "HEAD", f"lane/{lane_id}"], input=tar,
+                             env=worker.env, capture_output=True, timeout=60)
+        assert res.returncode == 0, res.stderr.decode()
+        status = (worker.fleet / "lanes" / lane_id / "status").read_text()
+        return dict(x.split("=", 1) for x in status.splitlines()).get("slot", "")
+
+    assert start("held") == "1"
+    put = (worker.fleet / "lanes" / "held" / "status").read_text().replace("state=starting", f"state={state}")
+    (worker.fleet / "lanes" / "held" / "status").write_text(put)
+    if alive:
+        (worker.bin / "alive" / "held").touch()
+    assert start("n1") == ("" if alive else "1")
+
+
 # ---------- test times belong to the repository ----------
 
 def test_clones_and_worktrees_share_an_identity(tmp_path):

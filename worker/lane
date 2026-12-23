@@ -84,18 +84,14 @@ conf() { # conf <id> <key>: first value from the payload's lane.conf
   sed -n "s/^$2=//p" "$LANES/$1/payload/lane.conf" 2>/dev/null | head -n 1
 }
 
-lane_active() { # running with a live session, or starting (its session may not exist yet) for under 10 minutes
-  local st created
-  st="$(get "$1" state)"
-  case "$st" in
-    running) session_alive "$1" ;;
-    starting)
-      session_alive "$1" && return 0
-      created="$(get "$1" created_epoch)"
-      case "$created" in ''|*[!0-9]*) return 1 ;; esac
-      [ $(( $(date +%s) - created )) -lt 600 ] ;;
-    *) return 1 ;;
-  esac
+lane_active() { # still holds its slot and ports: its session is alive, or it is starting (no session yet) for under 10 minutes
+  local created
+  # Whatever the state says: a stopped lane's session is alive while its .fleet/lane-post.sh tears down.
+  session_alive "$1" && return 0
+  [ "$(get "$1" state)" = starting ] || return 1
+  created="$(get "$1" created_epoch)"
+  case "$created" in ''|*[!0-9]*) return 1 ;; esac
+  [ $(( $(date +%s) - created )) -lt 600 ]
 }
 
 mutex_lock() { # <dir> [tries]: mkdir lock; taken over when its holder has died. Gives up after ~30 s (0.1 s a try).
