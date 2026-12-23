@@ -29,10 +29,16 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-worker=$("$here/fleet" status --json | py 'import json, sys
+# Other sessions may hold the lanes: wait for a worker with two free ones, as proof_detach.sh does for three.
+pick_worker() {
+  "$here/fleet" probe >/dev/null 2>&1
+  worker=$("$here/fleet" status --json | py 'import json, sys
 w = [x["name"] for x in json.load(sys.stdin)["workers"] if x["online"] and x["lanes_free"] > 1]
 print(w[0] if w else "")')
-[ -n "$worker" ] || fail "no online worker with two free lanes"
+  [ -n "$worker" ]
+}
+give_up=$(( $(date +%s) + 300 ))
+until pick_worker; do [ "$(date +%s)" -lt "$give_up" ] || fail "no online worker with two free lanes in 5 minutes"; sleep 10; done
 mkdir "$tmp/clone"
 git -C "$tmp/clone" init -q
 git -C "$tmp/clone" config user.email proof@example.invalid
