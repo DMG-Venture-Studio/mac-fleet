@@ -523,6 +523,47 @@ def test_a_lane_trusts_a_socket_only_when_an_engine_answers_on_it(worker, mode, 
         shutil.rmtree(short, ignore_errors=True)
 
 
+REMOTE_ENGINE = """#!/bin/bash
+d="$(cd "$(dirname "$0")" && pwd)"
+case "$1 $2" in
+  "context show") echo default ;;
+  "context inspect") case "$*" in *SkipTLSVerify*) echo "false $d/no-tls" ;; *) cat "$d/endpoint" ;; esac ;;
+  "volume ls")
+    echo "$DOCKER_HOST" >> "$d/asked"
+    case "$(cat "$d/engine")" in
+      answers) ;;
+      hangs) trap '' ALRM TERM HUP; sleep 30 ;;
+      *) echo "Cannot connect to the Docker daemon at $DOCKER_HOST. Is the docker daemon running?" >&2; exit 1 ;;
+    esac ;;
+  *) echo "not faked: $*" >&2; exit 99 ;;
+esac
+"""
+
+
+@pytest.mark.parametrize("mode,engine", [("answers", True), ("refused", False), ("hangs", False)])
+@pytest.mark.parametrize("endpoint", ["tcp://127.0.0.1:1", "ssh://build@127.0.0.1"])
+@pytest.mark.parametrize("entry", ["lane", "docker-env"])
+def test_a_lane_trusts_a_remote_endpoint_only_when_an_engine_answers_there(worker, mode, engine, endpoint, entry):
+    """A tcp or ssh context is asked too, through the CLI with its own settings: the lane gets its endpoint only
+    when an engine answers there, and otherwise a named reason before the command runs, within a few seconds."""
+    (worker.bin / "docker").write_text(REMOTE_ENGINE)
+    worker.set("endpoint", endpoint)
+    worker.set("engine", mode)
+    started = time.monotonic()
+    if entry == "docker-env":
+        res = worker.run("docker-env")
+        assert res.returncode == (0 if engine else 3)
+        assert (res.stdout.strip() == f"DOCKER_HOST={endpoint}") is engine
+    else:
+        log = worker.lane_run("r1", 'echo "ran host=${DOCKER_HOST:-unset}"')
+        ran = log.index("ran host=")
+        assert (f"ran host={endpoint}" in log) is engine
+        assert ("ran host=unset" in log) is not engine
+        assert any(x.startswith("lane:") for x in log[:ran].splitlines()) is not engine
+    within(time.monotonic() - started, 9, "a hung engine is given up on at 3 s, not waited for")
+    assert (worker.bin / "asked").read_text().split() == [endpoint]
+
+
 # ---------- test times belong to the repository ----------
 
 def test_clones_and_worktrees_share_an_identity(tmp_path):

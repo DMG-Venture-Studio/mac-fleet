@@ -165,8 +165,8 @@ $1
 EOF_ENV
 }
 
-docker_lane_env() { # what a lane gets: docker_env, and for a socket, only when an engine answers on it
-  local env_line ep rc=0
+docker_lane_env() { # what a lane gets: docker_env, only when an engine answers at its endpoint, whatever its kind
+  local env_line ep rc=0 out
   env_line="$(docker_env)" || { echo "$env_line"; return 3; }
   ep="$(docker_endpoint "$env_line")"
   case "$ep" in
@@ -178,16 +178,24 @@ docker_lane_env() { # what a lane gets: docker_env, and for a socket, only when 
         28) echo "no Docker engine here (the engine on \`${ep#unix://}\` did not answer in 3 s)"; return 3 ;;
         *) echo "no Docker engine here (no engine listens on \`${ep#unix://}\`)"; return 3 ;;
       esac ;;
+    *)
+      # tcp or ssh: one call through the CLI with the endpoint's TLS, as the write check makes it.
+      out="$(DOCKER_KILL_S=3 docker_volume "$env_line" ls)" || rc=$?
+      case "$rc" in
+        0) ;;
+        124) echo "no Docker engine here (the engine at \`$ep\` did not answer in 3 s)"; return 3 ;;
+        *) echo "no Docker engine here (no engine answers at \`$ep\`: $out)"; return 3 ;;
+      esac ;;
   esac
   echo "$env_line"
 }
 
-docker_group() { # run docker for a tcp/ssh endpoint in its own process group, SIGKILLed at 10 s (exit 124)
-  perl -e '
+docker_group() { # run docker for a tcp/ssh endpoint in its own process group, SIGKILLed at ${DOCKER_KILL_S:-10} s (exit 124)
+  DOCKER_KILL_S="${DOCKER_KILL_S:-10}" perl -e '
     my $pid = fork(); defined $pid or exit 125;
     if (!$pid) { setpgrp(0, 0); exec @ARGV; exit 127 }
     local $SIG{ALRM} = sub { kill "KILL", -$pid; waitpid $pid, 0; exit 124 };
-    alarm 10; waitpid $pid, 0; alarm 0;
+    alarm $ENV{DOCKER_KILL_S}; waitpid $pid, 0; alarm 0;
     exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' -- "$@"
 }
 
