@@ -1,3 +1,9 @@
+# Source: the plan for driver-load-guard, as shipped
+
+Filed 2026-12-23 by ship-gate.sh when the gate shipped. The plan as it stood, verbatim: its tasks, its demo brief, and the red lane's record.
+
+---
+
 # driver-load-guard
 
 Answered: the load limit could not be measured (the main Mac never fell idle: load 7 to 10 from other sessions); Fili chose to ship 1.5 per core as the default, recorded as unmeasured: "yes clear the hold and ship driver load guard". Decision `load-threshold`.
@@ -58,3 +64,48 @@ New open questions (written to docs/open on approval):
 - load-unreadable-lets-runs-go: an unreadable load lets a local run go with one line. Recommendation: let it go; the fleet never blocks work on a broken reading (`project-scope`).
 
 Review: pass 1 (3 reviewers) 8 major, 11 minor folded; pass 2 Fold and approve, 4 folded; stopped.
+
+## Red
+
+Red run: 2026-12-18, 14 attempts, 5 findings. Source: `red-driver-load-guard-2026-12-18`. Cut from `13ebc97`. Cost: 7m41s, 180.7k tokens.
+
+- red-dlg-stop-placer-deadlock: [T8] `fleet stop` on a detached job that is waiting for this Mac's load can make that job's placer hang forever: its stop handler calls `lanes.release()`, which tries to take the lane lock the placer already holds while it reads the load or places the job. The handle then stays "waiting" for good, and the held lock stops every `fleet exec`, `fleet test` and `fleet lanes` on this Mac. Kind: `a signal handler takes the lane lock its own process may already hold`. Test: `tests/test_red_dlg_stop_placer_deadlock.py@47c0aa1a98f02e67c0df8ae1408f82bc05f89281`. Reproduce: `uv run --group dev pytest tests/test_red_dlg_stop_placer_deadlock.py -q -p no:cacheprovider`.
+- red-dlg-detached-runs-not-counted: [T2, T10] Two `fleet exec --detach` runs that fall back to this Mac one after the other do not count each other. The first run's record is written under the process id of the `fleet exec` that admitted it, and that process exits as soon as it prints the handle, so the next caller drops the record as belonging to a dead process. The second job starts on a Mac the first already pushed over the limit. The placer path, where a queued detached job starts here, writes its record the same way. Kind: `a local run's load record is tied to a process that exits before the run does`. Test: `tests/test_red_dlg_detached_runs_not_counted.py@1a9cd4062ee669888ebf9b919e88f27be370833e`. Reproduce: `uv run --group dev pytest tests/test_red_dlg_detached_runs_not_counted.py -q -p no:cacheprovider`.
+- red-dlg-test-shard-here-skips-load-check: [T10] When a worker refuses a shard's hand-off, `fleet test` starts that shard on this Mac without checking the load. With the load at 14.0 on 8 cores and `--wait-max 0`, the suite still runs a shard here, so fleet does run a suite on a busy main Mac. `Run._start_held`, which runs held shards here when no worker can take them, has the same gap. Kind: `a local fallback path that skips the load check`. Test: `tests/test_red_dlg_test_shard_here_skips_load_check.py@19e630578a53979e332975040530a7ad8a55d91c`. Reproduce: `uv run --group dev pytest tests/test_red_dlg_test_shard_here_skips_load_check.py -q -p no:cacheprovider`.
+- red-dlg-can-start-bad-limit: [T1] With `load_max_per_core` set to 0, -1 or text, `fleet status --can-start` quietly uses 1.5, says "safe to start ... yes" and exits 0. `fleet exec` refuses the same file as a config error (exit 125), so a script gets "yes" from a limit nobody set. Kind: `the status check reads the load limit more loosely than the runs it speaks for`. Test: `tests/test_red_dlg_can_start_bad_limit.py@5fbb646c003b181b202c67ccabde9482d94714f9`. Reproduce: `uv run --group dev pytest tests/test_red_dlg_can_start_bad_limit.py -q -p no:cacheprovider`.
+- red-dlg-old-detached-tree-left: [T9] A detached job that started on this Mac before the upgrade has its checkout in `detached/<handle>/tree`. `fleet wait` now removes only `tree.noindex`, so after it collects the job a full copy of the repository stays on disk, and no later command removes it. Kind: `the rename to .noindex leaves the old-name folders behind`. Test: `tests/test_red_dlg_old_detached_tree_left.py@f95786085361b8016b125aa14b89b9353fc4e094`. Reproduce: `uv run --group dev pytest tests/test_red_dlg_old_detached_tree_left.py -q -p no:cacheprovider`.
+
+Attempts that found nothing:
+- [T1] Unreadable load (NaN, negative, text, an OS error): `--can-start` gave exit 2 and a line saying the run goes ahead; `fleet exec` with a limit of `"x"` refused as a config error (exit 125).
+- [T2] Two callers reading the lane figure in the same second: it is a reading, not a reservation; placement and reservation happen under one lock, so a caller that ignores the figure still cannot over-commit a worker.
+- [T3, T5] Read `reconcile_probe`: the worker-clock shift (`ts - driver_ts`) and the 2 s plus round-trip margin keep live lanes, and only lanes listed before the probe's SSH call are judged, so a lane still reserved or dispatched during the probe is never dropped. A worker clock minutes off shifts both sides equally. A lane's start time is taken after a successful hand-off, so it cannot fall before the boot.
+- [T4] An unreadable boot time parses to `None`; only the "lane missing on host" check runs, and placement goes on.
+- [T6] Ran `exec --detach --remote-only --wait-max 0` on a full fleet: exit 120 and no handle. `exec --detach --here` on a busy Mac with a full fleet: started at once and finished with exit 0. The existing tests cover `--wait-max 0` and a lane freeing the second the wait begins, attached.
+- [T7] Ran an attached exec on a busy Mac whose only worker went from full to unreachable: exit 120, nothing run. Two queued callers share the reservation lock, and a caller that loses keeps waiting rather than running here.
+- [T8] A placer killed with SIGKILL reads as lost, and its reservation is dropped because its process is dead. This is apart from the hang in the findings above.
+- [T9] Old records in `test-runs/active/` are still read by `fairshare.records()`; an old record without `wrapper_pid` is still collected by its lock and exit-code file.
+- [T10] Read every path that runs here in `_blocking`: `fall_back`, `here()` and `d.host == "local"` all go through `busy_refusal`, attached and detached. The one exception is `--here`, which skips the check by design.
+
+Red run: 2026-12-18, 7 attempts, 1 findings. Source: `red-driver-load-guard-2026-12-18-2`. Delta run. Cut from `256d11a`. Cost: 3m 37s, 66.8k tokens.
+
+- red-dlg-own-shards-not-counted: [T10] Commit d457af3 makes each shard that falls back here ask the load check for itself, but that check leaves out the shards its own run has just started. The fallback covers held shards and shards whose worker refused the hand-off. With the load at 11.5 on 8 cores (limit 12.0) and `--wait-max 0`, both held shards start here on the same reading. Once the first one has started, any other caller would be told the Mac is over its limit. So a busy main Mac still takes the whole suite, one shard at a time. Kind: `a process's own recent local runs are left out of its next load check`. Test: `tests/test_red_dlg_own_shards_not_counted.py@514da655901a54eaa9909242ab45a13496f3869c`. Reproduce: `uv run --group dev pytest tests/test_red_dlg_own_shards_not_counted.py -q -p no:cacheprovider`.
+
+Attempts that found nothing:
+- [T8] Re-entrant lane lock: checked nesting depth, the threads `fleet test` uses to start shards (each thread opens its own file, so they still exclude each other), and the stop handler, which ends the process with `os._exit` before the interrupted code can overwrite the lease. Nothing reproduced.
+- [T2] Moving the detached job's load record to its wrapper: covered the normal path, the waiting-job placer path (it moves the placer's record to the wrapper) and `--here` (no record, nothing to move). A wrapper record keeps the start time the check admitted it at. Nothing wrong found.
+- [T2] One process's records adding up: read `record_local_run`. Each new shard resets the start time on the combined record, so earlier shards are counted longer than 60 s. That errs on the safe side, so it is not a finding.
+- [T1] `--can-start` against config errors: read `load_unwritten` for a first run (no fleet.toml yet), checkout mode with no fleet.toml, and `FLEET_CONFIG`. In each case it reads and refuses the same file `config.load` does.
+- [T9] Old folder names: `remove_noindexed` is used at both places the detached job's checkout is removed. `cache_file` removes the old collect-cache folder. The only other folders named with `.noindex` are temporary folders, which delete themselves. Old `test-runs/<id>` folders stay, but no test-run folder is ever pruned under either name, so the fix made nothing worse.
+- [T10] Whole run falling back here: `go_local` admits the run once and then skips the per-shard checks. Read it, no gap there.
+
+Red run: 2026-12-18, 7 attempts, 1 findings. Source: `red-driver-load-guard-2026-12-18-3`. Delta run. Cut from `aac578d`. Cost: 2m 13s, 72.3k tokens.
+
+- red-dlg2-stale-retry-counts-own-finished-run: [T10] When `fleet test` finds its cached test list is stale, it stops its first try and runs again in the same process. That retry is now counted against the first try's record for all 8 cores, so the run exits 120 `main_mac_busy` and never runs. This happens on 8 cores at a load of 5.0 (limit 12.0), a load at which the first try and any other caller are let through. Kind: `a process's own finished local runs keep counting in its next load check`. Test: `tests/test_red_dlg2_stale_retry_counts_own_finished_run.py@dbb053de51b8817500f6f73dd83f83e896c71360`. Reproduce: `uv run --group dev pytest tests/test_red_dlg2_stale_retry_counts_own_finished_run.py -q -p no:cacheprovider`.
+
+Attempts that found nothing:
+- [T10] Starting two runs here from one process through each pair of entry points (load check called directly, and a test shard falling back here): checked against the fix's enumerating test. Each second check counts the first, so nothing new.
+- A detached job started here (`fleet exec --detach`, no workers): the record is checked, written, then passed to the wrapper process by `hand_over_local_run`. Read `detach.start_local` and `_spawn_wrapper`. No double count, and nothing left under the caller's pid.
+- The background process that waits for a detached job's lane, then goes local: it is admitted under its own pid and passes the record to the wrapper. Read `detach.placer`. Nothing found.
+- Could `fleet exec` check the load twice for the same run, so it would now refuse itself? Read `_blocking`. `fall_back` checks once and then calls `here(checked=True)`, `here()` called directly checks once, and `--here` skips the check. Nothing found.
+- `fleet test` with the whole run here: `go_local` checks once and `_start_here` skips the check when `self.local` is set. Nothing found.
+- The pre-check for `--detach` in `busy_refusal`: it runs before this process has any record, so the change does not affect it. Nothing found.
