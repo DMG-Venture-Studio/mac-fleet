@@ -52,7 +52,6 @@ print(lanes.cpus_by_host().get(sys.argv[2], 0))' "$here" "$worker"; }
 handle=$("$here/fleet" exec --detach -q --cpus 1 --host "$worker" -- sleep 600) || fail "could not start the sleeper"
 boot=$(view boot_ts)
 [ "$boot" -gt 1000000000 ] || fail "the worker's boot time is '$boot'"
-n0=$(view lanes_running)
 
 # A lease that began an hour before the worker booted, and one the worker never heard of.
 fpy 'import sys, time
@@ -63,9 +62,16 @@ with lanes.lock():
   "$here" "$handle" "$boot"
 before=$(threads)
 
-# shellcheck disable=SC2016 # $HOME is the worker's, expanded there
-"$here/fleet" exec -q --host "$worker" -- 'mkdir -p "$HOME/.fleet/lanes/proof-ghost" && printf "state=running\n" >"$HOME/.fleet/lanes/proof-ghost/status"' ||
-  fail "could not write the session-less lane folder on $worker"
+ghost_on() {
+  # shellcheck disable=SC2016 # $HOME is the worker's, expanded there
+  "$here/fleet" exec -q --host "$worker" -- 'mkdir -p "$HOME/.fleet/lanes/proof-ghost" && printf "state=running\n" >"$HOME/.fleet/lanes/proof-ghost/status"' ||
+    fail "could not write the session-less lane folder on $worker"
+}
+ghost_off() {
+  # shellcheck disable=SC2016 # $HOME is the worker's, expanded there
+  "$here/fleet" exec -q --host "$worker" -- 'rm -rf "$HOME/.fleet/lanes/proof-ghost"' || fail "could not remove the session-less lane folder"
+}
+ghost_on
 "$here/fleet" probe >/dev/null || fail "fleet probe failed"
 "$here/fleet" lanes --all --json >"$tmp/lanes.json"
 py 'import json, sys
@@ -75,5 +81,14 @@ assert a["state"] == "lost" and a.get("lost_why") == "worker rebooted", a
 assert b["state"] == "lost" and b.get("lost_why") == "lane missing on host", b' "$tmp/lanes.json" "$handle" || fail "the leases did not read lost for the right reasons"
 after=$(threads)
 [ $((before - after)) -ge 2 ] || fail "threads in use on $worker went $before -> $after, want a drop of at least 2"
-[ "$(view lanes_running)" = "$n0" ] || fail "lanes_running is $(view lanes_running), want $n0 (the session-less folder is not a lane)"
+# Counted with the folder, without it, and with it again: other sessions' lanes come and go on the worker, so only
+# a try whose first and last counts agree says anything about the folder.
+try=0
+while :; do
+  try=$((try + 1)); [ "$try" -le 8 ] || fail "lanes on $worker kept changing; no steady count in 8 tries"
+  with=$(view lanes_running); ghost_off; without=$(view lanes_running); ghost_on
+  [ "$(view lanes_running)" = "$with" ] || continue
+  [ "$with" = "$without" ] || fail "lanes_running is $with with the session-less folder and $without without it (it is not a lane)"
+  break
+done
 echo "ok: stale lanes after a reboot"

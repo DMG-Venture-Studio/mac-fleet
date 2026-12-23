@@ -20,7 +20,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 detach() { # command -> sets $handle (not a subshell, so the cleanup knows every handle)
-  handle=$(./fleet exec --detach -q -- "$1" 2>"$tmp/exec.err") || fail "fleet exec --detach failed: $(cat "$tmp/exec.err")"
+  handle=$(./fleet exec --detach -q --cpus 1 -- "$1" 2>"$tmp/exec.err") || fail "fleet exec --detach failed: $(cat "$tmp/exec.err")"
   [ -n "$handle" ] || fail "no handle printed"
   handles="$handles $handle"
 }
@@ -28,6 +28,13 @@ detach() { # command -> sets $handle (not a subshell, so the cleanup knows every
 wait_any() { # handles... ; sets out, rc; stderr in $tmp/err
   out=$(./fleet wait --any "$@" 2>"$tmp/err") && rc=0 || rc=$?
 }
+
+# The three must start at once: on a fleet other sessions have filled, one is queued and ends late, rightly.
+room() { ./fleet probe >/dev/null 2>&1; ./fleet status --json | python3 -I -c '
+import json, sys
+sys.exit(0 if json.load(sys.stdin)["lanes_for_new_caller"]["free"] >= 3 else 1)'; }
+give_up=$(( $(date +%s) + 300 ))
+until room; do [ "$(date +%s)" -lt "$give_up" ] || fail "other sessions kept the fleet full: never 3 free lanes in 5 minutes"; sleep 10; done
 
 detach 'sleep 30; echo long'; long=$handle
 detach 'sleep 15; echo medium; exit 7'; medium=$handle
