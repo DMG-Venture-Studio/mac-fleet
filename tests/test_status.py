@@ -314,6 +314,11 @@ def test_hooks_json_is_valid_and_points_at_the_script():
 
 # ---------- preflight ----------
 
+# These tests are about what preflight reports. Its 2.5 s limit per worker is for a live worker; here the
+# script shares a loaded worker with fifteen test shards, and passing it read as "no answer".
+LOADED = 30
+
+
 def _docker_state(fake, ok: int, why: str = "") -> None:
     """A write check the lane runner made just now, so preflight reads it instead of checking."""
     (fake / "a" / ".fleet" / "docker-state").write_text(
@@ -341,12 +346,12 @@ def fake_workers(home, tmp_path, monkeypatch):
 
 def test_preflight_checks_each_worker_in_parallel(fake_workers):
     _, repo = fake_workers
-    r = preflight.run(cwd=str(repo))
+    r = preflight.run(cwd=str(repo), timeout=LOADED)
     assert r["ok"] == ["a"] and r["state"] == "ready"
     a, b = r["workers"]
     assert a["reachable"] and a["lane_runner"] and a["lanes_running"] == 0 and "setup" not in a
     assert not b["ok"] and "no lane runner" in b["why"]
-    assert r["secs"] < 3
+    within(r["secs"], 2.5, "preflight answers within its per-worker limit")
     assert "1/2 workers can take a job: a" in preflight.render(r)
 
 
@@ -356,19 +361,19 @@ def test_preflight_wants_the_repo_setup_and_docker_when_asked(fake_workers):
     (repo / ".fleet" / "worker-setup.sh").write_text("#!/bin/sh\ntrue\n")
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-qm", "setup"], check=True)
-    r = preflight.run(["a"], cwd=str(repo))
+    r = preflight.run(["a"], cwd=str(repo), timeout=LOADED)
     assert r["ok"] == [] and "web worker setup missing" in r["workers"][0]["why"]
     d = fake / "a" / ".fleet" / "setup" / "web"
     d.mkdir(parents=True)
     (d / "last.rc").write_text("0 abc 2026-12-16T00:00:00Z\n")
-    assert preflight.run(["a"], cwd=str(repo))["ok"] == ["a"]
+    assert preflight.run(["a"], cwd=str(repo), timeout=LOADED)["ok"] == ["a"]
     (d / "last.rc").write_text("2 abc 2026-12-16T00:00:00Z\n")
-    assert "failed (exit 2)" in preflight.run(["a"], cwd=str(repo))["workers"][0]["why"]
+    assert "failed (exit 2)" in preflight.run(["a"], cwd=str(repo), timeout=LOADED)["workers"][0]["why"]
     (d / "last.rc").write_text("0 abc 2026-12-16T00:00:00Z\n")
-    r = preflight.run(["a"], need_docker=True, cwd=str(repo))
+    r = preflight.run(["a"], need_docker=True, cwd=str(repo), timeout=LOADED)
     assert r["ok"] == ["a"] and r["workers"][0]["docker"]
     _docker_state(fake, 0, "engine did not answer in 10 s")
-    r = preflight.run(["a"], need_docker=True, cwd=str(repo))
+    r = preflight.run(["a"], need_docker=True, cwd=str(repo), timeout=LOADED)
     assert r["ok"] == [] and r["workers"][0]["why"] == "Docker down: engine did not answer in 10 s"
 
 
