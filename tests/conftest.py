@@ -31,15 +31,58 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 # Docker: no test reads or writes this machine's. A lane (fleet test on a worker) hands its shell a real
-# DOCKER_HOST, so clear it, and put a stand-in `docker` first on PATH: it names a socket nobody listens on
+# DOCKER_HOST, so clear it, and put a stand-in `docker` first on PATH: it names a stand-in engine's socket
 # and exits 99 on anything else. Set up at import too, so a tmux server a test starts inherits it.
 for _k in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"):
     os.environ.pop(_k, None)
 FAKE_DOCKER_DIR = tempfile.mkdtemp(prefix="fleet-docker-", dir="/tmp" if os.access("/tmp", os.W_OK) else None)
 atexit.register(shutil.rmtree, FAKE_DOCKER_DIR, ignore_errors=True)
 os.mkdir(os.path.join(FAKE_DOCKER_DIR, "bin"))
-with socket.socket(socket.AF_UNIX) as _s:
-    _s.bind(os.path.join(FAKE_DOCKER_DIR, "docker.sock"))  # the file stays after the close
+
+
+def _stand_in_engine(path: str) -> None:
+    """Answers what a lane runner asks on its own (/_ping before it hands a lane the socket, and the write
+    check's volume list, create and remove) as a working engine; refuses anything else and records it, so a
+    test that reaches it fails as one reaching the stand-in `docker` does."""
+    import threading
+
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(path)
+    srv.listen(64)
+
+    def answer(conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(5)
+            try:
+                head = conn.recv(4096).decode(errors="replace").split("\r\n", 1)[0]
+            except OSError:
+                return
+            method, _, rest = head.partition(" ")
+            path = rest.split(" ", 1)[0]
+            answers = {("GET", "/_ping"): (200, b"OK"), ("GET", "/volumes"): (200, b'{"Volumes":[]}'),
+                       ("POST", "/volumes/create"): (201, b"{}")}
+            code, body = answers.get((method, path), (204, b"") if method == "DELETE" and
+                                     path.startswith("/volumes/fleet-probe-") else (0, b""))
+            if code:
+                conn.sendall(b"HTTP/1.1 %d OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+                             % (code, len(body), body))
+                return
+            with open(os.path.join(FAKE_DOCKER_DIR, "refused"), "a") as f:
+                f.write(f"engine API: {head}\n")
+            conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=answer, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
+_stand_in_engine(os.path.join(FAKE_DOCKER_DIR, "docker.sock"))
 _stand_in = Path(FAKE_DOCKER_DIR, "bin", "docker")
 _stand_in.write_text(f"""#!/bin/sh
 case "$1 $2" in

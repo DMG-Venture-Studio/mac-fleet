@@ -464,6 +464,65 @@ esac
     assert got == want
 
 
+class Engine:
+    """A unix socket an engine would listen on: answering /_ping, accepting and never answering, or a file only."""
+
+    def __init__(self, path: Path, mode: str):
+        import threading
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.bind(str(path))
+        if mode == "file only":
+            self.sock.close()  # the file stays, as after an engine that crashed
+            return
+        self.sock.listen(8)
+        self.held: list[socket.socket] = []
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = self.sock.accept()
+                except OSError:
+                    return
+                if mode == "answers":
+                    conn.recv(4096)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                    conn.close()
+                else:
+                    self.held.append(conn)
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def close(self):
+        self.sock.close()
+
+
+@pytest.mark.parametrize("mode,engine", [("answers", True), ("file only", False), ("hangs", False), ("missing", False)])
+@pytest.mark.parametrize("entry", ["lane", "docker-env"])
+def test_a_lane_trusts_a_socket_only_when_an_engine_answers_on_it(worker, mode, engine, entry):
+    """The socket file alone is not an engine: what a lane gets, and what `lane docker-env` says it gets, are the
+    context's socket only when something answers there, and otherwise a named reason before the command runs."""
+    (worker.bin / "curl").unlink()  # the real curl, against a real socket
+    short = Path(tempfile.mkdtemp(prefix="e", dir="/tmp"))
+    sock = short / "s"
+    served = None if mode == "missing" else Engine(sock, mode)
+    worker.set("endpoint", f"unix://{sock}")
+    try:
+        if entry == "docker-env":
+            res = worker.run("docker-env")
+            assert res.returncode == (0 if engine else 3)
+            assert (res.stdout.strip() == f"DOCKER_HOST=unix://{sock}") is engine
+        else:
+            log = worker.lane_run("s1", 'echo "ran host=${DOCKER_HOST:-unset}"')
+            ran = log.index("ran host=")
+            assert (f"ran host=unix://{sock}" in log) is engine
+            assert ("ran host=unset" in log) is not engine
+            assert any(x.startswith("lane:") for x in log[:ran].splitlines()) is not engine
+    finally:
+        if served:
+            served.close()
+        shutil.rmtree(short, ignore_errors=True)
+
+
 # ---------- test times belong to the repository ----------
 
 def test_clones_and_worktrees_share_an_identity(tmp_path):

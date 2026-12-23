@@ -14,7 +14,7 @@
 #   lane clean <id>                          release the slot (or remove the worktree) and the lane dir (branch stays)
 #   lane count | lane repos
 #   lane features                            what this runner can do (the probe reads it)
-#   lane docker-env                          DOCKER_HOST=<the active context's endpoint> and its TLS
+#   lane docker-env                          what a lane gets: DOCKER_HOST=<the active context's endpoint> and its TLS
 #                                            settings, or why there is no engine (exit 3)
 #   lane docker-check [--refresh]            the last write check of the Docker engine; --refresh makes one
 #   lane gc-scan                             TSV of lanes, lane branches, compose projects left by removed checkouts
@@ -163,6 +163,23 @@ docker_apply() { # <docker_env output>: export the endpoint and exactly its TLS 
   while IFS= read -r line; do [ -z "$line" ] || export "${line?}"; done <<EOF_ENV
 $1
 EOF_ENV
+}
+
+docker_lane_env() { # what a lane gets: docker_env, and for a socket, only when an engine answers on it
+  local env_line ep rc=0
+  env_line="$(docker_env)" || { echo "$env_line"; return 3; }
+  ep="$(docker_endpoint "$env_line")"
+  case "$ep" in
+    unix://*)
+      # A crashed engine can leave its socket file behind: ask, rather than trust the file.
+      curl -s -o /dev/null -m 3 --unix-socket "${ep#unix://}" http://localhost/_ping 2>/dev/null || rc=$?
+      case "$rc" in
+        0) ;;
+        28) echo "no Docker engine here (the engine on \`${ep#unix://}\` did not answer in 3 s)"; return 3 ;;
+        *) echo "no Docker engine here (no engine listens on \`${ep#unix://}\`)"; return 3 ;;
+      esac ;;
+  esac
+  echo "$env_line"
 }
 
 docker_group() { # run docker for a tcp/ssh endpoint in its own process group, SIGKILLed at 10 s (exit 124)
@@ -501,7 +518,7 @@ cmd_run() { # runs inside tmux
     # Libraries dial DOCKER_HOST or the default socket, never the CLI's context: hand them the context's
     # endpoint. The shell files and the command can still set their own.
     local docker_line
-    if docker_line="$(docker_env)"; then docker_apply "$docker_line"; else echo "lane: $docker_line" | tee -a "$dir/log"; fi
+    if docker_line="$(docker_lane_env)"; then docker_apply "$docker_line"; else echo "lane: $docker_line" | tee -a "$dir/log"; fi
   fi
   local block=""
   unset FLEET_PORT_BASE FLEET_PORT_COUNT
@@ -798,7 +815,7 @@ case "$sub" in
   count) cmd_count ;;
   repos) cmd_repos ;;
   features) echo "$FEATURES" ;;
-  docker-env) docker_env ;;
+  docker-env) docker_lane_env ;;
   docker-check) cmd_docker_check "$@" ;;
   *) sed -n '2,36p' "$0"; exit 2 ;;
 esac
