@@ -16,7 +16,7 @@ import re
 import subprocess
 import time
 
-from . import remote, status
+from . import place, remote, status
 from .specs import parse_kv
 
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -26,9 +26,12 @@ SCRIPT = r"""
 L=.fleet/bin/lane
 if [ -x "$L" ]; then echo lane_runner=1; echo "lanes_running=$($L count 2>/dev/null)"; else echo lane_runner=0; fi
 set -- $(df -k / | tail -n 1); echo "disk_free_kb=$4"
-S=; for s in "$HOME/.orbstack/run/docker.sock" /var/run/docker.sock; do if [ -S "$s" ]; then S=$s; break; fi; done
-if [ -n "$S" ] && curl -s -m 1 --unix-socket "$S" http://localhost/_ping 2>/dev/null | grep -q OK; then echo docker=1
-elif [ -n "$S" ]; then echo docker=0; echo docker_sock=1; else echo docker=0; fi
+case " $("$L" features 2>/dev/null </dev/null) " in
+  *" docker-check "*) "$L" docker-check 2>/dev/null </dev/null | grep '^docker' ;;   # what `fleet probe` reads
+  *) S=; for s in "$HOME/.orbstack/run/docker.sock" /var/run/docker.sock; do if [ -S "$s" ]; then S=$s; break; fi; done
+     if [ -n "$S" ] && curl -s -m 1 --unix-socket "$S" http://localhost/_ping 2>/dev/null | grep -q OK; then echo docker=1
+     elif [ -n "$S" ]; then echo docker=0; echo docker_sock=1; else echo docker=0; fi ;;
+esac
 echo "load1=$( (sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}') || cut -d' ' -f1 /proc/loadavg 2>/dev/null)"
 R=__REPO__
 if [ -n "$R" ]; then
@@ -83,7 +86,7 @@ def check(host: str, repo: str | None, need_docker: bool, timeout: float) -> dic
     except ValueError:
         disk = 0
     out.update(reachable=True, lane_runner=d.get("lane_runner") == "1", disk_free_gb=disk,
-               docker=d.get("docker") == "1", lanes_running=int(d.get("lanes_running") or 0) if (d.get("lanes_running") or "").isdigit() else 0,
+               docker=d.get("docker") == "1", docker_why=d.get("docker_why", ""), lanes_running=int(d.get("lanes_running") or 0) if (d.get("lanes_running") or "").isdigit() else 0,
                load1=d.get("load1") or "")
     if repo:
         rc = d.get("setup_rc", "missing")
@@ -94,7 +97,9 @@ def check(host: str, repo: str | None, need_docker: bool, timeout: float) -> dic
     if disk < MIN_DISK_GB:
         problems.append(f"only {disk} GB disk free")
     if need_docker and not out["docker"]:
-        problems.append("Docker isn't answering" + (" (socket there, engine asleep?)" if d.get("docker_sock") else ""))
+        why = place.docker_reason(out)
+        problems.append(f"Docker down: {why}" if why else
+                        "Docker isn't answering" + (" (socket there, engine asleep?)" if d.get("docker_sock") else ""))
     if repo and out.get("setup") != "ok":
         problems.append(f"{repo} worker setup {out['setup']} (fleet up)")
     out["ok"] = not problems

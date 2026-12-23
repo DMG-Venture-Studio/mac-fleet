@@ -28,7 +28,7 @@ L1=$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}'); [ -n "$L1" ] || L1=$(
 if pmset -g ps 2>/dev/null | grep -q "Battery Power"; then echo on_ac=0; else echo on_ac=1; fi
 S=$(pmset -g therm 2>/dev/null | awk -F'= ' '/CPU_Speed_Limit/ {print $2}'); echo "cpu_speed_limit=${S:-100}"
 set -- $(df -k / | tail -n 1); echo "disk_free_kb=$4"
-if [ -S "$HOME/.orbstack/run/docker.sock" ] || [ -S /var/run/docker.sock ]; then echo docker=1; else echo docker=0; fi
+case " $("$L" features 2>/dev/null </dev/null) " in *" docker-check "*) "$L" docker-check 2>/dev/null </dev/null | grep '^docker' ;; *) if [ -S "$HOME/.orbstack/run/docker.sock" ] || [ -S /var/run/docker.sock ]; then echo docker=1; else echo docker=0; fi ;; esac
 B=$(sysctl -n kern.boottime 2>/dev/null </dev/null | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p'); [ -n "$B" ] || B=$(awk '/^btime/ {print $2}' /proc/stat 2>/dev/null </dev/null); echo "boot_ts=$B"
 D="$HOME/.fleet/lanes"; IDS=; OK=1; N=0
 if [ -d "$D" ]; then IDS=$(ls -1 "$D" 2>/dev/null </dev/null) || OK=0; fi
@@ -127,6 +127,7 @@ def parse_probe(text: str, tools: list[str], cfg: config.Config | None = None) -
         "cpu_speed_limit": _f(d.get("cpu_speed_limit"), 100),
         "disk_free_gb": int(_f(d.get("disk_free_kb")) // (1024 * 1024)),
         "docker": d.get("docker") == "1",
+        "docker_why": d.get("docker_why", ""),
         "lane_runner": d.get("lane_runner") == "1",
         "lanes_running": int(_f(d.get("lanes_running"))),
         "boot_ts": int(_f(d.get("boot_ts"))) or None,

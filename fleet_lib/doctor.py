@@ -19,7 +19,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config, discover, lanes, logs, mesh, pins, probe, queue, remote
+from . import config, discover, lanes, logs, mesh, pins, place, probe, queue, remote
 from . import specs as sp
 from . import worker_setup as ws
 
@@ -181,7 +181,12 @@ def check_hosts(cfg: config.Config, views: list[dict], since: float) -> list[Fin
                     last = (r.get("output") or [""])[-1][:160]
                     add("warn", "worker setup", f"{r['repo']}'s {ws.SCRIPT} failed (exit {r.get('rc')})" + (f": {last}" if last else ""),
                         f"Read {r.get('log')}, fix the script in {r['repo']}, commit it, then `fleet up --only {n}`")
-        if "orbstack" in prof_casks and not v.get("docker"):
+        why = place.docker_reason(v)
+        if not v.get("docker") and why:
+            add("warn", "docker", f"Docker down: {why}",
+                "Open OrbStack once on that Mac, or fix its Docker context. A repository whose tests dial Docker should "
+                "declare `test_needs = {docker = true}` ([repos.<name>] in fleet.toml), or a shard can still land here")
+        elif "orbstack" in prof_casks and not v.get("docker"):
             add("warn", "docker", "OrbStack is installed but not running, so there's no Docker engine", "Open OrbStack once on that Mac")
         if (v.get("link") or {}).get("class") == "relay":
             add("info", "link", "Traffic is relayed through Tailscale's servers, not direct",
