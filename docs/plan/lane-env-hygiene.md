@@ -1,5 +1,11 @@
 # lane-env-hygiene
 
+Taken: docker-down-keeps-plain-shards: "refuse only jobs and shards that need Docker (needs.docker, --docker, a repository's test_needs); a suite with no Docker tests would otherwise lose a worker for nothing. Cost: a repository whose suite dials Docker without declaring test_needs = {docker = true} can still get a shard there and fail, as it can today on a worker with no Docker; fleet doctor's warning names the declaration." Taken on its recommendation under the standing order of 2026-12-23; not answered by the owner, who may overrule it through /serial-build:intake.
+
+Taken: here-shards-port-ranges: "leave them out of this gate, which is about lanes; the fleet-offload skill tells callers a missing FLEET_PORT_BASE means "pick your own ports"." Taken on its recommendation under the standing order of 2026-12-23; not answered by the owner, who may overrule it through /serial-build:intake.
+
+Taken: port-block-size: "keep it; a worker holds at most 8 lanes today; more can come from a later [repos.<repo>] setting." Taken on its recommendation under the standing order of 2026-12-23; not answered by the owner, who may overrule it through /serial-build:intake.
+
 Acceptance: An agent runs, in a lane on each worker whose Docker is up, a test that dials Docker as a client library does (`DOCKER_HOST`, else the default socket) and sees it answer through that worker's active context; runs two lanes at once on one worker that each print their port range and sees the ranges differ; runs a suite on the fleet from a second checkout of a repository that already has test times and sees the summary say no durations were guessed and its Docker test pass in a lane; and sees a Docker context with no engine behind it read as Docker down with the reason, the lane runner naming the missing engine: "Test lanes see the same world CI does."
 
 Demo by: agent (exact outputs; the owner demos the stage, see `project-scope`)
