@@ -121,6 +121,12 @@ def _no_wrapper_outlives_its_test():
     alive = dict(mine)
     while alive and time.time() < end:
         for pid in list(alive):
+            try:  # a wrapper this process spawned stays a zombie, still "there" to kill(0), until it is reaped
+                if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                    del alive[pid]
+                    continue
+            except ChildProcessError:
+                pass  # not our child (a placer started it): kill(0) tells
             try:
                 os.kill(pid, 0)
             except OSError:
