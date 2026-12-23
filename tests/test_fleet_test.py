@@ -281,6 +281,20 @@ def test_fleet_test_runs_here_when_no_worker_fits(suite, monkeypatch, capsys):
     assert lanes.all_leases() == []
 
 
+def test_fleet_test_remote_only_exits_120_and_runs_nothing_here(suite, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_decide", lambda *a, **k: Decision(None, "no host fits", [], {"w1": "on battery"},
+                                                                       {"w1": "misfit"}))
+    rc, out, err = _test(capsys, "--remote-only", "--", "-m", "not serial", "tests/test_math.py")
+    assert rc == wait.NOTHING_FITS and out == "" and "running here" not in err
+    assert "fleet: FLEET-ERROR 120 nothing_fits: no worker fits (w1: on battery); not running it here (--remote-only)" in err
+    assert lanes.all_leases() == []
+
+
+def test_fleet_test_remote_only_and_here_contradict(suite, capsys):
+    rc, out, err = _test(capsys, "--remote-only", "--here", "--", "tests/test_math.py")
+    assert rc == 2 and "contradict" in err and "running here" not in err
+
+
 def test_fleet_test_script_reads_ids_from_a_file():
     text = testrun.script("pkg", ["uv", "run", "pytest"], ["-m", "not slow"], "shard", numprocesses='"$FLEET_CPUS"')
     assert 'FLEET_TEST_IDS="$_fo/payload/files/test-ids"' in text and "cd pkg || exit 1" in text
@@ -314,6 +328,17 @@ def test_fleet_test_runs_a_shard_here_when_its_hand_off_fails(suite, capsys):
     assert rc == 1 and r["counts"] == {"passed": 8, "failed": 1, "skipped": 1}
     assert sorted(s["host"] for s in r["shards"]) == ["local", "w1"]
     assert "runs here: hand-off to w2 failed" in err and "FLEET-ERROR" not in err
+
+
+@needs_tmux
+def test_fleet_test_remote_only_never_runs_a_shard_here_when_its_hand_off_fails(suite, capsys):
+    (suite.parent / "hosts" / "w2" / ".fleet" / "bin" / "lane").unlink()  # w2 can't take the hand-off
+    rc, out, err = _test(capsys, "--json", "--remote-only", "--collect-local", "--shards", "2", "--",
+                         "-m", "not serial", "tests")
+    r = json.loads(out)
+    assert rc == wait.DISPATCH_ERROR and "runs here" not in err
+    refused = [s for s in r["shards"] if s["host"] == "local"]  # the shard w2 failed to take
+    assert refused and all(s["state"] == "dispatch_error" and not s.get("rc") for s in refused), r["shards"]
 
 
 def test_plugin_adds_ids_once_and_leaves_them_for_xdist_workers(tmp_path, monkeypatch):

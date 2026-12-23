@@ -10,6 +10,7 @@ import json
 import time
 
 from fleet_lib import config
+import reap
 from test_detach import _detach, _wait, nowhere  # noqa: F401  (fixture)
 from test_offload import worker  # noqa: F401  (fixture)
 from test_red_delta2_any_order_exit_tail import _ended
@@ -25,7 +26,7 @@ def test_wait_any_returns_the_earliest_finisher_after_both_ended(nowhere, capsys
     gos = {}
     for h in (fast, slow):
         gos[h] = nowhere.parent / f"go-{h}"
-        rc, out, err = _detach("--id", h, "--", f"while [ ! -e {gos[h]} ]; do sleep 0.01; done; echo {h[:4]}",
+        rc, out, err = _detach("--id", h, "--", reap.hold(gos[h]) + f"echo {h[:4]}",
                                capsys=capsys)
         assert (rc, out) == (0, f"{h}\n"), err
     gos[fast].touch()

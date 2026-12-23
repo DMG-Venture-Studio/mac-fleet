@@ -127,3 +127,9 @@ def _no_wrapper_outlives_its_test():
                 del alive[pid]
         time.sleep(0.1)
     assert not alive, f"detached local jobs still running after the test: {sorted(alive.values())}"
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Every detached job a test started here is stopped when the suite ends, however the test ended."""
+    import reap
+    reap.reap()
