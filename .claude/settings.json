@@ -1,6 +1,20 @@
 {
-  "worktree": { "baseRef": "head", "symlinkDirectories": [".venv"] },
+  "worktree": {
+    "baseRef": "head",
+    "symlinkDirectories": [
+      ".venv"
+    ]
+  },
   "enabledPlugins": {
     "serial-build@serial-build-harness": true
+  },
+  "extraKnownMarketplaces": {
+    "serial-build-harness": {
+      "source": {
+        "source": "github",
+        "repo": "DMG-Venture-Studio/serial-build-harness"
+      },
+      "autoUpdate": true
+    }
   }
 }
