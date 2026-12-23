@@ -281,19 +281,31 @@ def _stale_reservation(lease: dict) -> bool:
         not _pid_alive(lease.get("pid")) or time.time() - lease.get("created_ts", 0) > RESERVE_MAX_S)
 
 
+_lease_text: dict[str, tuple[tuple, str]] = {}  # path -> (stat, text) of the leases last read; see all_leases
+
+
 def all_leases() -> list[dict]:
+    """Every lease, oldest first. Placement asks many times under lock(), and thousands of ended leases pile up,
+    so a file whose stat has not changed is not read again (save() replaces the file: a new inode each time)."""
     if not config.LANES.exists():
         return []
-    out = []
+    out, seen = [], {}
     for p in config.LANES.glob("*.json"):
         try:
-            lease = json.loads(p.read_text())
+            st = p.stat()
+            stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+            old = _lease_text.get(str(p))
+            text = old[1] if old and old[0] == stamp else p.read_text()
+            lease = json.loads(text)
         except (OSError, ValueError):
             continue  # removed or being replaced under us
+        seen[str(p)] = (stamp, text)
         if _stale_reservation(lease):
             p.unlink(missing_ok=True)  # its `fleet exec` died before the hand-off finished
             continue
         out.append(lease)
+    _lease_text.clear()
+    _lease_text.update(seen)
     return sorted(out, key=lambda x: x["created_ts"])
 
 
