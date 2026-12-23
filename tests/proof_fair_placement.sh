@@ -91,7 +91,7 @@ assert max(first_start.values()) < min(first_end.values()), "one run had ended a
 # (2) Nothing to run on: an empty home, then a home whose only worker cannot be reached.
 two() { # name home
   mkdir -p "$2/state"
-  cp "$here/fleet.toml" "$2/fleet.toml"
+  sed 's/^# load_max_per_core = .*/load_max_per_core = 1000/' "$here/fleet.toml" >"$2/fleet.toml" # a busy main Mac must not hang a run-here step
   [ -z "${3:-}" ] || printf '{"%s": {"hostname": "unroutable", "ip": "192.0.2.1", "user": "nobody"}}\n' "$3" >"$2/state/known.json"
   (cd "$tmp/C" && FLEET_HOME="$2" "$here/fleet" test -q --json --shards 4 --cpus 2 --runner "$runner" -- tests/test_quick.py \
      >"$tmp/$1.json" 2>"$tmp/$1.err") || fail "(2) $1: exit $?: $(tail -3 "$tmp/$1.err")"

@@ -188,7 +188,7 @@ def test_local_detach_runs_the_snapshot_not_the_live_tree(nowhere, capsys):
     (repo / "a.txt").write_text("edited after\n")  # the live tree moves on; the job must not see it
     rc, out, err = _wait("--any", "loc", capsys=capsys)
     assert rc == 3 and out == "at detach\npresent\n" and "loc failed rc=3" in err
-    assert not (config.STATE / "detached" / "loc" / "tree").exists()
+    assert not (config.STATE / "detached" / "loc" / detach.TREE).exists()
     assert _wait("loc", capsys=capsys)[:2] == (3, "at detach\npresent\n")
 
 
@@ -329,3 +329,32 @@ def test_wait_hands_back_jobs_in_finishing_order_whichever_poll_they_end_during(
     first_to_last = sorted(ends, key=ends.__getitem__)
     rc, out = _scripted_wait(monkeypatch, capsys, ends, any_)
     assert out == (first_to_last[:1] if any_ else first_to_last)
+
+
+def test_fleet_stop_ends_a_local_job_and_its_children_with_143(nowhere, capsys):
+    import os
+    import signal
+    _detach("--id", "stp", "--", "sleep 300 & echo $! > child.pid; wait", capsys=capsys)
+    end = time.time() + 20
+    while time.time() < end and not (detach.record("stp") or {}).get("wrapper_pid"):
+        time.sleep(0.1)
+    tree = config.STATE / "detached" / "stp" / detach.TREE
+    pid_file = tree / "child.pid"
+
+    def written() -> str:
+        try:
+            return pid_file.read_text().strip()  # empty while the shell is still writing it
+        except OSError:
+            return ""
+
+    while time.time() < end and not written():
+        time.sleep(0.1)
+    log = config.STATE / "detached" / "stp" / "log"
+    assert written(), f"the job never wrote child.pid in its tree; log: {log.read_text() if log.exists() else '-'}"
+    child = int(written())
+    assert cli.main(["stop", "stp"]) == 0
+    rc, out, err = _wait("stp", capsys=capsys)
+    assert rc == 143
+    time.sleep(0.3)
+    with pytest.raises(OSError):
+        os.kill(child, signal.SIGKILL if False else 0)

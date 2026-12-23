@@ -49,12 +49,18 @@ def write_state(state: Path, hosts=None, age=120, known=("a", "b"), history=None
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
-    """Point every path status reads at a fresh driver home, and make this Mac not look like a worker."""
+    """Point every path status reads at a fresh driver home, and make this Mac not look like a worker.
+
+    Every config path under the suite's state folder moves, not a hand-picked few: status also counts the live
+    `fleet test` runs (TEST_RUNS), the lanes, the local jobs and the detached ones, and another test's
+    leftovers there must not show in this one's figures."""
     state = tmp_path / "state"
-    for attr, val in (("STATE", state), ("KNOWN", state / "known.json"), ("HOSTS", state / "hosts"),
-                      ("PROBE", state / "probe.json"), ("PROBE_HISTORY", state / "logs" / "probe.jsonl"),
-                      ("LANES", state / "lanes"), ("CONFIG", tmp_path / "fleet.toml")):
-        monkeypatch.setattr(config, attr, val)
+    old = config.STATE
+    for attr in dir(config):
+        val = getattr(config, attr)
+        if attr.isupper() and isinstance(val, Path) and (val == old or old in val.parents):
+            monkeypatch.setattr(config, attr, state / val.relative_to(old))
+    monkeypatch.setattr(config, "CONFIG", tmp_path / "fleet.toml")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("FLEET_HOSTNAME_OVERRIDE", "driver-mac")
     monkeypatch.setenv("FLEET_STATUS_REFRESH", "0")
@@ -450,3 +456,56 @@ def test_call_counting_hook_tests_hold_when_fleet_is_slow_to_start(home, tmp_pat
     plain = test_status._fake_fleet
     monkeypatch.setattr(test_status, "_fake_fleet", lambda path, body: plain(path, f"sleep {start}; " + body))
     COUNTING_TESTS[name](home, tmp_path)
+
+
+# ---------- the main Mac and the lane figure ----------
+
+def test_status_names_the_main_mac_and_the_lane_figure(home, monkeypatch, capsys):
+    monkeypatch.setenv("FLEET_TEST_LOAD", "9.6/8")
+    write_state(home / "state", [up("a", 1, cpus=8, lanes_capacity=6), up("b", 3, cpus=8, lanes_capacity=6)])
+    s = status.summary()
+    assert s["main_mac"]["safe"] is True and s["main_mac"]["load1"] == 9.6
+    assert s["lanes_for_new_caller"] == {"free": 8, "share": 8, "runs": 0}
+    assert status.run(brief_only=True, refresh=False) == 0
+    out = capsys.readouterr().out
+    assert "this Mac: load 9.6 on 8 cores (1.2 per core, limit 1.5): safe to start another local driver or stack: yes" in out
+    assert "a new caller may take 8 of 8 free lanes (fair share beside 0 runs)" in out
+
+
+def test_lane_figure_counts_threads_as_placement_does(home):
+    write_state(home / "state", [up("a", 0, cpus=2, lanes_capacity=6)])
+    assert status.summary()["lanes_for_new_caller"]["free"] == 2
+
+
+def test_lane_figure_is_zero_on_a_full_fleet(home):
+    write_state(home / "state", [up("a", 6), up("b", 6)])
+    assert status.summary()["lanes_for_new_caller"] == {"free": 0, "share": 0, "runs": 0}
+
+
+def test_share_is_max_min_beside_counted_runs(home, monkeypatch):
+    from fleet_lib import fairshare
+    monkeypatch.setattr(config, "TEST_RUNS", home / "state" / "test-runs")
+    write_state(home / "state", [up("a", 0, cpus=16, lanes_capacity=6), up("b", 0, cpus=16, lanes_capacity=6)])
+    fairshare.write("r1", "waiting", shards=100)
+    f = status.summary()["lanes_for_new_caller"]
+    assert (f["free"], f["runs"], f["share"]) == (12, 1, 6)
+    assert fairshare.newcomer_share([], 0) == (0, 0)
+
+
+def test_can_start_exit_codes(home, monkeypatch, capsys):
+    monkeypatch.setenv("FLEET_TEST_LOAD", "14.0/8")
+    assert status.run(can_start_only=True) == 1
+    assert "no: load 14.0 is over 12.0" in capsys.readouterr().out
+    monkeypatch.setenv("FLEET_TEST_LOAD", "12.0/8")
+    assert status.run(can_start_only=True) == 0
+    monkeypatch.setenv("FLEET_TEST_LOAD", "garbage")
+    assert status.run(can_start_only=True) == 2
+    assert "unreadable" in capsys.readouterr().out
+
+
+def test_can_start_counts_a_local_run_started_just_now(home, monkeypatch):
+    from fleet_lib import local
+    monkeypatch.setenv("FLEET_TEST_LOAD", "10.0/8")
+    assert status.run(can_start_only=True) == 0
+    local.record_local_run(3, pid=os.getppid())
+    assert status.run(can_start_only=True) == 1

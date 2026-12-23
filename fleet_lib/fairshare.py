@@ -138,3 +138,18 @@ def share_now(me: str, views: list[dict], needs: Needs, since_ts: float, pending
     pending = lanes.pending_by_host(since_ts) if pending is None else pending
     pool = pool_slots(views, needs, pending, lanes.cpus_by_host(), held)
     return share_shards(recs, me, pool, holding)
+
+
+def newcomer_share(recs: list[dict], pool: int, holding: dict[str, int] | None = None) -> tuple[int, int]:
+    """(share, runs) for a caller that wants everything: max-min over the counted runs plus it, at most
+    `pool`, 0 when nothing is free. Runs that already placed keep what they hold, off the top."""
+    holding = holding or {}
+    counted = [r for r in recs if r.get("state") in COUNTED]
+    placed = [r for r in counted if holding.get(r["run"])]
+    pool = max(0, pool - sum(holding[r["run"]] for r in placed))
+    waiting = [r for r in counted if r not in placed]
+    if pool < 1:
+        return 0, len(counted)
+    wants = {r["run"]: float(r.get("lanes") or r.get("shards") or pool) for r in waiting}
+    wants["\0new"] = float(pool)
+    return min(pool, max(1, math.floor(max_min(wants, pool)["\0new"] + 1e-9))), len(counted)

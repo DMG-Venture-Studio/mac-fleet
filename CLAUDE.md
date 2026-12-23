@@ -13,7 +13,7 @@ systems decoupled: `.claude/rules/serial-build.md`, which always loads.
 - A test must never touch the real machine it runs on: no real deploy, no real keys, no real tmux server, no real fleet state.
   Tests run on the workers too.
 - Never run `fleet up` or `fleet rm` without the owner's standing approval or a go-ahead.
-- The fleet stays optional: a session that cannot reach a worker runs the work locally and carries on.
+- The fleet stays optional: a session that cannot reach a worker runs the work locally, at once with `--here` when the main Mac is busy, and carries on.
 
 ## Where things live
 

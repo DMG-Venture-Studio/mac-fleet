@@ -28,6 +28,113 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 
+import pytest  # noqa: E402 - after the environment above is set
+
+
+@pytest.fixture(autouse=True)
+def _no_real_machine_load(monkeypatch):
+    """Every test sees a quiet 8-core Mac and a process that fails if it reads the real load."""
+    monkeypatch.setenv("FLEET_TEST_LOAD", "0.0/8")
+
+    def real_load(*_):
+        raise AssertionError("a test read the real machine's load: set FLEET_TEST_LOAD instead")
+
+    monkeypatch.setattr(os, "getloadavg", real_load)
+
+
+@pytest.fixture(autouse=True)
+def _no_load_record_carries_over():
+    """This process's own local-run record counts in its next load check; one test's runs must not weigh on the next."""
+    from fleet_lib import config
+
+    def clear():
+        for f in (config.STATE / "local-jobs").glob(f"{os.getpid()}.*json"):
+            f.unlink(missing_ok=True)
+
+    clear()
+    yield
+    clear()
+
+
+FAKE_BOOT_AGE_S = 30 * 86400
+
+
+@pytest.fixture(autouse=True)
+def _no_real_boot_time(request, monkeypatch):
+    """A probe run on this machine (local transport) reports a boot a month ago, not the real one.
+
+    A test of the script's own boot line opts out with `@pytest.mark.real_boot_line` and fakes `sysctl`.
+    """
+    if request.node.get_closest_marker("real_boot_line"):
+        return
+    import re
+    import time
+
+    from fleet_lib import probe
+
+    line = re.search(r'^B=.*boot_ts=\$B"$', probe.PROBE_SCRIPT, re.M)
+    assert line, "the probe script's boot line moved: update this fixture"
+    fake = f'echo "boot_ts={int(time.time()) - FAKE_BOOT_AGE_S}"'
+    monkeypatch.setattr(probe, "PROBE_SCRIPT", probe.PROBE_SCRIPT.replace(line.group(0), fake))
+
+
+@pytest.fixture(autouse=True)
+def _no_real_power_source(monkeypatch):
+    """A probe run on this machine (local transport) reports mains power: placement refuses a worker on battery,
+    so on an unplugged Mac every test that places a lane on the fake worker would run it here instead."""
+    from fleet_lib import probe
+
+    lines = [x for x in probe.PROBE_SCRIPT.splitlines() if x.startswith("if pmset -g ps")]
+    assert len(lines) == 1, "the probe script's power line moved: update this fixture"
+    monkeypatch.setattr(probe, "PROBE_SCRIPT", probe.PROBE_SCRIPT.replace(lines[0], "echo on_ac=1"))
+
+
+@pytest.fixture(autouse=True)
+def _no_wrapper_outlives_its_test():
+    """A detached local job a test started must not outlive it: signal each wrapper, then fail naming any left."""
+    import json
+    import signal
+    import time
+
+    from fleet_lib import config
+
+    def wrappers() -> dict[int, str]:
+        found = {}
+        for rec in (config.STATE / "detached").glob("*/record.json"):
+            try:
+                pid = json.loads(rec.read_text()).get("wrapper_pid")
+            except (OSError, ValueError):
+                continue
+            if pid:
+                found[int(pid)] = rec.parent.name
+        return found
+
+    before = wrappers()
+    yield
+    mine = {p: h for p, h in wrappers().items() if p not in before}
+    for pid in mine:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    end = time.time() + 15
+    alive = dict(mine)
+    while alive and time.time() < end:
+        for pid in list(alive):
+            try:  # a wrapper this process spawned stays a zombie, still "there" to kill(0), until it is reaped
+                if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                    del alive[pid]
+                    continue
+            except ChildProcessError:
+                pass  # not our child (a placer started it): kill(0) tells
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                del alive[pid]
+        time.sleep(0.1)
+    assert not alive, f"detached local jobs still running after the test: {sorted(alive.values())}"
+
+
 def pytest_sessionfinish(session, exitstatus):
     """Every detached job a test started here is stopped when the suite ends, however the test ended."""
     import reap

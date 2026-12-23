@@ -138,7 +138,7 @@ def test_nothing_fits_runs_here(worker, tmp_path, monkeypatch, capsys):
     assert _run(_job(tmp_path, worker, 'echo "local=$FLEET_LOCAL cpus=$FLEET_CPUS"; exit 6')) == 6
     out, err = capsys.readouterr()
     assert out == "local=1 cpus=1\n"
-    assert err.strip().splitlines() == ["fleet: no worker reachable; running here instead"]
+    assert [x for x in err.splitlines() if "from the defaults" not in x] == ["fleet: no worker reachable; running here instead"]
     assert lanes.all_leases() == []
 
 
@@ -177,8 +177,9 @@ def test_timeout_needs_wait(worker, tmp_path):
 
 def test_exit_codes_are_distinct_and_documented():
     from test_offload import ROOT
-    codes = list(wait.EXIT.values())
-    assert len(set(codes)) == len(codes)
+    codes = sorted(set(wait.EXIT.values()))
+    assert wait.EXIT["main_mac_busy"] == wait.EXIT["nothing_fits"]  # both: "nothing was started, nothing ran here"
+    assert len(set(wait.EXIT) - {"main_mac_busy"}) == len(codes)
     readme = (ROOT / "README.md").read_text()
     for code in codes:
         assert f"{code} " in readme

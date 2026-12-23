@@ -81,7 +81,8 @@ ADMIN_KEY = KEYS / "admin"
 LOGS = STATE / "logs"  # everything fleet-doctor reads lives here, on the driver
 LANE_LOGS = LOGS / "lanes"
 DURATIONS = STATE / "durations"  # `fleet test`: what each test took last time, per repo
-COLLECT_CACHE = STATE / "collect-cache"  # `fleet test`: each repo's collected test ids, by what they depend on
+NOINDEX = ".noindex"  # Spotlight skips a folder with this ending; see decision `spotlight-skip`
+COLLECT_CACHE = STATE / ("collect-cache" + NOINDEX)  # `fleet test`: each repo's collected test ids, by what they depend on
 TEST_RUNS = STATE / "test-runs"  # `fleet test`: each run's merged junit, shard logs and summary
 WORKER_LOGS = LOGS / "workers"
 CMD_LOG = LOGS / "fleet.jsonl"
@@ -99,6 +100,18 @@ SCOPE_RE = re.compile(r"^[A-Za-z0-9._-]+$")  # a Doppler project or config name
 SECRET_PROVIDERS = ("", "doppler")
 
 
+def remove_noindexed(path: Path) -> None:
+    """Remove a folder fleet names with NOINDEX, and its copy under the name it had before (decision spotlight-skip)."""
+    shutil.rmtree(path, ignore_errors=True)
+    retire_old_name(path)
+
+
+def retire_old_name(path: Path) -> None:
+    """Remove the folder `path` was called before it took NOINDEX, if one is still on disk."""
+    if path.name.endswith(NOINDEX):
+        shutil.rmtree(path.with_name(path.name.removesuffix(NOINDEX)), ignore_errors=True)
+
+
 @dataclass
 class Secrets:
     """[secrets] in fleet.toml: where lanes get secrets. Only names live here, never values."""
@@ -106,6 +119,21 @@ class Secrets:
     project: str = ""  # Doppler project; leave empty with a service token (it is scoped already)
     config: str = ""  # Doppler config
     names: list[str] = field(default_factory=list)  # names every probe checks, so doctor can warn early
+
+
+DEFAULT_LOAD_MAX_PER_CORE = 1.5  # [local] load_max_per_core; decision `load-threshold` replaces it once measured
+
+
+def load_local(raw: dict | None) -> float:
+    """[local] load_max_per_core in fleet.toml: load per core above which this Mac starts no more fleet work."""
+    raw = dict(raw or {})
+    unknown = sorted(set(raw) - {"load_max_per_core"})
+    if unknown:
+        raise ValueError(f"[local] in fleet.toml: unknown keys {', '.join(unknown)} (it takes load_max_per_core)")
+    v = raw.get("load_max_per_core", DEFAULT_LOAD_MAX_PER_CORE)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0 or v != v or v == float("inf"):
+        raise ValueError(f"[local] load_max_per_core must be a number above 0, not {v!r}")
+    return float(v)
 
 
 @dataclass
@@ -138,6 +166,7 @@ class Config:
     test: dict = field(default_factory=dict)  # [test]: `fleet test` (runner, serial_markers, max_shards, min_shard_s)
     agent_allow_bypass: bool = False  # [agent] allow_bypass: agent roles may use bypassPermissions without each job saying so
     agent_models: list[str] = field(default_factory=list)  # [agent] models: model ids lanes may use (empty: agents.DEFAULT_MODELS)
+    load_max_per_core: float = DEFAULT_LOAD_MAX_PER_CORE  # [local] load_max_per_core: the main Mac's busy line
 
 
 def check_secret_names(names, where: str = "secrets") -> list[str]:
@@ -189,6 +218,12 @@ def ensure_config() -> Path:
     return CONFIG
 
 
+def load_unwritten() -> Config:
+    """The Config the next run reads, refused the same way, without creating fleet.toml: for read-only commands."""
+    first_run = not CONFIG.exists() and HOME.mode != "checkout" and not os.environ.get("FLEET_CONFIG")
+    return load(DEFAULT_CONFIG if first_run else CONFIG)
+
+
 def load(path: Path | None = None) -> Config:
     raw = tomllib.loads(Path(path or os.environ.get("FLEET_CONFIG") or ensure_config()).read_text())
     agent_allow_bypass, agent_models = load_agent(raw.get("agent"))
@@ -227,4 +262,5 @@ def load(path: Path | None = None) -> Config:
         test=dict(raw.get("test", {})),
         agent_allow_bypass=agent_allow_bypass,
         agent_models=agent_models,
+        load_max_per_core=load_local(raw.get("local")),
     )

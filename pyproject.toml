@@ -16,3 +16,4 @@ constraint-dependencies = ["bcrypt<5.1; sys_platform == 'darwin' and platform_ma
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["real_boot_line: runs the probe script as written, boot-time line included (the test fakes sysctl)"]

@@ -155,7 +155,7 @@ def test_status_fast_path_takes_fields_and_envelope(tmp_path):
     res = fleet(tmp_path, "status", "--fields", "state")  # implies --json
     assert json.loads(res.stdout) == {"state": "not_set_up"}
     res = fleet(tmp_path, "status", "--json")  # unchanged shape
-    assert set(json.loads(res.stdout)) == {"state", "verdict", "local_below_min", "probe", "workers", "totals", "repo"}
+    assert set(json.loads(res.stdout)) == {"state", "verdict", "local_below_min", "probe", "workers", "totals", "repo", "main_mac"}
 
 
 # ---------- quiet ----------

@@ -137,6 +137,8 @@ def workers(tmp_path, monkeypatch, clean_state):
     yield tmp_path
     subprocess.run(["tmux", "kill-server"], capture_output=True)
     mesh.save_known(before)  # other test files share this state dir
+    for w in known:
+        (config.HOSTS / f"{w}.json").unlink(missing_ok=True)
 
 
 def _wait_idle(cfg, timeout=20):

@@ -30,10 +30,11 @@ INTERRUPTED = 130  # Ctrl-C; the lane was stopped on the worker
 
 # States whose exit code is the fleet's, not the command's. `fleet exec` and `run --wait` print
 # `fleet: FLEET-ERROR <code> <state>: <why>` on stderr for these (a command can exit 124 itself).
-FLEET_FAILURES = ("nothing_fits", "stopped", "lost", "timeout", "dispatch_error")
+FLEET_FAILURES = ("nothing_fits", "main_mac_busy", "stopped", "lost", "timeout", "dispatch_error")
 
 EXIT = {
     "nothing_fits": NOTHING_FITS,
+    "main_mac_busy": NOTHING_FITS,
     "stopped": STOPPED,
     "lost": LOST,
     "timeout": TIMEOUT,

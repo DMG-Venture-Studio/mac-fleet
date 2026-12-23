@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import tomllib
 from datetime import datetime
@@ -206,7 +207,12 @@ def scoped(job: dict) -> bool:
 # ---------- leases ----------
 
 def new_id() -> str:
-    return f"{datetime.now():%m%d}-{secrets.token_hex(2)}"
+    """A lane id no lease or detached job here uses: a day's leases pile up, so a bare 4-digit draw repeats."""
+    while True:
+        lane_id = f"{datetime.now():%m%d}-{secrets.token_hex(2)}"
+        # The id plus any suffix: a test run names its lanes `<id>-1`, `<id>-c`.
+        if not any(config.LANES.glob(f"{lane_id}*.json")) and not (config.STATE / "detached" / lane_id).exists():
+            return lane_id
 
 
 def _path(lane_id: str) -> Path:
@@ -228,18 +234,36 @@ def save(lease: dict) -> None:
     tmp.replace(_path(lease["id"]))
 
 
+_held = threading.local()  # how deep this thread is in lock(): a signal handler runs on the thread it interrupts
+
+
 @contextlib.contextmanager
 def lock():
     """One driver-wide lock for read-decide-write on leases: placement + reservation, and state changes.
 
-    Held only for local file work, never across an SSH call."""
-    config.LANES.mkdir(parents=True, exist_ok=True)
-    with open(config.LANES / ".lock", "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+    Held only for local file work, never across an SSH call. Re-entrant on one thread, so a signal handler
+    that takes it while the code it interrupted holds it goes on instead of waiting on itself for ever."""
+    depth = getattr(_held, "depth", 0)
+    if depth:
+        _held.depth = depth + 1
         try:
             yield
         finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+            _held.depth -= 1
+        return
+    config.LANES.mkdir(parents=True, exist_ok=True)
+    with open(config.LANES / ".lock", "a") as f:
+        # Counted before the flock and uncounted after the unlock: a handler landing in between then goes on
+        # without the lock (its process is ending) rather than blocking on this thread's own descriptor.
+        _held.depth = 1
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+        finally:
+            _held.depth = 0
 
 
 def _pid_alive(pid) -> bool:
@@ -257,19 +281,31 @@ def _stale_reservation(lease: dict) -> bool:
         not _pid_alive(lease.get("pid")) or time.time() - lease.get("created_ts", 0) > RESERVE_MAX_S)
 
 
+_lease_text: dict[str, tuple[tuple, str]] = {}  # path -> (stat, text) of the leases last read; see all_leases
+
+
 def all_leases() -> list[dict]:
+    """Every lease, oldest first. Placement asks many times under lock(), and thousands of ended leases pile up,
+    so a file whose stat has not changed is not read again (save() replaces the file: a new inode each time)."""
     if not config.LANES.exists():
         return []
-    out = []
+    out, seen = [], {}
     for p in config.LANES.glob("*.json"):
         try:
-            lease = json.loads(p.read_text())
+            st = p.stat()
+            stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+            old = _lease_text.get(str(p))
+            text = old[1] if old and old[0] == stamp else p.read_text()
+            lease = json.loads(text)
         except (OSError, ValueError):
             continue  # removed or being replaced under us
+        seen[str(p)] = (stamp, text)
         if _stale_reservation(lease):
             p.unlink(missing_ok=True)  # its `fleet exec` died before the hand-off finished
             continue
         out.append(lease)
+    _lease_text.clear()
+    _lease_text.update(seen)
     return sorted(out, key=lambda x: x["created_ts"])
 
 
@@ -355,7 +391,7 @@ def _bundle(repo: str, sha: str, ref: str, exclude: list[str]) -> bytes:
     for s in exclude:  # only commits the driver also has can be left out
         if subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{s}^{{commit}}"], capture_output=True).returncode == 0:
             have.append(s)
-    with tempfile.TemporaryDirectory(prefix="fleet-handoff-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="fleet-handoff-", suffix=config.NOINDEX) as tmp:
         scratch = Path(tmp) / "h.git"
         subprocess.run(["git", "init", "-q", "--bare", str(scratch)], check=True, capture_output=True)
         (scratch / "objects" / "info" / "alternates").write_text(str(common / "objects") + "\n")
@@ -667,6 +703,40 @@ def apply_status(cfg: config.Config, host: str, leases: list[dict], status: str 
                 save(cur)
     # Notifiers run after the lock is released: one may well call `fleet` itself.
     return [events.emit(cfg, f"lane.{state}", cur, text) for cur, state, text in moved]
+
+
+def listed_for_probe(host: str) -> list[dict]:
+    """(id, created_ts) of the host's active leases that have a lane started: the ones a probe may judge.
+    Call under lock(), just before the probe's SSH call."""
+    return [{"id": x["id"], "created_ts": x.get("created_ts", 0)} for x in all_leases()
+            if x["host"] == host and x["state"] in ACTIVE and x["state"] != "reserved"]
+
+
+def reconcile_probe(cfg: config.Config, view: dict, listed: list[dict]) -> list[dict]:
+    """Mark lost the listed leases a fresh probe shows the worker no longer has: started before it booted, or
+    with no lane folder. An unreadable boot time keeps those only the boot time would have dropped."""
+    if not view.get("reachable") or not listed:
+        return []
+    boot, ts, driver_ts = view.get("boot_ts"), view.get("ts"), view.get("driver_ts")
+    ids = set(view.get("lane_ids") or [])
+    moved = []
+    with lock():
+        for item in listed:
+            try:
+                cur = get(item["id"])
+            except LaneError:
+                continue
+            if cur["state"] not in ACTIVE or cur["state"] == "reserved" or cur["host"] != view["name"]:
+                continue
+            why = None
+            if boot and ts and driver_ts is not None and item["created_ts"] + (ts - driver_ts) < boot - 2 - (view.get("rtt_s") or 0):
+                why = "worker rebooted"
+            elif view.get("lane_ids_ok", True) and item["id"] not in ids:
+                why = "lane missing on host"
+            if why:
+                cur["lost_why"] = why
+                moved.append((cur, _set_state(cur, "lost", why)))
+    return [events.emit(cfg, "lane.lost", cur, text) for cur, text in moved]
 
 
 def reconcile_one(cfg: config.Config, lane_id: str, status: str | None) -> list[dict]:

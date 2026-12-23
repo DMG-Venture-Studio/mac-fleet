@@ -44,14 +44,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import agents, config, events, exec_, fairshare, lanes, out, probe, remote, wait
+from . import agents, config, events, exec_, fairshare, lanes, loadguard, local, out, probe, remote, wait, waitroom
 from .place import Needs, outcome
 
 PLUGIN = Path(__file__).with_name("fleet_test_plugin.py")
 DEFAULT_SERIAL = ["serial"]
 DEFAULT_MAX_SHARDS = 16
 DEFAULT_WAIT_MAX = "30m"
-REPROBE_S = 15.0  # a waiting run asks the workers again at most this often
+REPROBE_S = waitroom.REPROBE_S  # a waiting run asks the workers again at most this often
 DEFAULT_MIN_SHARD_S = 10.0
 UNKNOWN_S = 1.0  # a test nobody has timed yet, when nothing in the repo has been timed either
 EMA = 0.5  # weight of the newest timing in the store
@@ -293,6 +293,7 @@ def snapshot_tree(repo: str, sha: str) -> dict[str, str]:
 
 
 def cache_file(name: str, key: str) -> Path:
+    config.retire_old_name(config.COLLECT_CACHE)  # never read again: the cache lives under its .noindex name
     return config.COLLECT_CACHE / name / f"{key}.json"
 
 
@@ -529,6 +530,7 @@ class Shard:
     proc: subprocess.Popen | None = None
     placed_ts: float = 0.0  # when its lane was reserved
     ended_ts: float | None = None  # when its lane ended on the worker
+    load_record: Path | None = None  # its load record, when it was admitted here on its own; ended when it stops
 
 
 class Run:
@@ -561,7 +563,7 @@ class Run:
         dest = args.junitxml or junit_arg
         self.junit_out = Path(os.path.abspath(os.path.expanduser(dest))) if dest else None
         self.id = f"{datetime.now():%m%d-%H%M%S}-{secrets.token_hex(2)}"
-        self.dir = config.TEST_RUNS / self.id
+        self.dir = config.TEST_RUNS / (self.id + config.NOINDEX)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.deadline = self.t0 + wait.parse_duration(args.timeout) if args.timeout else None
         self.wait_max_text = getattr(args, "wait_max", None)
@@ -573,6 +575,7 @@ class Run:
             raise ValueError(f"--wait-max: {e}") from None
         self.waited_s = float(getattr(args, "carried_waited_s", 0))  # a retry carries what the first try waited
         self.state = "placing"
+        self.load_record: Path | None = None  # the whole run's, when it was admitted here at once
         self.local = False  # set once the run is decided to run here: it then takes nothing from the fleet
         self.remote_only = bool(getattr(args, "remote_only", False))
         self.share_shards: int | None = None
@@ -593,53 +596,51 @@ class Run:
         self.state = state
         fairshare.write(self.id, state, **fields)
 
-    def go_local(self, why: str, code: int = wait.NOTHING_FITS) -> None:
+    def go_local(self, why: str, code: int = wait.NOTHING_FITS, check: bool = True) -> None:
         """From here on the whole run is on this Mac, announced on the first line even under -q. With
-        --remote-only the run stops instead, nothing run here: exit `code` (120, or 125 for a failed hand-off)."""
+        --remote-only the run stops instead, nothing run here: exit `code` (120, or 125 for a failed hand-off).
+        Unless the caller asked for it (`check` False), it first waits for this Mac's load to allow it (exit 120)."""
         if self.local:
             return
         if self.remote_only:
             raise TestRunError(f"{why}; not running it here (--remote-only)", code,
                                "nothing_fits" if code == wait.NOTHING_FITS else "dispatch_error")
+        if check:
+            self.load_record = self._admit_here(loadguard.local_cpus())
         self.local, self.fallback = True, why
         self.note(f"running here: {why}")
         self.set_state("local")
+
+    def _admit_here(self, cpus: int) -> Path:
+        """Wait for this Mac's load to allow `cpus` more threads, within what --wait-max has left; else exit 120.
+        Returns the load record, which the caller ends when what it admitted stops."""
+        try:
+            return loadguard.admit(cpus, self.wait_max - self.waited_s, self.note, getattr(self.args, "interval", 3.0),
+                            self.cfg)
+        except loadguard.MainMacBusy as e:
+            raise TestRunError(str(e), wait.NOTHING_FITS, "main_mac_busy") from None
 
     def _until_room(self, attempt):
         """Call attempt(fresh) until it is not ("wait", why, reprobe_now); a waiting run holds nothing.
         Returns the attempt's last answer, or raises when --wait-max or --timeout passes first. --wait-max
         bounds the run's waiting in all: each wait gets only what earlier waits left (`waited_s`)."""
-        fresh, t_wait, last_probe = getattr(self.args, "fresh", False), None, time.time()
-        while True:
-            res = attempt(fresh)
-            if res[0] != "wait":
-                if t_wait is not None:
-                    self.waited_s = mark + time.time() - t_wait  # the last nap was waiting too
-                    if self.state == "waiting":  # a placing that succeeded has already left the counted states
-                        self.set_state("placing")
-                return res
-            why = res[1]
-            if t_wait is None:
-                budget = self.wait_max - self.waited_s
-                if budget <= 0:
-                    raise TestRunError(f"no lane came free within {self.wait_max_text} ({why})", wait.NOTHING_FITS,
-                                       "nothing_fits")
-                t_wait, mark = time.time(), self.waited_s
-                self.note(f"waiting for a lane ({why})")
-                self.set_state("waiting")
-            elapsed = time.time() - t_wait
-            self.waited_s = mark + elapsed
-            if elapsed >= budget:
-                raise TestRunError(f"no lane came free within {self.wait_max_text} ({why})", wait.NOTHING_FITS,
-                                   "nothing_fits")
-            left = self._left()
-            if left is not None and left <= 0:
-                raise TestRunError(f"--timeout {self.args.timeout} passed", wait.TIMEOUT, "timeout")
-            nap = min(self.args.interval, budget - elapsed)
-            time.sleep(max(0.0, min(nap, left) if left is not None else nap))
-            fresh = res[2] or time.time() - last_probe >= REPROBE_S
-            if fresh:
-                last_probe = time.time()
+        def placed() -> None:
+            if self.state == "waiting":  # a placing that succeeded has already left the counted states
+                self.set_state("placing")
+
+        try:
+            res, waited = waitroom.until_room(
+                attempt, self.wait_max - self.waited_s, self.args.interval, getattr(self.args, "fresh", False),
+                self.note, on_wait=lambda: self.set_state("waiting"), on_placed=placed, left=self._left)
+        except waitroom.NoRoom as e:
+            self.waited_s += e.waited
+            raise TestRunError(f"no lane came free within {self.wait_max_text} ({e.why})", wait.NOTHING_FITS,
+                               "nothing_fits") from None
+        except waitroom.Overtime as e:
+            self.waited_s += e.waited
+            raise TestRunError(f"--timeout {self.args.timeout} passed", wait.TIMEOUT, "timeout") from None
+        self.waited_s += waited
+        return res
 
     def _job(self, title: str, command: str, text: str, cpus: int, ids: Path | None = None,
              collect: bool = False) -> dict:
@@ -1052,6 +1053,8 @@ class Run:
         job = self._shard_job(s, total)
         out = self.dir / f"shard-{s.index + 1}"
         cpus = max(1, min(s.cpus, budget))
+        if not self.local:  # a run already here was admitted whole; a shard falling back here asks for itself
+            s.load_record = self._admit_here(cpus)
         (out / "payload" / "files").mkdir(parents=True, exist_ok=True)  # where the script looks, as in a lane
         shutil.copyfile(job["files"][IDS_FILE], out / "payload" / "files" / IDS_FILE)
         s.proc = run_here(self.repo, job["script"], out, {"FLEET_CPUS": str(cpus)})
@@ -1145,6 +1148,7 @@ class Run:
             self._clean(s.lane)
 
     def _finish_here(self, s: Shard) -> None:
+        local.end_local_run(s.load_record)
         s.rc = s.proc.returncode
         self._read_outputs(s, self.dir / f"shard-{s.index + 1}")
         s.state = "done" if s.rc == 0 else "failed"
@@ -1178,6 +1182,12 @@ class Run:
             s.state = "stopped"
 
         remote.parallel(stop, [s for s in self.shards if s.state == "running"])
+        self.end_load_records()
+
+    def end_load_records(self) -> None:
+        """Nothing of this run runs here any more: none of its load records counts in a later check."""
+        for record in [self.load_record, *(s.load_record for s in self.shards)]:
+            local.end_local_run(record)
 
     # ----- 4. the whole suite here -----
 
@@ -1361,6 +1371,7 @@ def main(args: argparse.Namespace) -> int:
     try:
         return _run(run, args)
     finally:
+        run.end_load_records()
         fairshare.remove(run.id)
         if old_term is not None:
             signal.signal(signal.SIGTERM, old_term)
@@ -1387,9 +1398,9 @@ def _run(run: Run, args: argparse.Namespace) -> int:
         if getattr(args, "here", False):
             if run.remote_only:
                 raise TestRunError("--here and --remote-only contradict each other; pass one", 2)
-            run.go_local("asked to with --here")
+            run.go_local("asked to with --here", check=False)
         elif os.environ.get("FLEET_LANE"):
-            run.go_local("this is a lane; lanes don't start lanes")
+            run.go_local("this is a lane; lanes don't start lanes", check=False)
         if args.rerun_failed:
             last = load_last(run.name)
             if not last or not last.get("failed"):
@@ -1428,7 +1439,7 @@ def _run(run: Run, args: argparse.Namespace) -> int:
         fairshare.remove(run.id)  # the retry is a new run: it must not count beside this one
         return main(args)
     except TestRunError as e:
-        if e.state == "timeout":
+        if e.state in ("timeout", "main_mac_busy"):  # the run ends failed: the shards on workers stop with it
             run.stop_all()
         res = run.results() if any(s.state != "planned" for s in run.shards) else None  # planned only: nothing ran
         if e.state is None and e.code != 130:
