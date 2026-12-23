@@ -339,9 +339,19 @@ def test_fleet_stop_ends_a_local_job_and_its_children_with_143(nowhere, capsys):
     while time.time() < end and not (detach.record("stp") or {}).get("wrapper_pid"):
         time.sleep(0.1)
     tree = config.STATE / "detached" / "stp" / detach.TREE
-    while time.time() < end and not (tree / "child.pid").exists():
+    pid_file = tree / "child.pid"
+
+    def written() -> str:
+        try:
+            return pid_file.read_text().strip()  # empty while the shell is still writing it
+        except OSError:
+            return ""
+
+    while time.time() < end and not written():
         time.sleep(0.1)
-    child = int((tree / "child.pid").read_text())
+    log = config.STATE / "detached" / "stp" / "log"
+    assert written(), f"the job never wrote child.pid in its tree; log: {log.read_text() if log.exists() else '-'}"
+    child = int(written())
     assert cli.main(["stop", "stp"]) == 0
     rc, out, err = _wait("stp", capsys=capsys)
     assert rc == 143
