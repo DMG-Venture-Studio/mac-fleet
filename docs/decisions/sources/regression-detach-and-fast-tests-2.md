@@ -1,4 +1,11 @@
-## detach-and-fast-tests
+# Source: detach-and-fast-tests stopped passing its proof
+
+Recorded 2026-12-23 by the handoff. The done entry as it stood, then the failing output, verbatim.
+
+---
+
+## The done entry
+
 
 Date: 2026-12-17
 
@@ -26,3 +33,17 @@ Accepted by: Fili, through a standing order
 Taken: snapshot-untracked-venv-symlink: "in lane-env-hygiene, have the snapshot leave out an untracked symlink that points outside the repository, with one stderr line naming it, because such a link can never resolve on a worker; this gate fixes only this repository's .gitignore." Taken on its recommendation under the standing order of 2026-12-17; not answered by the owner, who may overrule it through /serial-build:intake.
 
 <!-- ship-gate 779103735-3427 -->
+
+## The failing output
+
+    FAIL: detach-and-fast-tests: sh tests/proof_detach.sh
+        FAIL: fleet exec --detach failed: fleet: dispatch failed: lane 1223-73cc already exists
+        fleet: FLEET-ERROR 125 dispatch_error: lane 1223-73cc already exists
+    FAIL: detach-and-fast-tests: ./fleet test -q --timeout 10m --wait-max 5m -- tests
+        fleet test: 1 failed, 1085 passed, 3 skipped, 1 xfailed in 181.0s · 16 shards on i9a · makespan predicted 75.0s, actual 106.5s · collection cached · on the workers
+        FAILED tests/test_worker_setup.py::test_fleet_up_report_and_doctor_show_setup_results (tests/test_worker_setup.py:123)
+          KeyError: 'cpu'
+        junit: /Users/fili/.local/share/fleet/state/test-runs/1223-125506-7ead.noindex/junit.xml (summary.json and shard logs in the same folder)
+        rerun only the failures: fleet test --rerun-failed
+    FAIL: detach-and-fast-tests: ./fleet test -q --timeout 10m --wait-max 5m -- tests (ran once for detach-and-fast-tests, not run again; its output is above)
+    Seen by the handoff: (1) proof_detach: the new lane id 1223-73cc was already taken by a lane from 12:31 the same day; lanes.new_id() is 4 random hex digits and fleet exec does not retry, same code on main. (2) The suite failure: tests/test_worker_setup.py passes alone; in shard 8 it read a host record with no specs.cpu, apparently left by another test (test_status, test_board and test_init_audit_doctor write such records).
