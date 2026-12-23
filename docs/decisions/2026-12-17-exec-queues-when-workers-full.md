@@ -12,6 +12,8 @@ Date: 2026-12-17. Fili answered the open question `exec-fallback-when-workers-fu
 
 **It still runs here when no worker can take it at all.** With no worker reachable, or every reachable worker a misfit for the command (wrong architecture or tools), `fleet exec` runs on the main Mac and says so in one line, so the fleet stays optional (see `project-scope`).
 
+Amended 2026-12-23 by `sandboxed-fleet-refuses`: when it is Claude Code's sandbox that keeps the command from the workers, `fleet exec` stops with a fleet error instead of running here.
+
 ## Rejected
 
 - Running on the main Mac whenever the workers are full (today's behaviour): it overloads the main Mac exactly when the fleet is busiest, and callers already work around it with `--remote-only` every time.
