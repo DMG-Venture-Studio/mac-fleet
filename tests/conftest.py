@@ -79,6 +79,17 @@ def _no_real_boot_time(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_power_source(monkeypatch):
+    """A probe run on this machine (local transport) reports mains power: placement refuses a worker on battery,
+    so on an unplugged Mac every test that places a lane on the fake worker would run it here instead."""
+    from fleet_lib import probe
+
+    lines = [x for x in probe.PROBE_SCRIPT.splitlines() if x.startswith("if pmset -g ps")]
+    assert len(lines) == 1, "the probe script's power line moved: update this fixture"
+    monkeypatch.setattr(probe, "PROBE_SCRIPT", probe.PROBE_SCRIPT.replace(lines[0], "echo on_ac=1"))
+
+
+@pytest.fixture(autouse=True)
 def _no_wrapper_outlives_its_test():
     """A detached local job a test started must not outlive it: signal each wrapper, then fail naming any left."""
     import json
