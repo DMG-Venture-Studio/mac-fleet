@@ -128,11 +128,8 @@ print("(2) two lanes at once: ports from %d and %d, 100 each" % (a, b))' "$tmp/p
 
 # (3) Test times belong to the repository: two checkouts with the same remote written two ways, and one cloned
 # from the first's folder. The real state and config: a temporary state knows no workers.
-durations=$(PYTHONPATH="$here" python3 -c 'from fleet_lib import config, testrun; import sys; print(testrun._durations_path(sys.argv[1])); print(config.TEST_RUNS)' \
-  "$(git -C "$base" rev-list --max-parents=0 HEAD)") || fail "(3) could not find the state folder"
-store=$(printf '%s\n' "$durations" | sed -n 1p)
-runs=$(printf '%s\n' "$durations" | sed -n 2p)
-echo "$store" >>"$made"
+# The file the three runs share is named for that root commit.
+key=$(git -C "$base" rev-list --max-parents=0 HEAD | tr -d '\n' | shasum -a 256 | cut -c1-16)
 git clone -q "$base" "$tmp/proof-lane-env-1"
 git clone -q "$base" "$tmp/proof-lane-env-2"
 git -C "$tmp/proof-lane-env-1" remote set-url origin https://example.invalid/o/r.git
@@ -141,10 +138,13 @@ git clone -q "$tmp/proof-lane-env-1" "$tmp/proof-lane-env-3"
 for n in 1 2 3; do
   want="4 known, 0 guessed"
   [ "$n" != 1 ] || want="0 known, 4 guessed"
-  echo "$runs/last-proof-lane-env-$n.json" >>"$made"
   (cd "$tmp/proof-lane-env-$n" && "$here/fleet" test -q --docker --shards 2 --wait-max 5m) >"$tmp/test-$n" 2>&1
   rc=$?
-  sed -n 's/^junit: \(.*\)\/junit\.xml.*/\1/p' "$tmp/test-$n" >>"$made"
+  run=$(sed -n 's/^junit: \(.*\)\/junit\.xml.*/\1/p' "$tmp/test-$n")  # <state>/test-runs/<id>.noindex
+  if [ -n "$run" ]; then
+    state=${run%/test-runs/*}
+    printf '%s\n' "$run" "$state/test-runs/last-proof-lane-env-$n.json" "$state/durations/$key.json" >>"$made"
+  fi
   [ "$rc" = 0 ] || fail "(3) checkout $n: exit $rc: $(tail -15 "$tmp/test-$n")"
   line=$(grep '^fleet test:' "$tmp/test-$n")
   for part in "4 passed" "2 shards on" "durations: $want" "on the workers"; do
