@@ -7,7 +7,7 @@ that follows the lane: starting, running. When the lane ends (done, failed, stop
 collected) a notification fires and the workspace is closed (found by its "fleet lane <id>"
 description, since cmux renumbers refs when it restarts); `fleet log <id>` keeps the
 output. `fleet-cmux cleanup` closes the workspaces of lanes that already ended; the adapter also
-runs it by itself, at most every 10 minutes, whenever a lane ends.
+starts it by itself, in the background, at most every 10 minutes, whenever a lane ends.
 
 The fleet core doesn't depend on this. Remove it from [notify] in fleet.toml and nothing
 else changes. Every cmux call is best-effort and logged to state/logs/cmux.log.
@@ -277,14 +277,16 @@ SWEEP_EVERY = 600  # seconds between automatic sweeps
 
 
 def sweep() -> None:
-    """Run cleanup at most once every SWEEP_EVERY seconds, so workspaces whose lane ended while
-    cmux was down or the end event was missed still close without anyone asking."""
+    """Start cleanup at most once every SWEEP_EVERY seconds, so workspaces whose lane ended while
+    cmux was down or the end event was missed still close without anyone asking. In its own process:
+    fleet waits for this script, and a long list of workspaces would hold up the run whose lane ended."""
     m = load_map()
     if time.time() - float(m.get("swept_at") or 0) < SWEEP_EVERY:
         return
     m["swept_at"] = time.time()
     save_map(m)
-    cleanup(quiet=True)
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "cleanup", "--quiet"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def cleanup(quiet: bool = False) -> int:
@@ -337,7 +339,7 @@ def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "doctor":
         return doctor()
     if len(sys.argv) > 1 and sys.argv[1] == "cleanup":
-        return cleanup() if cmux_bin() else 0
+        return cleanup(quiet="--quiet" in sys.argv[2:]) if cmux_bin() else 0
     if not cmux_bin():
         return 0  # no cmux on this machine; nothing to show
     try:

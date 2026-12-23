@@ -352,9 +352,12 @@ def test_cmux_cleanup_closes_only_ended_lanes(tmp_path):
 
 
 def test_cmux_adapter_sweeps_missed_workspaces_when_a_lane_ends_at_most_every_10_minutes(tmp_path):
-    """A workspace whose end event was missed (cmux was down) closes the next time any lane ends."""
+    """A workspace whose end event was missed (cmux was down) closes the next time any lane ends, and the event
+    returns before the sweep does: fleet waits for the adapter, so a slow sweep would hold up the run."""
     fake = tmp_path / "cmux"
-    fake.write_text(FAKE_CMUX)
+    go = tmp_path / "go"
+    head, body = FAKE_CMUX.split("\n", 1)
+    fake.write_text(f'{head}\nif [ "$1" = close-workspace ]; then until [ -e "{go}" ]; do sleep 0.1; done; fi\n{body}')
     fake.chmod(0o755)
     calls = tmp_path / "calls"
     state = tmp_path / "state"
@@ -372,12 +375,21 @@ def test_cmux_adapter_sweeps_missed_workspaces_when_a_lane_ends_at_most_every_10
 
     def end(lane_id):
         ev = {"v": 1, "type": "lane.done", "host": "i9a", "text": "", "lane": {"id": lane_id, "host": "i9a", "title": lane_id}}
-        subprocess.run([sys.executable, str(adapter)], input=json.dumps(ev).encode(), env=env, check=True)
+        subprocess.run([sys.executable, str(adapter)], input=json.dumps(ev).encode(), env=env, check=True, timeout=60)
 
     def closed():
         return [line.split()[-1] for line in calls.read_text().splitlines() if line.startswith("close-workspace")]
 
-    end("x")
+    def swept(times):
+        end_by = time.time() + 30
+        while (state / "logs" / "cmux.log").read_text().count("sweep closed") < times:
+            assert time.time() < end_by, "the sweep never finished"
+            time.sleep(0.1)
+
+    end("x")  # returns while cmux is still holding the sweep's first close
+    assert closed() == []
+    go.touch()
+    swept(1)
     assert closed() == ["workspace:1"]
     ws = json.loads(ws_file.read_text())
     ws.append({"ref": "workspace:4", "title": "⇢ i9a · late", "description": "fleet lane late"})
@@ -388,6 +400,7 @@ def test_cmux_adapter_sweeps_missed_workspaces_when_a_lane_ends_at_most_every_10
     m["swept_at"] -= 601
     (state / "cmux.json").write_text(json.dumps(m))
     end("z")
+    swept(2)
     assert closed() == ["workspace:1", "workspace:4"]
 
 
