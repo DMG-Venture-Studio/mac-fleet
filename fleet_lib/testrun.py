@@ -3,7 +3,7 @@
 1. Collect once: `pytest --collect-only -q <args>` in a lane (or here with --collect-local), with
    fleet_test_plugin.py loaded so the node ids, serial markers and pytest-xdist come back as JSON.
 2. Balance by test id, not by file: each id's duration comes from the per-repo store
-   (<state>/durations/<repo>.json), fed by every run; unknown ids get the median known duration
+   (<state>/durations/<hash of repo_identity>.json), fed by every run; unknown ids get the median known duration
    (or 1 s). Longest-processing-time-first packing onto shards x CPUs. Serial-marked tests get a
    shard of their own, run with -n 0.
 3. Place: runs started together share the free lanes max-min (fleet_lib/fairshare.py); a run that finds
@@ -21,6 +21,7 @@ Never a hard dependency, never a swamp: with every reachable worker busy the run
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import io
@@ -325,33 +326,101 @@ def from_repo(rel: str, rid: str) -> str:
 
 # ---------- durations ----------
 
-def _durations_path(repo: str) -> Path:
-    return config.DURATIONS / f"{repo}.json"
+def _git_lines(root: str, *args: str) -> list[str]:
+    res = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True)
+    return res.stdout.split() if res.returncode == 0 else []
 
 
-def load_durations(repo: str) -> dict[str, float]:
+def normal_url(url: str) -> str:
+    """One remote however it is written: https, ssh and `git@host:a/b` all read `host/a/b`."""
+    url = url.strip()
+    m = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://([^/]*)(.*)$", url)
+    if m:
+        host, path = m[1].rsplit("@", 1)[-1], m[2]
+    else:
+        m = re.match(r"^(?:[^/@:]+@)?([^/:]{2,}):(.*)$", url)  # scp-like
+        if not m:
+            return url.rstrip("/").removesuffix(".git").rstrip("/")  # a path
+        host, path = m[1], m[2]
+    return f"{host.lower()}/{path.strip('/').removesuffix('.git').rstrip('/')}"
+
+
+def repo_identity(root: str) -> str:
+    """What test times are stored under: the first root commit, so clones, worktrees and forks share them
+    whatever their remotes; with no commits, the `origin` URL; with neither, the folder name. A shallow
+    clone's oldest commit is only where it was cut, so it goes by its `origin` too."""
+    if _git_lines(root, "rev-parse", "--is-shallow-repository") != ["true"]:
+        roots = _git_lines(root, "rev-list", "--max-parents=0", "HEAD")
+        if roots:
+            return sorted(roots)[0]
+    url = _git_lines(root, "config", "--get", "remote.origin.url")
+    return normal_url(" ".join(url)) if url else os.path.basename(os.path.realpath(root))
+
+
+def _durations_path(identity: str) -> Path:
+    return config.DURATIONS / f"{hashlib.sha256(identity.encode()).hexdigest()[:16]}.json"
+
+
+def _times(data: object) -> dict[str, float]:
     try:
-        data = json.loads(_durations_path(repo).read_text())
         return {k: float(v) for k, v in (data.get("tests") or {}).items()}
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError):
         return {}
 
 
-def save_durations(repo: str, timed: dict[str, float]) -> None:
-    """Fold this run's timings into the store, under a lock (two runs of one repo may finish together)."""
-    if not timed:
-        return
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_durations(identity: str) -> dict[str, float]:
+    data = _read_json(_durations_path(identity))
+    return _times(data) if data.get("identity") == identity else {}
+
+
+@contextlib.contextmanager
+def _durations_lock():
     config.DURATIONS.mkdir(parents=True, exist_ok=True)
     with open(config.DURATIONS / ".lock", "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        store = load_durations(repo)
+        yield
+
+
+def _write_durations(identity: str, tests: dict[str, float]) -> None:
+    p = _durations_path(identity)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"v": 1, "identity": identity, "updated": events.now_iso(), "tests": tests},
+                              indent=0, sort_keys=True))
+    tmp.replace(p)
+
+
+def plan_durations(identity: str, name: str, ids: list[str]) -> dict[str, float]:
+    """The times a run plans with. A repository with no file of its own yet takes over the old per-folder one
+    (`<folder name>.json`) if at least half of that file's tests are in this collection; either way the old
+    file is renamed and never read again, since another repository of the same folder name may have made it."""
+    old = config.DURATIONS / f"{name}.json"
+    with _durations_lock():
+        if not _durations_path(identity).exists() and old.exists():
+            times = _times(_read_json(old))
+            if times and 2 * len(set(times) & set(ids)) >= len(times):
+                _write_durations(identity, times)
+            old.replace(old.with_name(f"{old.name}.migrated"))
+        return load_durations(identity)
+
+
+def save_durations(identity: str, timed: dict[str, float]) -> None:
+    """Fold this run's timings into the store, under a lock (two runs of one repo may finish together)."""
+    if not timed:
+        return
+    with _durations_lock():
+        store = load_durations(identity)
         for k, v in timed.items():
             old = store.get(k)
             store[k] = round(v if old is None else EMA * v + (1 - EMA) * old, 4)
-        p = _durations_path(repo)
-        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({"v": 1, "updated": events.now_iso(), "tests": store}, indent=0, sort_keys=True))
-        tmp.replace(p)
+        _write_durations(identity, store)
 
 
 def estimate(ids: list[str], store: dict[str, float]) -> tuple[dict[str, float], int]:
@@ -542,6 +611,7 @@ class Run:
         cwd = os.getcwd()
         self.repo, self.name = lanes.repo_info(cwd)
         self.rel = exec_.subdir(self.repo, cwd)
+        self.identity = repo_identity(self.repo)
         self.cwd = os.path.realpath(cwd)
         tcfg = self.cfg.test or {}
         self.serial_markers = [str(m) for m in tcfg.get("serial_markers", DEFAULT_SERIAL)]
@@ -829,7 +899,7 @@ class Run:
             raise ValueError(f"--cpus must be a whole number of at least 1, not {cpus!r}")
         self.cpus = cpus
         rids = [r for r, _, _ in items]
-        self.est, self.guessed = estimate(rids, load_durations(self.name))
+        self.est, self.guessed = estimate(rids, plan_durations(self.identity, self.name, rids))
         serial = [r for r, _, s in items if s]
         par = [r for r, _, s in items if not s]
         par_est = {i: self.est[i] for i in par}
@@ -1213,7 +1283,7 @@ class Run:
         wall = time.time() - self.t0
         junit = self.junit_out or (self.dir / "junit.xml")
         merge_junit([s.junit for s in self.shards if s.junit], junit, wall)
-        save_durations(self.name, {i: r["duration"] for i, r in tests.items() if r.get("outcome") != "skipped"})
+        save_durations(self.identity, {i: r["duration"] for i, r in tests.items() if r.get("outcome") != "skipped"})
         actual = [s.report.get("session_s") for s in self.shards if s.report.get("session_s") is not None]
         shards = [{"shard": s.index + 1, "host": s.host, "lane": s.lane, "tests": len(s.ids), "serial": s.serial,
                    "cpus": s.cpus, "predicted_s": round(s.predicted_s, 2), "actual_s": s.report.get("session_s"),
@@ -1224,7 +1294,7 @@ class Run:
             "counts": counts, "wall_s": round(wall, 2),
             "predicted_makespan_s": round(self.predicted, 2) if self.predicted else None,
             "actual_makespan_s": round(max(actual), 2) if actual else None,
-            "guessed_durations": self.guessed, "shards": shards, "failures": failures,
+            "guessed_durations": self.guessed, "known_durations": len(self.items) - self.guessed, "shards": shards, "failures": failures,
             "not_run": not_run[:200], "junit": str(junit), "dir": str(self.dir),
         }
         here = [s for s in self.shards if s.host == "local"]
@@ -1300,6 +1370,8 @@ def render(res: dict, lines: int = SUMMARY_LINES) -> str:
     span = ([f"predicted {p:.1f}s"] if p is not None else []) + ([f"actual {a:.1f}s"] if a is not None else [])
     if span:
         head += " · makespan " + ", ".join(span)
+    if res.get("known_durations") is not None:
+        head += f" · durations: {res['known_durations']} known, {res['guessed_durations']} guessed"
     how = res.get("collection")
     if how:
         head += " · " + {"cached": "collection cached", "collected": f"collected in {res.get('collect_s') or 0:.1f}s",

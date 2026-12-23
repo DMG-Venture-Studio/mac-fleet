@@ -238,7 +238,7 @@ def test_fleet_test_end_to_end(suite, capsys):
     assert len(suite_el.findall("testcase")) == 11 and suite_el.get("failures") == "1"
     assert Path(r["junit"]).parent == config.TEST_RUNS / (r["run"] + config.NOINDEX)
     # Durations were learned, keyed by repo-relative id; the lanes were cleaned up on the workers.
-    store = testrun.load_durations(lanes.repo_info(str(suite))[1])
+    store = testrun.load_durations(testrun.repo_identity(str(suite)))
     assert "pkg/tests/test_math.py::test_even[3]" in store and "pkg/tests/test_io.py::test_slow" not in store
     assert all(lanes.get(s["lane"])["state"] == "collected" for s in shards)
     assert "collecting on" in err and "FLEET-ERROR" not in err
