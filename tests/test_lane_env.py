@@ -386,6 +386,84 @@ def test_a_lane_holds_its_warm_slot_exactly_while_its_session_lives(worker, stat
     assert start("n1") == ("" if alive else "1")
 
 
+def real_docker() -> str | None:
+    """This machine's docker CLI, skipping the stand-ins; only `context` commands, which never reach an engine."""
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        p = Path(d) / "docker"
+        if "fleet-docker-" in d or not p.is_file():
+            continue
+        try:
+            if b"stand-in" in p.read_bytes()[:400]:
+                continue
+            if subprocess.run([str(p), "--version"], capture_output=True, timeout=10).returncode == 0:
+                return str(p)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None
+
+
+TLS_CASES = {
+    # context spec after host=, then what a client must be handed alongside DOCKER_HOST
+    "tcp, no TLS": ("tcp://127.0.0.1:2375", "", {}),
+    "tcp, TLS verified": ("tcp://127.0.0.1:2376", ",ca={p}/ca.pem,cert={p}/cert.pem,key={p}/key.pem",
+                          {"DOCKER_TLS_VERIFY": "1", "DOCKER_CERT_PATH": "certs"}),
+    "tcp, TLS with only a CA": ("tcp://127.0.0.1:2376", ",ca={p}/ca.pem", {"DOCKER_TLS_VERIFY": "1", "DOCKER_CERT_PATH": "certs"}),
+    "tcp, TLS not verified": ("tcp://127.0.0.1:2376", ",ca={p}/ca.pem,skip-tls-verify=true",
+                              {"DOCKER_TLS": "1", "DOCKER_CERT_PATH": "certs"}),
+    "ssh": ("ssh://build@127.0.0.1", "", {}),
+}
+TLS_VARS = ("DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_TLS")
+
+
+@pytest.mark.parametrize("case", list(TLS_CASES))
+@pytest.mark.parametrize("entry", ["lane", "write check"])
+def test_a_remote_context_reaches_the_lane_and_the_write_check_with_its_tls(worker, tmp_path, case, entry):
+    """Once DOCKER_HOST is set, clients stop reading the context, so its TLS settings travel with it, and none are
+    left from the environment the lane started in."""
+    docker = real_docker()
+    if not docker or not shutil.which("openssl"):
+        pytest.skip("needs a docker CLI and openssl")
+    host, tls, want = TLS_CASES[case]
+    pem = tmp_path / "pem"
+    pem.mkdir()
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(pem / "key.pem"),
+                    "-out", str(pem / "cert.pem"), "-days", "1", "-subj", "/CN=x"], check=True, capture_output=True)
+    shutil.copy(pem / "cert.pem", pem / "ca.pem")
+    cfg = tmp_path / "dockercfg"
+    cfg.mkdir()
+    env = {k: v for k, v in os.environ.items() if k not in ("DOCKER_HOST", "DOCKER_CONTEXT")}
+    env["DOCKER_CONFIG"] = str(cfg)
+    subprocess.run([docker, "context", "create", "lanectx", "--docker", f"host={host}{tls.format(p=pem)}"],
+                   env=env, check=True, capture_output=True)
+    subprocess.run([docker, "context", "use", "lanectx"], env=env, check=True, capture_output=True)
+    seen = worker.home / "seen"
+    # The real CLI for contexts; for a volume command, record what the write check hands docker.
+    (worker.bin / "docker").write_text(f"""#!/bin/bash
+case "$1" in
+  context) exec "{docker}" "$@" ;;
+  volume) env | grep -E '^DOCKER_(HOST|TLS|TLS_VERIFY|CERT_PATH)=' > "{seen}"; [ "$2" = ls ] || echo ok ;;
+  *) exit 99 ;;
+esac
+""")
+    stale = {"DOCKER_CONFIG": str(cfg), "DOCKER_TLS_VERIFY": "stale", "DOCKER_CERT_PATH": "/stale", "DOCKER_TLS": "stale"}
+    if entry == "lane":
+        log = worker.lane_run("t1", "env | grep -E '^DOCKER_(HOST|TLS|TLS_VERIFY|CERT_PATH)=' | sed 's/^/seen /'",
+                              env=stale)
+        got = dict(x[5:].split("=", 1) for x in log.splitlines() if x.startswith("seen "))
+    else:
+        worker.run("docker-check", "--refresh", env=stale)
+        assert worker.state()["docker"] == "1", worker.state()
+        got = dict(x.split("=", 1) for x in seen.read_text().splitlines())
+    assert got.pop("DOCKER_HOST") == host
+    if "DOCKER_CERT_PATH" in got:
+        certs = Path(got["DOCKER_CERT_PATH"])
+        assert all((certs / f).read_bytes() == (pem / f).read_bytes()
+                   for f in ("ca.pem", "cert.pem", "key.pem") if (certs / f).exists())
+        assert (certs / "ca.pem").exists()
+        got["DOCKER_CERT_PATH"] = "certs"
+    assert got == want
+
+
 # ---------- test times belong to the repository ----------
 
 def test_clones_and_worktrees_share_an_identity(tmp_path):
