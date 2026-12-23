@@ -47,11 +47,12 @@ def ping(path):
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(10)
         s.connect(path)
-        s.sendall(b"GET /_ping HTTP/1.0\r\nHost: docker\r\n\r\n")
+        s.sendall(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
         got = b""
-        while chunk := s.recv(4096):
+        # Stop at the body: an engine may keep the connection open whatever the request asks.
+        while not got.endswith(b"\r\n\r\nOK") and (chunk := s.recv(4096)):
             got += chunk
-    return got.endswith(b"OK")
+    return got.startswith(b"HTTP/1.") and got.endswith(b"OK")
 
 
 def endpoint():
