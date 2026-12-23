@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import FAKE_DOCKER_DIR
 
 from fleet_lib import config, preflight, status
 from timing import within
@@ -313,6 +314,12 @@ def test_hooks_json_is_valid_and_points_at_the_script():
 
 # ---------- preflight ----------
 
+def _docker_state(fake, ok: int, why: str = "") -> None:
+    """A write check the lane runner made just now, so preflight reads it instead of checking."""
+    (fake / "a" / ".fleet" / "docker-state").write_text(
+        f"epoch={int(time.time())}\nendpoint=unix://{FAKE_DOCKER_DIR}/docker.sock\ndocker={ok}\ndocker_why={why}\n")
+
+
 @pytest.fixture
 def fake_workers(home, tmp_path, monkeypatch):
     fake = tmp_path / "fake"
@@ -321,6 +328,7 @@ def fake_workers(home, tmp_path, monkeypatch):
     bin_dir = fake / "a" / ".fleet" / "bin"
     bin_dir.mkdir(parents=True)
     shutil.copy(ROOT / "worker" / "lane", bin_dir / "lane")
+    _docker_state(fake, 1)
     (fake / "b").mkdir(parents=True)  # reachable, but never provisioned
     write_state(home / "state", [up("a"), up("b")])
     repo = tmp_path / "web"
@@ -358,7 +366,10 @@ def test_preflight_wants_the_repo_setup_and_docker_when_asked(fake_workers):
     assert "failed (exit 2)" in preflight.run(["a"], cwd=str(repo))["workers"][0]["why"]
     (d / "last.rc").write_text("0 abc 2026-12-16T00:00:00Z\n")
     r = preflight.run(["a"], need_docker=True, cwd=str(repo))
-    assert r["workers"][0]["docker"] or "Docker isn't answering" in r["workers"][0]["why"]
+    assert r["ok"] == ["a"] and r["workers"][0]["docker"]
+    _docker_state(fake, 0, "engine did not answer in 10 s")
+    r = preflight.run(["a"], need_docker=True, cwd=str(repo))
+    assert r["ok"] == [] and r["workers"][0]["why"] == "Docker down: engine did not answer in 10 s"
 
 
 def test_preflight_unknown_host_and_not_set_up(home):

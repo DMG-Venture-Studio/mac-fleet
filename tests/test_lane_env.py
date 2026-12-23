@@ -1,0 +1,436 @@
+"""What a test lane sees: the worker's Docker endpoint and write check, its own ports, and test times that
+belong to the repository. The lane runner runs from a temp FLEET_DIR with stand-in docker, curl and tmux."""
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+from fleet_lib import config, doctor, place, probe, remote, status, testrun
+from fleet_lib.place import Needs
+from test_offload import view
+from timing import within
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# Behaviour comes from files beside the stand-ins: a scoped lane drops the environment.
+DOCKER = """#!/bin/bash
+d="$(cd "$(dirname "$0")" && pwd)"
+say() { cat "$d/$1" 2>/dev/null || echo "$2"; }
+case "$1 $2" in
+  "context show") [ -z "${DOCKER_CONTEXT:-}" ] && say context default || echo "$DOCKER_CONTEXT" ;;
+  "context inspect")
+    name="${!#}"
+    if [ "$name" != "$(say context default)" ]; then echo "context $name not found" >&2; exit 1; fi
+    say endpoint "unix://$d/engine.sock" ;;
+  "volume ls") cat "$d/volumes" 2>/dev/null || true ;;
+  "volume create") echo "create $3" >> "$d/calls"; if [ -f "$d/hang" ]; then trap '' ALRM TERM; sleep 30; fi; echo "$3" ;;
+  "volume rm") echo "rm $3" >> "$d/calls" ;;
+  *) echo "not faked: $*" >&2; exit 99 ;;
+esac
+"""
+
+CURL = """#!/bin/bash
+d="$(cd "$(dirname "$0")" && pwd)"
+method=GET url="${!#}"
+while [ $# -gt 0 ]; do [ "$1" = -X ] && method="$2"; shift; done
+path="${url#http://localhost}"
+mode="$(cat "$d/curlmode" 2>/dev/null || echo ok)"
+case "$method $path" in
+  "GET /volumes") printf '{"Volumes":[%s]}\\n200' "$(sed 's/.*/{"Name":"&"}/' "$d/volumes" 2>/dev/null | paste -sd, -)" ;;
+  "POST /volumes/create")
+    echo "create" >> "$d/calls"
+    sleep "$(cat "$d/createsleep" 2>/dev/null || echo 0)"
+    case "$mode" in
+      refuse) printf '{"message":"no space left on device"}\\n500' ;;
+      hang) printf '\\n000'; exit 28 ;;
+      *) printf '{}\\n201' ;;
+    esac ;;
+  "DELETE /volumes/"*)
+    echo "rm ${path#/volumes/}" >> "$d/calls"
+    if [ "$mode" = noremove ]; then printf '{"message":"volume is in use"}\\n409'; else printf '\\n204'; fi ;;
+esac
+"""
+
+TMUX = """#!/bin/bash
+d="$(cd "$(dirname "$0")" && pwd)"
+case "$1" in has-session) [ -e "$d/alive/${3#lane-}" ] ;; *) exit 0 ;; esac
+"""
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def new_repo(path: Path, text: str = "a") -> Path:
+    path.mkdir(parents=True)
+    git(path, "init", "-q")
+    git(path, "config", "user.email", "t@t")
+    git(path, "config", "user.name", "t")
+    (path / "a.txt").write_text(text)
+    git(path, "add", "-A")
+    git(path, "commit", "-qm", text)
+    return path
+
+
+class Worker:
+    """A temp home with a lane runner in ~/.fleet/bin and the stand-ins ahead of everything on PATH."""
+
+    def __init__(self, home: Path):
+        self.home = home
+        self.fleet = home / ".fleet"
+        (self.fleet / "bin").mkdir(parents=True)
+        shutil.copy(ROOT / "worker" / "lane", self.fleet / "bin" / "lane")
+        self.lane = str(self.fleet / "bin" / "lane")
+        self.bin = home / "stand-ins"
+        (self.bin / "alive").mkdir(parents=True)
+        for name, body in (("docker", DOCKER), ("curl", CURL), ("tmux", TMUX)):
+            (self.bin / name).write_text(body)
+            (self.bin / name).chmod(0o755)
+        self.listen("engine.sock")
+        self.env = {**os.environ, "HOME": str(home), "PATH": f"{self.bin}:{os.environ['PATH']}"}
+        self.env.pop("DOCKER_CONFIG", None)
+        self.repo = new_repo(home / "repo")
+
+    def listen(self, name: str) -> None:
+        short = tempfile.mkdtemp(prefix="s", dir="/tmp")  # AF_UNIX paths stop at 104 bytes
+        with socket.socket(socket.AF_UNIX) as s:
+            s.bind(f"{short}/s")
+        (self.bin / name).unlink(missing_ok=True)
+        (self.bin / name).symlink_to(f"{short}/s")
+
+    def set(self, name: str, text: str) -> None:
+        (self.bin / name).write_text(text + "\n")
+
+    def calls(self) -> list[str]:
+        p = self.bin / "calls"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def run(self, *args, env: dict | None = None, **kw) -> subprocess.CompletedProcess:
+        return subprocess.run([self.lane, *args], env={**self.env, **(env or {})}, capture_output=True, text=True,
+                              timeout=60, **kw)
+
+    def state(self) -> dict:
+        return dict(x.split("=", 1) for x in (self.fleet / "docker-state").read_text().splitlines())
+
+    def make_lane(self, lane_id: str, cmd: str, scoped: bool = False) -> Path:
+        d = self.fleet / "lanes" / lane_id
+        (d / "payload").mkdir(parents=True)
+        (d / "payload" / "cmd.sh").write_text(cmd + "\n")
+        (d / "payload" / "lane.conf").write_text("cpus=1\nslots=0\n")
+        if scoped:
+            (d / "payload" / "scoped").write_text("")
+            (d / "payload" / "cmd-scoped.sh").write_text(cmd + "\n")
+        (d / "status").write_text(f"state=starting\nrepo=repo\nworktree={self.repo}\n")
+        (self.bin / "alive" / lane_id).touch()
+        return d
+
+    def lane_run(self, lane_id: str, cmd: str, env: dict | None = None, scoped: bool = False) -> str:
+        d = self.make_lane(lane_id, cmd, scoped)
+        res = self.run("_run", lane_id, env=env)
+        assert res.returncode == 0, res.stdout + res.stderr
+        return (d / "log").read_text()
+
+
+@pytest.fixture
+def worker(tmp_path):
+    return Worker(tmp_path / "w1")
+
+
+# ---------- the endpoint a lane gets ----------
+
+def test_docker_env_prints_the_contexts_socket(worker):
+    res = worker.run("docker-env", env={"DOCKER_HOST": "unix:///stale.sock"})
+    assert (res.returncode, res.stdout.strip()) == (0, f"DOCKER_HOST=unix://{worker.bin}/engine.sock")
+
+
+@pytest.mark.parametrize("endpoint", ["tcp://10.0.0.5:2375", "ssh://build@host"])
+def test_docker_env_passes_a_remote_context_through(worker, endpoint):
+    worker.set("endpoint", endpoint)
+    assert worker.run("docker-env").stdout.strip() == f"DOCKER_HOST={endpoint}"
+
+
+def test_docker_env_names_the_missing_socket_and_context(worker):
+    (worker.bin / "engine.sock").unlink()
+    res = worker.run("docker-env")
+    assert res.returncode == 3
+    assert res.stdout.strip() == f"no Docker engine here (context `default`'s socket `{worker.bin}/engine.sock` missing)"
+
+
+def test_docker_env_names_a_context_that_does_not_exist(worker):
+    res = worker.run("docker-env", env={"DOCKER_CONTEXT": "gone"})
+    assert res.returncode == 3 and res.stdout.strip() == "no Docker engine here (context `gone` not found)"
+
+
+def without_docker(tmp_path: Path, worker: Worker) -> str:
+    """A PATH holding what the lane runner uses and no `docker`, wherever this machine keeps its own."""
+    d = tmp_path / "nodocker"
+    d.mkdir()
+    for tool in ("bash", "sh", "env", "git", "sed", "head", "mkdir", "rm", "cat", "date", "tee", "perl", "mktemp",
+                 "cp", "mv", "grep", "dirname", "basename", "tr", "cut", "sleep", "hostname", "sort"):
+        (d / tool).symlink_to(shutil.which(tool))
+    shutil.copy(worker.bin / "tmux", d / "tmux")
+    (d / "alive").symlink_to(worker.bin / "alive")
+    return str(d)
+
+
+def test_a_lane_with_no_docker_cli_says_so_before_the_command(worker, tmp_path):
+    res = worker.run("docker-env", env={"PATH": without_docker(tmp_path, worker)})
+    assert res.returncode == 3 and res.stdout.strip() == "no Docker engine here (no docker CLI)"
+    log = worker.lane_run("n1", 'echo "ran host=${DOCKER_HOST:-unset}"', env={"PATH": str(tmp_path / "nodocker")})
+    assert log.index("lane: no Docker engine here (no docker CLI)") < log.index("ran host=")
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_a_lane_gets_the_contexts_endpoint_over_a_stale_one(worker, scoped):
+    log = worker.lane_run("e1", 'echo "host=$DOCKER_HOST"', env={"DOCKER_HOST": "unix:///stale.sock"}, scoped=scoped)
+    assert f"host=unix://{worker.bin}/engine.sock" in log
+
+
+def test_a_command_setting_its_own_docker_host_sees_its_own(worker):
+    log = worker.lane_run("e2", 'export DOCKER_HOST=tcp://mine:1; echo "host=$DOCKER_HOST"')
+    assert "host=tcp://mine:1" in log
+
+
+# ---------- the write check ----------
+
+def test_a_passing_check_writes_and_removes_one_volume(worker):
+    assert worker.run("docker-check", "--refresh").returncode == 0
+    state = worker.state()
+    assert state["docker"] == "1" and state["docker_why"] == ""
+    assert state["endpoint"] == f"unix://{worker.bin}/engine.sock"
+    create, rm = worker.calls()
+    assert create == "create" and rm.startswith("rm fleet-probe-")
+
+
+@pytest.mark.parametrize("mode,why", [
+    ("refuse", 'engine refused a write: {"message":"no space left on device"}'),
+    ("hang", "engine did not answer in 10 s"),
+    ("noremove", 'engine refused a write: {"message":"volume is in use"}'),
+])
+def test_an_engine_that_cannot_write_reads_down_with_the_reason(worker, mode, why):
+    worker.set("curlmode", mode)
+    worker.run("docker-check", "--refresh")
+    assert (worker.state()["docker"], worker.state()["docker_why"]) == ("0", why)
+
+
+def test_a_missing_engine_is_recorded_with_its_reason(worker):
+    (worker.bin / "engine.sock").unlink()
+    worker.run("docker-check", "--refresh")
+    assert worker.state()["docker"] == "0" and "socket" in worker.state()["docker_why"]
+    assert worker.calls() == []
+
+
+def test_a_tcp_engine_that_hangs_is_killed_at_10_s(worker):
+    worker.set("endpoint", "tcp://10.0.0.5:2375")
+    worker.set("hang", "1")
+    t = time.time()
+    worker.run("docker-check", "--refresh")
+    within(time.time() - t, 10, "a hanging engine is cut at 10 s")
+    assert (worker.state()["docker"], worker.state()["docker_why"]) == ("0", "engine did not answer in 10 s")
+
+
+def test_a_slow_check_never_holds_the_probe_and_still_finishes(worker, monkeypatch):
+    worker.set("createsleep", "20")
+    monkeypatch.setenv("FLEET_TRANSPORT", "local")
+    monkeypatch.setenv("FLEET_FAKE_HOME", str(worker.home.parent))
+    monkeypatch.setenv("PATH", worker.env["PATH"])
+    monkeypatch.delenv("DOCKER_CONFIG")
+    t = time.time()
+    res = remote.run_script("w1", ".fleet/bin/lane docker-check", timeout=15)
+    within(time.time() - t, 1, "the probe doesn't wait for the engine")
+    assert res.returncode == 0 and b"docker_why=write check pending" in res.stdout
+    end = time.time() + 40
+    while not (worker.fleet / "docker-state").exists() and time.time() < end:
+        time.sleep(0.2)
+    assert worker.state()["docker"] == "1"
+
+
+def test_two_checks_at_once_make_one_write(worker):
+    worker.set("createsleep", "0.5")
+    procs = [subprocess.Popen([worker.lane, "docker-check", "--refresh"], env=worker.env) for _ in range(2)]
+    assert [p.wait(timeout=30) for p in procs] == [0, 0]
+    assert worker.calls().count("create") == 1
+
+
+def test_a_killed_checks_volume_is_swept_by_the_next(worker):
+    old, young = "fleet-probe-w1-1000-77", f"fleet-probe-w1-{int(time.time())}-78"
+    worker.set("volumes", f"{old}\n{young}")
+    worker.run("docker-check", "--refresh")
+    assert f"rm {old}" in worker.calls() and f"rm {young}" not in worker.calls()
+
+
+def test_a_cached_pass_is_reused_and_a_changed_endpoint_checked_again(worker):
+    worker.run("docker-check", "--refresh")
+    made = len(worker.calls())
+    res = worker.run("docker-check")
+    assert "docker=1" in res.stdout
+    worker.run("docker-check", "--refresh")
+    assert len(worker.calls()) == made
+    worker.listen("other.sock")
+    worker.set("endpoint", f"unix://{worker.bin}/other.sock")
+    worker.run("docker-check", "--refresh")
+    assert len(worker.calls()) > made and worker.state()["endpoint"].endswith("other.sock")
+
+
+def test_an_old_pass_and_an_old_failure_are_checked_again(worker):
+    for ok, age, again in ((1, 899 - 30, False), (1, 901, True), (0, 30, False), (0, 61, True)):
+        (worker.fleet / "docker-state").write_text(
+            f"epoch={int(time.time()) - age}\nendpoint=unix://{worker.bin}/engine.sock\ndocker={ok}\ndocker_why=\n")
+        (worker.bin / "calls").unlink(missing_ok=True)
+        worker.run("docker-check", "--refresh")
+        assert bool(worker.calls()) is again, (ok, age)
+
+
+def test_the_runner_says_it_can_check_docker(worker):
+    assert "docker-check" in worker.run("features").stdout.split()
+
+
+# ---------- port blocks ----------
+
+PORTS = 'echo "base=${FLEET_PORT_BASE:-none} count=${FLEET_PORT_COUNT:-none}"'
+
+
+def blocks(log: str) -> str:
+    return next(x for x in log.splitlines() if x.startswith("base="))
+
+
+def test_a_lane_gets_100_ports_and_gives_them_back(worker):
+    assert blocks(worker.lane_run("p1", PORTS)) == "base=20000 count=100"
+    assert not (worker.fleet / "ports" / "0" / "owner").exists()
+    assert blocks(worker.lane_run("p2", PORTS)) == "base=20000 count=100"
+
+
+def two_at_once(worker: Worker, a: str, b: str) -> set[str]:
+    """Run two lanes that each hold their block until both have one."""
+    meet = worker.home / "meet"
+    meet.mkdir()
+    cmd = (f'{PORTS}; touch "{meet}/$FLEET_LANE"; i=0; '
+           f'while [ "$(ls "{meet}" | wc -l)" -lt 2 ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done')
+    logs = [worker.make_lane(x, cmd) / "log" for x in (a, b)]
+    procs = [subprocess.Popen([worker.lane, "_run", x], env=worker.env, stdout=subprocess.DEVNULL) for x in (a, b)]
+    assert [p.wait(timeout=60) for p in procs] == [0, 0]
+    return {blocks(p.read_text()) for p in logs}
+
+
+def test_two_lanes_at_once_get_different_blocks(worker):
+    assert two_at_once(worker, "a1", "a2") == {"base=20000 count=100", "base=20100 count=100"}
+
+
+def test_a_dead_lanes_block_is_taken_back_by_exactly_one_claimer(worker):
+    (worker.fleet / "ports" / "0").mkdir(parents=True)
+    (worker.fleet / "ports" / "0" / "owner").write_text("killed\n")
+    worker.make_lane("killed", "true")
+    (worker.bin / "alive" / "killed").unlink()  # SIGKILL or a reboot: the session is gone, the file stays
+    (worker.fleet / "lanes" / "killed" / "status").write_text("state=running\n")
+    assert two_at_once(worker, "b1", "b2") == {"base=20000 count=100", "base=20100 count=100"}
+
+
+def test_with_every_block_held_a_lane_runs_without_one(worker):
+    worker.make_lane("holder", "true")
+    (worker.fleet / "lanes" / "holder" / "status").write_text("state=running\n")
+    for n in range(100):
+        (worker.fleet / "ports" / str(n)).mkdir(parents=True)
+        (worker.fleet / "ports" / str(n) / "owner").write_text("holder\n")
+    log = worker.lane_run("f1", PORTS, env={"FLEET_PORT_BASE": "1", "FLEET_PORT_COUNT": "1"})
+    assert blocks(log) == "base=none count=none"
+    assert "lane: every block of 100 ports from 20000 is taken" in log
+
+
+# ---------- test times belong to the repository ----------
+
+def test_clones_and_worktrees_share_an_identity(tmp_path):
+    first = new_repo(tmp_path / "one" / "web")
+    subprocess.run(["git", "clone", "-q", str(first), str(tmp_path / "clone")], check=True)
+    git(first, "worktree", "add", "-q", str(tmp_path / "tree"), "-b", "x")
+    root = git(first, "rev-list", "--max-parents=0", "HEAD")
+    assert {testrun.repo_identity(str(p)) for p in (first, tmp_path / "clone", tmp_path / "tree")} == {root}
+
+
+def test_two_repositories_with_one_folder_name_differ(tmp_path):
+    a, b = new_repo(tmp_path / "one" / "web", "a"), new_repo(tmp_path / "two" / "web", "b")
+    assert testrun.repo_identity(str(a)) != testrun.repo_identity(str(b))
+
+
+def test_with_no_commits_the_origin_then_the_folder_names_it(tmp_path):
+    repo = tmp_path / "empty"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    assert testrun.repo_identity(str(repo)) == "empty"
+    git(repo, "config", "remote.origin.url", "git@Example.invalid:o/r.git")
+    assert testrun.repo_identity(str(repo)) == "example.invalid/o/r"
+
+
+@pytest.mark.parametrize("url", ["https://Example.invalid/o/r.git", "https://me@example.invalid/o/r/",
+                                 "ssh://git@example.invalid/o/r", "git@example.invalid:o/r"])
+def test_one_remote_however_it_is_written(url):
+    assert testrun.normal_url(url) == "example.invalid/o/r"
+
+
+def old_file(name: str, tests: dict) -> Path:
+    config.DURATIONS.mkdir(parents=True, exist_ok=True)
+    p = config.DURATIONS / f"{name}.json"
+    p.write_text(json.dumps({"v": 1, "tests": tests}))
+    return p
+
+
+def test_an_old_per_folder_file_is_taken_over_once(tmp_path):
+    old = old_file("mig", {"t::a": 3.0, "t::b": 5.0})
+    assert testrun.plan_durations("id-mig", "mig", ["t::a", "t::c"]) == {"t::a": 3.0, "t::b": 5.0}
+    assert not old.exists() and old.with_name("mig.json.migrated").exists()
+    old_file("mig", {"t::a": 99.0})
+    assert testrun.plan_durations("id-mig", "mig", ["t::a"])["t::a"] == 3.0
+
+
+def test_another_repositorys_old_file_is_left_unread_and_renamed(tmp_path):
+    old = old_file("other", {"x::1": 3.0, "x::2": 5.0, "x::3": 1.0})
+    assert testrun.plan_durations("id-other", "other", ["x::1", "y::1"]) == {}
+    assert not old.exists() and old.with_name("other.json.migrated").exists()
+
+
+def test_a_save_never_migrates_and_a_wrong_identity_is_ignored(tmp_path):
+    old = old_file("keep", {"t::a": 3.0})
+    testrun.save_durations("id-keep", {"t::b": 1.0})
+    assert old.exists() and testrun.load_durations("id-keep") == {"t::b": 1.0}
+    p = testrun._durations_path("id-keep")
+    p.write_text(json.dumps({"identity": "someone else", "tests": {"t::b": 9.0}}))
+    assert testrun.load_durations("id-keep") == {}
+
+
+def test_the_summary_says_how_many_durations_were_known():
+    res = {"counts": {"passed": 4}, "wall_s": 1.0, "shards": [], "failures": [], "junit": "/d/j.xml", "dir": "/d",
+           "known_durations": 4, "guessed_durations": 0}
+    assert "durations: 4 known, 0 guessed" in testrun.render(res).splitlines()[0]
+
+
+# ---------- the reason, shown ----------
+
+WHY = "engine did not answer in 10 s"
+
+
+def test_probe_placement_and_doctor_say_why_docker_is_down():
+    parsed = probe.parse_probe(f"docker=0\ndocker_why={WHY}\n", [])
+    assert parsed["docker"] is False and parsed["docker_why"] == WHY
+    down = view("w1", docker=False, docker_why=WHY)
+    d = place.place(Needs(docker=True, est_min=30), [down])
+    assert d.rejected["w1"] == f"Docker down: {WHY}"
+    assert place.place(Needs(est_min=30), [down]).host == "w1"  # a shard that needs no Docker still goes there
+    findings = {f.check: f for f in doctor.check_hosts(config.load(), [down], 0)}
+    assert findings["docker"].detail == f"Docker down: {WHY}" and "test_needs = {docker = true}" in findings["docker"].fix
+
+
+def test_before_the_first_check_finishes_there_is_no_reason_to_give():
+    d = place.place(Needs(docker=True, est_min=30), [view("w1", docker=False, docker_why="write check pending")])
+    assert d.rejected["w1"] == "OrbStack (Docker engine) isn't running"
+
+
+def test_status_shows_the_reason():
+    w = {"online": True, "docker": False, "docker_why": WHY}
+    assert status._docker_cell(w) == f"down ({WHY})"
+    assert status._docker_cell({"online": True, "docker": True}) == "up"
+    assert status._docker_cell({"online": False, "docker": False}) == "-"
