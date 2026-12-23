@@ -34,6 +34,7 @@ def provisioned(worker):
     config.PROBE.unlink(missing_ok=True)
     yield worker
     config.PROBE.unlink(missing_ok=True)
+    (config.HOSTS / "w1.json").unlink(missing_ok=True)  # it has no specs: `fleet up`'s table can't print it
 
 
 # ---------- 1. never a hard dependency ----------

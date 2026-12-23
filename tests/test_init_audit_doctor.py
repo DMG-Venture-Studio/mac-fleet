@@ -113,6 +113,7 @@ def two_workers(tmp_path, monkeypatch):
         "profile": {"role": "worker", "lanes": 4, "casks": ["orbstack"], "manual": ["Open OrbStack once."]}}))
     yield hosts
     mesh.save_known(before)
+    (config.HOSTS / "w1.json").unlink(missing_ok=True)
 
 
 def test_doctor_findings_and_logs(two_workers):
@@ -134,8 +135,12 @@ def test_doctor_findings_and_logs(two_workers):
     assert "## lanes" in Path(snaps["w1"]).read_text() and "unreachable" in Path(snaps["w2"]).read_text()
 
     config.KEYS.mkdir(parents=True, exist_ok=True)
-    (config.KEYS / "admin").write_text("SECRET")
-    tb = doctor.bundle()
+    fake = config.KEYS / "not-for-the-bundle"  # never `admin`: with no admin.pub beside it, a later `fleet up` fails
+    fake.write_text("SECRET")
+    try:
+        tb = doctor.bundle()
+    finally:
+        fake.unlink()
     with tarfile.open(tb) as tar:
         names = tar.getnames()
     assert any(n.startswith("logs/") for n in names) and not any("keys" in n for n in names)
