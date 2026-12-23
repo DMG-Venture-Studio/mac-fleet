@@ -207,7 +207,12 @@ def scoped(job: dict) -> bool:
 # ---------- leases ----------
 
 def new_id() -> str:
-    return f"{datetime.now():%m%d}-{secrets.token_hex(2)}"
+    """A lane id no lease or detached job here uses: a day's leases pile up, so a bare 4-digit draw repeats."""
+    while True:
+        lane_id = f"{datetime.now():%m%d}-{secrets.token_hex(2)}"
+        # The id plus any suffix: a test run names its lanes `<id>-1`, `<id>-c`.
+        if not any(config.LANES.glob(f"{lane_id}*.json")) and not (config.STATE / "detached" / lane_id).exists():
+            return lane_id
 
 
 def _path(lane_id: str) -> Path:
