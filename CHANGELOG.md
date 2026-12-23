@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.0 (2026-12-23)
+
+Release v0.3.0 of the serial-build ledger: the driver-load-guard gate.
+
+- **fleet never overloads the main Mac.** Every run fleet starts here on its own (a fallback from `fleet exec`, `fleet run --wait` or `fleet test`, each held or refused shard included) first checks this Mac's load against `[local] load_max_per_core` in fleet.toml (default 1.5 per core). Over the limit it waits up to `--wait-max`, then exits 120 with `FLEET-ERROR 120 main_mac_busy`, naming the load; `--here` runs at once, unchecked. A bad limit is a config error (exit 125).
+- **A figure callers can size by.** `fleet status` shows this Mac's load and whether another local driver or stack is safe to start, and the lanes a new caller may take. `fleet status --can-start` prints it as one line and exits 0 yes, 1 no, 2 unreadable, 125 invalid fleet.toml.
+- **`fleet exec` and `fleet run --wait` queue on a full fleet** instead of falling back here, through the same wait loop as `fleet test` (`--wait-max`, `--here`). A detached exec waits in a placer; `fleet wait` follows it and `fleet stop` ends it. A detached local job runs in its own process group and stops on SIGTERM.
+- **Stale lanes after a reboot.** A probe marks a worker's leases lost when it rebooted or lost the lane folder, and counts live lanes itself, so its threads come free.
+- **Spotlight skips fleet's bulky folders**: they now end in `.noindex` (old-name folders are removed).
+- Fixes: lane ids no longer repeat within a day; placement reads each unchanged lease file once instead of about ten times under the driver lock; the cmux hook's sweep runs in the background instead of holding a run up to 20 s.
+
 ## 0.10.0 (2026-12-17)
 
 Release v0.2.0 of the serial-build ledger: the fair-test-placement gate, and the detach-and-fast-tests regression restored.
