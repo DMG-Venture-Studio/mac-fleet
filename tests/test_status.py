@@ -49,12 +49,18 @@ def write_state(state: Path, hosts=None, age=120, known=("a", "b"), history=None
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
-    """Point every path status reads at a fresh driver home, and make this Mac not look like a worker."""
+    """Point every path status reads at a fresh driver home, and make this Mac not look like a worker.
+
+    Every config path under the suite's state folder moves, not a hand-picked few: status also counts the live
+    `fleet test` runs (TEST_RUNS), the lanes, the local jobs and the detached ones, and another test's
+    leftovers there must not show in this one's figures."""
     state = tmp_path / "state"
-    for attr, val in (("STATE", state), ("KNOWN", state / "known.json"), ("HOSTS", state / "hosts"),
-                      ("PROBE", state / "probe.json"), ("PROBE_HISTORY", state / "logs" / "probe.jsonl"),
-                      ("LANES", state / "lanes"), ("CONFIG", tmp_path / "fleet.toml")):
-        monkeypatch.setattr(config, attr, val)
+    old = config.STATE
+    for attr in dir(config):
+        val = getattr(config, attr)
+        if attr.isupper() and isinstance(val, Path) and (val == old or old in val.parents):
+            monkeypatch.setattr(config, attr, state / val.relative_to(old))
+    monkeypatch.setattr(config, "CONFIG", tmp_path / "fleet.toml")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("FLEET_HOSTNAME_OVERRIDE", "driver-mac")
     monkeypatch.setenv("FLEET_STATUS_REFRESH", "0")
