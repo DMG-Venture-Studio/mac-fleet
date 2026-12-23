@@ -23,6 +23,9 @@
 # Warm slots: when the payload's lane.conf says slots=N, the lane runs in ~/.fleet/slots/<repo>/<n>
 # (a git worktree kept between lanes) instead of a fresh ~/.fleet/work/<id>. It is reset with
 # `checkout -f --detach` + `clean -ffdx`, keeping .venv, node_modules and the like, so setup is skipped.
+# Ports: each running lane owns 100 ports no other lane on this worker has, FLEET_PORT_BASE to
+# FLEET_PORT_BASE + FLEET_PORT_COUNT - 1, from 20000 to 29999 (below macOS's ephemeral ports).
+#
 # .fleet/lane-pre.sh and .fleet/lane-post.sh in the checkout run before and after the command.
 #
 # Scoped secrets: when the payload has `scoped` (agent lanes, and any lane that bypasses permissions),
@@ -104,6 +107,24 @@ mutex_lock() { # <dir> [tries]: mkdir lock; taken over when its holder has died.
     sleep 0.1
   done
   echo "$$" > "$m/pid"
+}
+
+port_acquire() { # <id>: claim the lowest block of 100 ports no live lane holds and print its number
+  local id="$1" d="$FLEET_DIR/ports" n=0 owner pick=""
+  mkdir -p "$d"
+  mutex_lock "$d/.mutex" || return 0
+  while [ "$n" -lt 100 ]; do
+    owner="$(cat "$d/$n/owner" 2>/dev/null || true)"
+    if [ -z "$owner" ] || [ ! -d "$LANES/$owner" ] || ! lane_active "$owner"; then pick="$n"; break; fi
+    n=$((n + 1))
+  done
+  if [ -n "$pick" ]; then mkdir -p "$d/$pick"; echo "$id" > "$d/$pick/owner"; echo "$pick"; fi
+  rm -rf "${d:?}/.mutex"
+}
+
+port_release() { # <id> <block>: give the block back, if it is still this lane's
+  [ -n "$2" ] || return 0
+  if [ "$(cat "$FLEET_DIR/ports/$2/owner" 2>/dev/null || true)" = "$1" ]; then rm -f "${FLEET_DIR:?}/ports/${2:?}/owner"; fi
 }
 
 # ---------- Docker: the endpoint a lane gets, and whether the engine behind it takes a write ----------
@@ -463,6 +484,16 @@ cmd_run() { # runs inside tmux
     local docker_line
     if docker_line="$(docker_env)"; then export "${docker_line?}"; else echo "lane: $docker_line" | tee -a "$dir/log"; fi
   fi
+  local block=""
+  unset FLEET_PORT_BASE FLEET_PORT_COUNT
+  if [ -z "$blocked" ]; then
+    block="$(port_acquire "$id")"
+    if [ -n "$block" ]; then
+      export FLEET_PORT_BASE=$((20000 + 100 * block)) FLEET_PORT_COUNT=100
+    else
+      echo "lane: every block of 100 ports from 20000 is taken; FLEET_PORT_BASE isn't set" | tee -a "$dir/log"
+    fi
+  fi
   if [ -z "$blocked" ] && [ -f "$wt/.fleet/lane-pre.sh" ]; then
     put "$id" "phase=pre"
     run_hook "$id" pre; rc=$?
@@ -489,6 +520,7 @@ cmd_run() { # runs inside tmux
     FLEET_RC="$rc" run_hook "$id" post; prc=$?
     if [ "$prc" != 0 ]; then echo "lane: .fleet/lane-post.sh exited $prc" | tee -ai "$dir/log"; fi
   fi
+  port_release "$id" "$block"
   set -e
   trap - INT TERM HUP
   if [ "$stopped" = 1 ] || [ "$(get "$id" state)" = "stopped" ]; then
@@ -749,5 +781,5 @@ case "$sub" in
   features) echo "$FEATURES" ;;
   docker-env) docker_env ;;
   docker-check) cmd_docker_check "$@" ;;
-  *) sed -n '2,26p' "$0"; exit 2 ;;
+  *) sed -n '2,35p' "$0"; exit 2 ;;
 esac
