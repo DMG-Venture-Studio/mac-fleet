@@ -256,8 +256,10 @@ def wrapper(dir_: str) -> None:
     env = {**os.environ, "FLEET_LOCAL": "1", "FLEET_WORKTREE": str(tree),
            "FLEET_CPUS": str(min(int(rec.get("cpus") or 1), os.cpu_count() or 1))}
     # A cold lane: no .git, no ignored files, so the repo's own setup runs first, as on a worker.
-    pre = ". ./.fleet/lane-pre.sh && " if (tree / ".fleet" / "lane-pre.sh").exists() else ""
-    line = f"{wait.SHELL_PRELUDE}cd {shlex.quote(str(tree))} && {pre}{rec['run']}"
+    # Each step is its own line: joined with `&&`, a job like `a & b` made bash run `cd tree && a` in a background
+    # subshell, so `b` ran outside the tree (zsh runs the cd in front, so only Linux showed it).
+    pre = ". ./.fleet/lane-pre.sh || exit $?\n" if (tree / ".fleet" / "lane-pre.sh").exists() else ""
+    line = f"{wait.SHELL_PRELUDE}cd {shlex.quote(str(tree))} || exit 1\n{pre}{rec['run']}"
     asked: list[tuple[int, float]] = []
     proc = None
     signal.signal(signal.SIGTERM, lambda sig, _f: asked.append((sig, time.time())) or (proc and _signal_group(proc, sig)))

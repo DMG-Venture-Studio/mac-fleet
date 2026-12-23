@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from fleet_lib import cli, config, detach, lanes
+import reap
 from test_exec import git
 from test_offload import needs_tmux, worker  # noqa: F401  (fixture)
 
@@ -55,7 +56,7 @@ def test_detach_prints_only_the_handle_and_wait_returns_output_and_code(worker, 
 def test_wait_any_returns_in_finishing_order_and_names_unknown_handles(worker, monkeypatch, capsys):
     monkeypatch.chdir(worker)
     go = worker.parent / "go-slow"  # slow ends only when released, however long the first wait takes
-    for h, cmd in (("slow", f"while [ ! -e {go} ]; do sleep 0.05; done; echo slow"), ("fast", "echo fast; exit 5")):
+    for h, cmd in (("slow", reap.hold(go, 0.05) + "echo slow"), ("fast", "echo fast; exit 5")):
         assert _detach("--host", "w1", "--id", h, "--", cmd, capsys=capsys)[0] == 0
     rc, out, err = _wait("--any", "nope", "slow", "fast", capsys=capsys)
     assert (rc, out) == (5, "fast\n") and "unknown handle nope" in err
@@ -63,6 +64,37 @@ def test_wait_any_returns_in_finishing_order_and_names_unknown_handles(worker, m
     go.touch()
     rc, out, err = _wait("--any", "slow", capsys=capsys)
     assert (rc, out) == (0, "slow\n")
+
+
+def test_a_held_job_ends_by_itself_when_its_go_file_folder_is_gone(nowhere, tmp_path, capsys):
+    """A test that dies before releasing its job (killed, or failed early) leaves no job looping."""
+    folder = tmp_path / "gone"
+    folder.mkdir()
+    rc, out, err = _detach("--id", "orphan", "--", reap.hold(folder / "go") + "echo ended", capsys=capsys)
+    assert rc == 0, err
+    folder.rmdir()
+    assert _wait("--timeout", "20s", "orphan", capsys=capsys)[:2] == (0, "ended\n")
+
+
+def test_the_suite_end_reaper_stops_a_detached_job_left_running_here(nowhere, capsys):
+    if reap.running() is None:
+        pytest.skip("this sandbox cannot list processes; held jobs end by themselves")
+    go = nowhere.parent / "go-never"  # never created: only the reaper or the hold limit ends it
+    rc, out, err = _detach("--id", "leaked", "--", reap.hold(go, 0.05), capsys=capsys)
+    assert (rc, detach.record("leaked")["kind"]) == (0, "local"), err
+    assert reap.running(), "the job should be running before the reaper"
+    reap.reap()
+    end = time.time() + 10
+    while reap.running() and time.time() < end:
+        time.sleep(0.05)
+    assert reap.running() == []
+
+
+def test_every_job_a_test_holds_on_a_file_uses_the_self_ending_hold():
+    raw_wait = "while [ ! " + "-e"  # built in two parts so this line is not itself a match
+    raw = [f"{p.name}:{n}" for p in Path(__file__).parent.glob("test_*.py")
+           for n, line in enumerate(p.read_text().splitlines(), 1) if raw_wait in line]
+    assert raw == [], f"use reap.hold() so the job ends by itself: {raw}"
 
 
 def test_only_unknown_handles_is_125(worker, capsys):  # noqa: F811
@@ -253,7 +285,7 @@ def test_wait_any_hands_back_the_earliest_finisher_even_within_one_second(worker
     fast, slow = f"fast{tag}", f"slow{tag}"
     gos = {h: worker.parent / f"go-{h}" for h in (fast, slow)}
     for h in (fast, slow):
-        hold = f"while [ ! -e {gos[h]} ]; do sleep 0.01; done; "
+        hold = reap.hold(gos[h])
         assert _detach(*where, "--id", h, "--", hold + f"echo {h[:4]}", capsys=capsys)[0] == 0
     gos[fast].touch()
     first = _ended_at(fast)
@@ -307,9 +339,19 @@ def test_fleet_stop_ends_a_local_job_and_its_children_with_143(nowhere, capsys):
     while time.time() < end and not (detach.record("stp") or {}).get("wrapper_pid"):
         time.sleep(0.1)
     tree = config.STATE / "detached" / "stp" / detach.TREE
-    while time.time() < end and not (tree / "child.pid").exists():
+    pid_file = tree / "child.pid"
+
+    def written() -> str:
+        try:
+            return pid_file.read_text().strip()  # empty while the shell is still writing it
+        except OSError:
+            return ""
+
+    while time.time() < end and not written():
         time.sleep(0.1)
-    child = int((tree / "child.pid").read_text())
+    log = config.STATE / "detached" / "stp" / "log"
+    assert written(), f"the job never wrote child.pid in its tree; log: {log.read_text() if log.exists() else '-'}"
+    child = int(written())
     assert cli.main(["stop", "stp"]) == 0
     rc, out, err = _wait("stp", capsys=capsys)
     assert rc == 143

@@ -170,9 +170,21 @@ def _no_wrapper_outlives_its_test():
     alive = dict(mine)
     while alive and time.time() < end:
         for pid in list(alive):
+            try:  # a wrapper this process spawned stays a zombie, still "there" to kill(0), until it is reaped
+                if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                    del alive[pid]
+                    continue
+            except ChildProcessError:
+                pass  # not our child (a placer started it): kill(0) tells
             try:
                 os.kill(pid, 0)
             except OSError:
                 del alive[pid]
         time.sleep(0.1)
     assert not alive, f"detached local jobs still running after the test: {sorted(alive.values())}"
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Every detached job a test started here is stopped when the suite ends, however the test ended."""
+    import reap
+    reap.reap()

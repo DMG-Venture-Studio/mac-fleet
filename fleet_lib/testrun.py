@@ -15,7 +15,8 @@
 4. Merge: each shard's junit and per-test report come back; one junit, a short summary, exit 0
    (all passed) or 1 (test failures). Fleet failures keep their FLEET-ERROR codes (fleet_lib/wait.py).
 
-Never a hard dependency, never a swamp: with every reachable worker busy the run waits (--wait-max, then exit 120); only with no worker reachable, every one a misfit, or --here does it run here, split across local processes.
+Never a hard dependency, never a swamp: with every reachable worker busy the run waits (--wait-max, then exit 120); only with no worker reachable, every one a misfit, or --here does it run here, split across local processes,
+and --remote-only turns that into exit 120 (125 for a failed hand-off) with nothing run here.
 """
 
 from __future__ import annotations
@@ -646,6 +647,7 @@ class Run:
         self.state = "placing"
         self.load_record: Path | None = None  # the whole run's, when it was admitted here at once
         self.local = False  # set once the run is decided to run here: it then takes nothing from the fleet
+        self.remote_only = bool(getattr(args, "remote_only", False))
         self.share_shards: int | None = None
         self.sha: str | None = None
         self.base_refs: dict[str, str] = {}  # worker -> ref its copy of the snapshot is under
@@ -664,11 +666,15 @@ class Run:
         self.state = state
         fairshare.write(self.id, state, **fields)
 
-    def go_local(self, why: str, check: bool = True) -> None:
-        """From here on the whole run is on this Mac, announced on the first line even under -q. Unless the
-        caller asked for it (`check` False), it first waits for this Mac's load to allow it (exit 120)."""
+    def go_local(self, why: str, code: int = wait.NOTHING_FITS, check: bool = True) -> None:
+        """From here on the whole run is on this Mac, announced on the first line even under -q. With
+        --remote-only the run stops instead, nothing run here: exit `code` (120, or 125 for a failed hand-off).
+        Unless the caller asked for it (`check` False), it first waits for this Mac's load to allow it (exit 120)."""
         if self.local:
             return
+        if self.remote_only:
+            raise TestRunError(f"{why}; not running it here (--remote-only)", code,
+                               "nothing_fits" if code == wait.NOTHING_FITS else "dispatch_error")
         if check:
             self.load_record = self._admit_here(loadguard.local_cpus())
         self.local, self.fallback = True, why
@@ -830,7 +836,8 @@ class Run:
             if e.started is None:
                 raise TestRunError(f"collection lane: {e}", wait.DISPATCH_ERROR, "dispatch_error") from e
             probe.mark_unreachable(d.host, str(e))
-            self.go_local(f"hand-off to {d.host} failed ({str(e).strip().splitlines()[0][:160] if str(e).strip() else 'no answer'})")
+            self.go_local(f"hand-off to {d.host} failed ({str(e).strip().splitlines()[0][:160] if str(e).strip() else 'no answer'})",
+                          wait.DISPATCH_ERROR)
             return self._collect_here()
         except (lanes.LaneError, ValueError, OSError, subprocess.SubprocessError) as e:
             lanes.release(lid)
@@ -1036,6 +1043,9 @@ class Run:
         res = (self._until_room(lambda f: self._try_place(held, f)) if block else self._try_place(held, fresh))
         if res[0] == "ok":
             self.start([s for s in held if s.state == "reserved"])
+        elif res[0] == "here" and self.remote_only:
+            for s in held:
+                s.state, s.error = "dispatch_error", f"{res[1]}; not run here (--remote-only)"
         elif res[0] == "here":
             if self.state == "waiting":
                 self.set_state("placed")  # it takes nothing more from the fleet
@@ -1096,7 +1106,12 @@ class Run:
         remote.parallel(go, firsts)
         remote.parallel(go, [s for v in by_host.values() for s in v if s not in firsts])
         lanes.ensure_watcher()
-        for s in [s for s in shards if s.host == "local" and s.state == "reserved"]:
+        local = [s for s in shards if s.host == "local" and s.state == "reserved"]
+        if self.remote_only:
+            for s in local:
+                s.state, s.error = "dispatch_error", f"{s.reason}; not run here (--remote-only)"
+            local = []
+        for s in local:
             self.note(f"shard {s.index + 1} runs here: {s.reason}")
             self._start_here(s, total, os.cpu_count() or 1)
         hosts = sorted({s.host for s in shards if s.state == "running" and s.host != "local"})
@@ -1453,6 +1468,8 @@ def _run(run: Run, args: argparse.Namespace) -> int:
     note = run.note
     try:
         if getattr(args, "here", False):
+            if run.remote_only:
+                raise TestRunError("--here and --remote-only contradict each other; pass one", 2)
             run.go_local("asked to with --here", check=False)
         elif os.environ.get("FLEET_LANE"):
             run.go_local("this is a lane; lanes don't start lanes", check=False)
