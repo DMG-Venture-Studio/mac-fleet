@@ -152,6 +152,8 @@ def _hand_over_rest(lease: dict, stream: _Stream, note) -> None:
         if stream.pull(lease, final=True):
             return
         saved = lanes.saved_log(lease)  # the worker can't be read: whatever part was saved here
+        if saved:
+            lanes.say_if_part(lease, f"lane {lease['id']} can't be read on {lease['host']}")
     stream.feed(saved.read_bytes()[stream.offset:] if saved else b"", final=True)
 
 

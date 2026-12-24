@@ -870,6 +870,13 @@ def saved_log(lease: dict) -> Path | None:
     return next((Path(p) for p in (lease.get("log"), logs.lane_log_path(lease["id"])) if p and Path(p).exists()), None)
 
 
+def say_if_part(lease: dict, why: str) -> None:
+    """The one line that goes with a saved copy the worker can no longer complete, every time it is handed
+    back and whatever happened to the lane since: only `log_whole` says a copy is all of the output."""
+    if not lease.get("log_whole"):
+        print(f"fleet: {why}; the output saved here may not be all of it", file=sys.stderr)
+
+
 def ensure_log(lease: dict) -> Path | None:
     """The saved copy of a lane's whole output, fetched unless it is already here. `lease` is brought up to
     date with the one on disk.
@@ -886,8 +893,7 @@ def ensure_log(lease: dict) -> Path | None:
     except LogGone as e:
         if not saved:
             raise
-        if lease["state"] != "collected" and not lease.get("cleaned"):
-            print(f"fleet: {e}; the output saved here may not be all of it", file=sys.stderr)
+        say_if_part(lease, str(e))
         return saved
     if log is None:
         return None
@@ -968,6 +974,7 @@ def lane_log(lane_id: str, lines: int = 200) -> str:
         pass
     local = saved_log(lease)
     if local:
+        say_if_part(lease, f"{lease['host']} {why}")
         return "\n".join(local.read_text(errors="replace").splitlines()[-lines:]) + f"\n[local copy: {local}]"
     raise LaneError(f"{lease['host']} {why} and no local copy of lane {lane_id}'s log")
 

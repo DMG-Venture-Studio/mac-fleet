@@ -149,6 +149,33 @@ def test_a_lane_is_cleaned_only_with_its_whole_output_saved(worker, monkeypatch,
     assert not log.exists() or lease["state"] == "lost" and cleaner == "wait"  # a wait leaves a lost lane
 
 
+def _no_more(h):
+    """Nothing happens to the lane between two reads."""
+
+
+@needs_tmux
+@pytest.mark.parametrize("after", [_no_more, *CLEANERS.values()], ids=["nothing", *CLEANERS])
+@pytest.mark.parametrize("how", ["stopping", "lost"])
+def test_a_part_is_called_a_part_every_time_it_is_handed_back(worker, request, monkeypatch, capsys, how, after):  # noqa: F811
+    """The worker lost the lane when only `first` was saved: each reader says so, whatever was run since."""
+    h = f"lw-p-{how}-{request.node.callspec.id.split('-')[-1]}"
+    _ended(worker, monkeypatch, capsys, h)
+    SAVED[how](worker, monkeypatch, capsys, h)
+    shutil.rmtree(_lane_dir(worker, h))
+    if after is _gc:
+        _fake_docker(worker.parent, monkeypatch, worker.parent / "hosts" / "w1", [])
+    _apply(h)  # the lease learns that the worker no longer has the lane
+    after(h)
+    follow = lambda h: wait.follow(config.load(), h, sink=lambda s: print(s, end=""), interval=0.1)  # noqa: E731
+    for name, read in {**READERS, "follow": follow}.items():
+        for _ in range(2):
+            capsys.readouterr()
+            read(h)
+            out, err = capsys.readouterr()
+            said = [x for x in err.splitlines() if not x.startswith(f"fleet: {h} ") and "FLEET-ERROR" not in x]
+            assert out.startswith("first\n") and "last" not in out and said, (name, out, err)
+
+
 @needs_tmux
 @pytest.mark.parametrize("flags", [[], ["--json"], ["--pull"]], ids=["plain", "json", "pull"])
 def test_a_blocking_exec_keeps_a_lane_it_could_not_fetch(worker, monkeypatch, capsys, flags):  # noqa: F811
