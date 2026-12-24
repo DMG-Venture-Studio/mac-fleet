@@ -26,6 +26,7 @@ case "$*" in
   "exec --detach"*)
     n=$(grep -c '^exec --detach' "$here/calls")
     if [ "$n" = "$HOLD_START" ]; then
+      : >"$here/starting"
       HOLD
     fi
     echo 'running here instead' >&2
@@ -54,11 +55,10 @@ SENT = dict(argnames="sig,group", argvalues=[*((s, True) for s in SIGNALS), (sig
 
 def _interrupt(tmp_path, script, fake, sig, group, **env):
     """Run `script` against the stand-in `fleet` in `fake`, signal it while the held start is open, and return
-    the calls made. `HOLD` in `fake` marks where that start waits."""
+    the calls made. `fake` marks the held start: it writes `starting`, then waits at `HOLD`."""
     (tmp_path / "tests").mkdir()
     shutil.copy(ROOT / "tests" / script, tmp_path / "tests")
-    hold = f': >"{tmp_path}/starting"; ' + reap.hold(tmp_path / "go", 0.1)
-    (tmp_path / "fleet").write_text(fake.replace("HOLD\n", hold + "\n"))
+    (tmp_path / "fleet").write_text(fake.replace("HOLD\n", reap.hold(tmp_path / "go", 0.1) + "\n"))
     (tmp_path / "fleet").chmod(0o755)
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     with open(tmp_path / "out", "w") as out:
@@ -107,12 +107,14 @@ QUEUE = _HEAD + r"""case "$*" in
     [ ! -e "$here/full" ] || exit 120
     : >"$here/full"
     [ "$HOLD_AT" != sleeper ] || {
+      : >"$here/starting"
       HOLD
     }
     echo job-sleeper ;;
   "exec --wait-max 0"*|"exec --detach --wait-max 0"*) refused '' nothing_fits ;;
   "exec --wait-max 30m"*) echo $$ >"$here/attached.pid"; exec sleep 100 ;;
   "exec --detach --wait-max 30m"*)
+    : >"$here/starting"
     HOLD
     echo job-waiter ;;
 esac
@@ -122,6 +124,7 @@ exit 0
 STALE = _HEAD + r"""case "$*" in
   "status --json") echo '{"workers": [{"name": "w1", "online": true, "lanes_free": 3}]}' ;;
   "exec --detach"*)
+    : >"$here/starting"
     HOLD
     echo job-sleeper ;;
 esac
@@ -136,11 +139,13 @@ case "$FLEET_CONFIG $*" in
   *"--wait-max 0"*) refused "$busy" ;;
   *"exec --detach --wait-max 5s"*)
     [ "$HOLD_AT" != waiting ] || {
+      : >"$here/starting"
       HOLD
     }
     echo job-waiting ;;
   *" wait "*) refused "$busy" ;;
   *"exec --detach -q -- sleep 60"*)
+    : >"$here/starting"
     HOLD
     echo job-here ;;
 esac
