@@ -33,14 +33,21 @@ B=$(sysctl -n kern.boottime 2>/dev/null </dev/null | sed -n 's/^{ sec = \([0-9]*
 D="$HOME/.fleet/lanes"; IDS=; OK=1; N=0
 if [ -d "$D" ]; then IDS=$(ls -1 "$D" 2>/dev/null </dev/null) || OK=0; fi
 TS=$(tmux list-sessions -F '#{session_name}' 2>/dev/null </dev/null); NOW=$(date +%s)
-for i in $IDS; do
-  st=$(sed -n 's/^state=//p' "$D/$i/status" 2>/dev/null </dev/null | head -n 1)
-  case "$st" in
-    running) printf '%s\n' "$TS" | grep -qx "lane-$i" && N=$((N + 1)) ;;
-    starting) if printf '%s\n' "$TS" | grep -qx "lane-$i"; then N=$((N + 1))
-      else c=$(sed -n 's/^created_epoch=//p' "$D/$i/status" 2>/dev/null </dev/null | head -n 1)
-        case "$c" in ''|*[!0-9]*) ;; *) [ $((NOW - c)) -lt 600 ] && N=$((N + 1)) ;; esac; fi ;;
-  esac
+# A lane counts while its session is alive, whatever its state, and one `starting` for under 600 s without
+# one: the lane runner's `lane_active`. No process per folder: a worker holds hundreds of finished ones.
+SL="
+$TS
+"
+for i in $IDS; do case "$SL" in *"
+lane-$i
+"*) N=$((N + 1)) ;; esac; done
+for f in $(grep -lx state=starting "$D"/*/status 2>/dev/null </dev/null); do
+  i=${f%/status}; i=${i##*/}
+  case "$SL" in *"
+lane-$i
+"*) continue ;; esac
+  c=$(sed -n 's/^created_epoch=//p' "$f" 2>/dev/null </dev/null | head -n 1)
+  case "$c" in ''|*[!0-9]*) ;; *) [ $((NOW - c)) -lt 600 ] && N=$((N + 1)) ;; esac
 done
 echo "lane_ids_ok=$OK"; echo "lane_ids=$(printf '%s' "$IDS" | tr '\n' ,)"; echo "lanes_running=$N"
 if [ -x "$L" ]; then echo "lane_runner=1"; echo "repos=$($L repos)"
