@@ -343,13 +343,17 @@ def _tidy_lock(handle: str):
 
 
 def _lane_log(handle: str, lease: dict, note) -> tuple[bytes, bool]:
-    """The whole output and whether it was had; without it the lane must not be cleaned."""
+    """The output and whether it is all of it; if not, a line says so and the lane must not be cleaned."""
     try:
         with _tidy_lock(handle):  # two waiters fetch once, and neither cleans while the other fetches
             saved = lanes.ensure_log(lease)
         if saved:
             return saved.read_bytes(), True
-        note(f"could not fetch the output of {handle} from {lease['host']}; `fleet wait {handle}` tries again")
+        part = lanes.saved_log(lease)
+        what = "to its end; what is printed here is only a part" if part else ""
+        note(f"could not fetch the output of {handle} from {lease['host']} {what}".rstrip()
+             + f"; `fleet wait {handle}` tries again")
+        return part.read_bytes() if part else b"", False
     except lanes.LogGone:
         note(f"the output of {handle} is gone: {lease['host']} no longer has the lane")
     return b"", False

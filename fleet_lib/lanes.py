@@ -26,6 +26,7 @@ import time
 import tomllib
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from . import agents, config, events, logs, remote, slots
 from .place import AGENT_FLAG_KEYS, BYPASS_RE, Agent
@@ -681,9 +682,11 @@ def apply_status(cfg: config.Config, host: str, leases: list[dict], status: str 
                     update["slot"] = row["slot"]  # the warm slot it runs in (worker/lane), empty for a fresh worktree
                 new = "lost" if row["state"] == "dead" else row["state"]
                 note = "session ended without a result (reboot or crash?)" if row["state"] == "dead" else ""
-        tmp = None
+        tmp, whole = None, False
         if new in ("done", "failed", "stopped") and new != lease["state"]:
-            tmp = _fetch_to_temp(lease)  # the SSH call and the write: before taking the lock
+            tmp, whole = _fetch_to_temp(lease)  # the SSH call and the write: before taking the lock
+            if new == "stopped" and not update["ended"] and not whole:
+                new = None  # still stopping: the job or its teardown prints on, so the lane hasn't ended yet
         try:
             with lock():
                 try:
@@ -693,12 +696,14 @@ def apply_status(cfg: config.Config, host: str, leases: list[dict], status: str 
                 if cur is None or cur["state"] not in ACTIVE or cur["state"] == "reserved":
                     # Someone else already moved it on; our fetch may be the only one that worked.
                     if tmp and (cur is None or cur["state"] != "reserved"):
-                        _place_log(lease["id"], tmp, _saved_size(lease["id"], 0))
+                        _place_log(cur, lease["id"], tmp, whole)
+                        if cur:
+                            save(cur)
                     continue
                 cur.update(update)
                 if tmp:
-                    # The mover's copy replaces anything: a reused lane id must not keep the old log.
-                    cur["log"] = _place_log(lease["id"], tmp, -1)
+                    # The mover's copy replaces any part: a reused lane id must not keep the old log.
+                    _place_log(cur, lease["id"], tmp, whole, replace=True)
                 lease.clear()
                 lease.update(cur)
                 if new and new != cur["state"]:
@@ -755,69 +760,142 @@ def reconcile_one(cfg: config.Config, lane_id: str, status: str | None) -> list[
     return apply_status(cfg, lease["host"], [lease], status)
 
 
-_GONE_RC = 96  # the log script's own exit code: the worker has no folder for this lane
+_GONE_RC = 96  # the log scripts' own exit code: the worker has no folder for this lane
+_LOG_MARK = b"\x1efleet-log ended="
 
 
 class LogGone(LaneError):
     """The worker no longer has the lane, so its output can't be fetched again."""
 
 
-def fetch_log(lease: dict) -> bytes | None:
-    """The lane's whole output from its worker, byte for byte; None when it didn't answer. Raises LogGone.
+class LaneLog(NamedTuple):
+    data: bytes
+    whole: bool  # the lane had finished on the worker before the log was read, so nothing can follow
 
+
+def fetch_log(lease: dict) -> LaneLog | None:
+    """The lane's output so far from its worker, byte for byte; None when it didn't answer. Raises LogGone.
+
+    The lane has finished when the runner wrote its last phase, or when the runner's process is gone (a
+    reboot, a kill). `stopped` alone doesn't say so: `lane stop` writes it before the job and its teardown
+    have stopped printing. When the processes can't be listed, the lane counts as unfinished.
     A lane folder with no log file is a job that printed nothing (stopped before its command began)."""
-    d = f'"$HOME/.fleet/lanes/"{shlex.quote(lease["id"])}'
-    script = f'[ -d {d} ] || exit {_GONE_RC}\nf={d}/log; [ -f "$f" ] || exit 0; cat "$f"\n'
+    lid = lease["id"]
+    script = f"""d="$HOME/.fleet/lanes/"{shlex.quote(lid)}
+[ -d "$d" ] || exit {_GONE_RC}
+key() {{ sed -n "s/^$1=//p" "$d/status" 2>/dev/null | head -n 1; }}
+ended=1
+if [ "$(key phase)" != end ]; then
+  pgrep -f {shlex.quote(f"/.fleet/bin/lane _run {re.escape(lid)}$")} >/dev/null 2>&1
+  [ $? = 1 ] || ended=0
+  # no process yet: `lane start` is still preparing the checkout (the runner gives it 10 minutes too)
+  created="$(key created_epoch)"
+  if [ "$(key state)" = starting ] && [ $(($(date +%s) - ${{created:-0}})) -lt 600 ]; then ended=0; fi
+fi
+printf '\036fleet-log ended=%s\n' "$ended"
+[ -f "$d/log" ] || exit 0
+cat "$d/log"
+"""
     try:
         res = remote.run_script(lease["host"], script, timeout=120)
     except (subprocess.TimeoutExpired, OSError):
         return None
     if res.returncode == _GONE_RC:
-        raise LogGone(f"{lease['host']} no longer has lane {lease['id']}")
-    return res.stdout if res.returncode == 0 else None
-
-
-def _fetch_to_temp(lease: dict) -> Path | None:
-    try:
-        data = fetch_log(lease)
-    except LogGone:
+        raise LogGone(f"{lease['host']} no longer has lane {lid}")
+    _, mark, rest = (res.stdout or b"").partition(_LOG_MARK)
+    if res.returncode != 0 or not mark:
         return None
-    return None if data is None else logs.write_lane_log_temp(lease["id"], data)
+    ended, _, data = rest.partition(b"\n")
+    return LaneLog(data, ended == b"1")
 
 
-def _saved_size(lane_id: str, none: int) -> int:
+def _fetch_to_temp(lease: dict) -> tuple[Path | None, bool]:
+    """(the fetched log in a temp file, whether it is whole); (None, False) when there is none to save."""
+    try:
+        log = fetch_log(lease)
+    except LogGone:
+        log = None
+    return (logs.write_lane_log_temp(lease["id"], log.data), log.whole) if log else (None, False)
+
+
+def _place_log(lease: dict | None, lane_id: str, tmp: Path, whole: bool, replace: bool = False) -> None:
+    """Make `tmp` the saved copy when it is better, and say so on the lease (`log`, `log_whole`).
+
+    A whole copy beats any part and nothing replaces it; of two parts the longer stays, unless `replace`.
+    Call under lock(), with the lease as it is on disk (None: it has none), and save it after. The caller
+    deletes a `tmp` left over."""
     p = logs.lane_log_path(lane_id)
-    return p.stat().st_size if p.exists() else none
-
-
-def _place_log(lane_id: str, tmp: Path, longer_than: int) -> str | None:
-    """Put `tmp` in place when it is longer than `longer_than` bytes (-1: whatever its length), and return
-    the saved copy's path. Call under lock(); the caller deletes a `tmp` left over."""
-    p = logs.lane_log_path(lane_id)
-    if tmp.stat().st_size > longer_than:
+    if lease and lease.get("log_whole") and p.exists():
+        return
+    if replace or (whole and lease) or tmp.stat().st_size > (p.stat().st_size if p.exists() else 0):
         tmp.replace(p)
-    return str(p) if p.exists() else None
+        if lease:
+            lease["log"] = str(p)
+    if whole and lease:
+        lease["log_whole"] = True
 
 
-def keep_log(lane_id: str, data: bytes, empty: bool = False) -> str | None:
-    """Save a fetched log unless the saved copy is as long (a lane's log only grows). `empty`: with no
-    saved copy, an empty log is saved too (a job that printed nothing)."""
-    tmp = logs.write_lane_log_temp(lane_id, data)
+def _keep_log(lane_id: str, log: LaneLog) -> None:
+    tmp = logs.write_lane_log_temp(lane_id, log.data)
     try:
         with lock():  # only the compare and the rename: a long log holds up no other command
-            return _place_log(lane_id, tmp, _saved_size(lane_id, -1 if empty else 0))
+            try:
+                cur = get(lane_id)
+            except LaneError:
+                cur = None
+            _place_log(cur, lane_id, tmp, log.whole)
+            if cur:
+                save(cur)
     finally:
         tmp.unlink(missing_ok=True)
 
 
+def saved_log(lease: dict) -> Path | None:
+    """The copy of the lane's output on this Mac, whole or not."""
+    return next((Path(p) for p in (lease.get("log"), logs.lane_log_path(lease["id"])) if p and Path(p).exists()), None)
+
+
 def ensure_log(lease: dict) -> Path | None:
-    """The saved copy of an ended lane's output, fetched once when there is none. None: the worker didn't
-    answer, so keep the lane. Raises LogGone."""
-    for p in (lease.get("log"), logs.lane_log_path(lease["id"])):
-        if p and Path(p).exists():
-            return Path(p)
-    data = fetch_log(lease)
-    return None if data is None else Path(keep_log(lease["id"], data, empty=True))
+    """The saved copy of a lane's whole output, fetched unless it is already here. `lease` is brought up to
+    date with the one on disk.
+
+    None: the worker didn't answer or the lane still prints, so keep the lane; saved_log() may have a part.
+    Raises LogGone when the worker no longer has the lane and nothing is saved."""
+    with contextlib.suppress(LaneError):
+        lease.update(get(lease["id"]))
+    saved = saved_log(lease)
+    if saved and lease.get("log_whole"):
+        return saved
+    try:
+        log = fetch_log(lease)
+    except LogGone as e:
+        if not saved:
+            raise
+        if lease["state"] != "collected" and not lease.get("cleaned"):
+            print(f"fleet: {e}; the output saved here may not be all of it", file=sys.stderr)
+        return saved
+    if log is None:
+        return None
+    _keep_log(lease["id"], log)
+    with contextlib.suppress(LaneError):
+        lease.update(get(lease["id"]))
+    return logs.lane_log_path(lease["id"]) if log.whole else None
+
+
+def require_log(lease: dict) -> None:
+    """Before a lane is cleaned, which deletes the worker's copy: its whole output is saved here, or the
+    worker no longer has it. Raises LaneError otherwise."""
+    try:
+        if ensure_log(lease) is None:
+            raise LaneError(f"{lease['host']}: could not fetch all of lane {lease['id']}'s output")
+    except LogGone as e:
+        print(f"fleet: {e}; its output is gone", file=sys.stderr)
+
+
+def clean_on_worker(lease: dict, timeout: float = 60) -> None:
+    """The one way an ended lane is removed from its worker: never before its output is safe."""
+    require_log(lease)
+    _check(remote.run(lease["host"], [config.LANE_BIN, "clean", lease["id"]], timeout=timeout), f"{lease['host']}: clean")
 
 
 def collect(cfg: config.Config, lane_id: str, clean: bool = False) -> dict:
@@ -834,49 +912,51 @@ def collect(cfg: config.Config, lane_id: str, clean: bool = False) -> dict:
     result = {"id": lane_id, "branch": b, "repo": lease["repo_path"], "commits": commits, "diffstat": stat,
               "state": lease["state"], "review": f"git -C {lease['repo_path']} diff {rng}"}
     if lease["state"] in TERMINAL:
-        if clean:  # cleaning removes the only other copy of the output
+        if clean:  # before the lease moves on, so a failed fetch leaves it as it was
             try:
-                if ensure_log(lease) is None:
-                    raise LaneError(f"{lease['host']}: could not fetch lane {lane_id}'s output; "
-                                    f"`fleet collect {lane_id} --clean` tries again")
-            except LogGone as e:
-                print(f"fleet: {e}; its output is gone", file=sys.stderr)
+                require_log(lease)
+            except LaneError as e:
+                raise LaneError(f"{e}; `fleet collect {lane_id} --clean` tries again") from e
         lease["outcome"] = lease["state"]
         lease["collected"] = events.now_iso()
         _transition(cfg, lease, "collected", f"{len(commits)} commit(s), {stat or 'no changes'}")
         if clean:
-            _check(remote.run(lease["host"], [config.LANE_BIN, "clean", lane_id]), f"{lease['host']}: clean")
+            clean_on_worker(lease)
     return result
 
 
 def stop(cfg: config.Config, lane_id: str) -> dict:
     lease = get(lane_id)
     # Up to ~2 min: the runner waits for the repo's .fleet/lane-post.sh teardown before giving up on it.
-    _check(remote.run(lease["host"], [config.LANE_BIN, "stop", lane_id], timeout=150), f"{lease['host']}: stop")
+    res = remote.run(lease["host"], [config.LANE_BIN, "stop", lane_id], timeout=150)
     reconcile(cfg)
-    # A job goes on printing after its lane first reads as stopped, so fetch again now the stop has returned.
-    try:
-        data = fetch_log(lease)
-    except LogGone:
-        data = None
-    if data is not None:
-        keep_log(lane_id, data)
+    # A waiter can see the lane end, and clean it, before the runner's stop has returned: that lane is stopped.
+    if res.returncode != 0 and get(lane_id)["state"] in ACTIVE | {"lost"}:
+        _check(res, f"{lease['host']}: stop")
+    with contextlib.suppress(LogGone):
+        ensure_log(lease)
     return get(lane_id)
 
 
 def lane_log(lane_id: str, lines: int = 200) -> str:
-    """Live output from the worker; falls back to the local copy if the worker can't be reached."""
+    """Live output from the worker; the local copy when the worker can't be reached or no longer has the lane."""
     lease = get(lane_id)
+    # Not `lane log`: it answers a missing lane with nothing and exit 0, as for a job that printed nothing.
+    script = (f'd="$HOME/.fleet/lanes/"{shlex.quote(lane_id)}\n[ -d "$d" ] || exit {_GONE_RC}\n'
+              f'[ -f "$d/log" ] || exit 0\ntail -n {int(lines)} "$d/log"\n')
+    why = "unreachable"
     try:
-        res = remote.run(lease["host"], [config.LANE_BIN, "log", lane_id, str(lines)], timeout=20)
+        res = remote.run_script(lease["host"], script, timeout=20)
         if res.returncode == 0:
             return res.stdout.decode(errors="replace").strip()
-    except subprocess.TimeoutExpired:
+        if res.returncode == _GONE_RC:
+            why = "no longer has the lane"
+    except (subprocess.TimeoutExpired, OSError):
         pass
-    local = config.LANE_LOGS / f"{lane_id}.log"
-    if local.exists():
-        return "\n".join(local.read_text().splitlines()[-lines:]) + f"\n[local copy: {local}]"
-    raise LaneError(f"{lease['host']} unreachable and no local copy of lane {lane_id}'s log")
+    local = saved_log(lease)
+    if local:
+        return "\n".join(local.read_text(errors="replace").splitlines()[-lines:]) + f"\n[local copy: {local}]"
+    raise LaneError(f"{lease['host']} {why} and no local copy of lane {lane_id}'s log")
 
 
 def attach(lane_id: str) -> int:

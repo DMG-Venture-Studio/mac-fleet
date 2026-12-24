@@ -42,7 +42,7 @@ class Item:
         if self.kind == "compose":
             return [[config.LANE_BIN, "gc-compose", self.target]]
         if self.kind == "lane":
-            return [[config.LANE_BIN, "clean", self.target]]
+            return []  # run() removes it with lanes.clean_on_worker
         repo, branch = self.target.split(" ", 1)
         return [[config.LANE_BIN, "gc-branch", repo, branch]]
 
@@ -141,6 +141,11 @@ def run(cfg: config.Config, hosts: list[str] | None = None, days: float = DEFAUL
             # Lanes before branches: a branch can only go once no worktree or slot has it checked out.
             for it in sorted((i for i in items if i.remove), key=lambda i: ("compose", "lane", "branch").index(i.kind)):
                 errs = []
+                if it.kind == "lane":  # a lane collected without --clean may never have had its output saved
+                    try:
+                        lanes.clean_on_worker(leases[it.target], timeout=120)
+                    except (lanes.LaneError, subprocess.TimeoutExpired, OSError) as e:
+                        errs.append(str(e))
                 for argv in it.argv():
                     try:
                         res = remote.run(host, argv, timeout=120)

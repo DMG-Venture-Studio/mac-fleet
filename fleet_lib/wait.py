@@ -73,9 +73,9 @@ def job_rc(lease: dict) -> int:
 
 
 def _log_since(lease: dict, offset: int) -> bytes | None:
-    """Bytes of the lane's log on the worker past `offset`, or None if the worker can't be read."""
-    path = f'"$HOME/.fleet/lanes/{lease["id"]}/log"'
-    script = f'f={path}; [ -f "$f" ] || exit 0; tail -c +{offset + 1} "$f" | head -c {_CHUNK}\n'
+    """Bytes of the lane's log on the worker past `offset`, or None if the worker or the lane can't be read."""
+    d = f'"$HOME/.fleet/lanes/{lease["id"]}"'
+    script = f'[ -d {d} ] || exit 96\nf={d}/log; [ -f "$f" ] || exit 0; tail -c +{offset + 1} "$f" | head -c {_CHUNK}\n'
     try:
         res = remote.run_script(lease["host"], script, timeout=30)
     except subprocess.TimeoutExpired:
@@ -89,11 +89,13 @@ _MARK = b"\x1efleet-log\x1e\n"
 def _poll(lease: dict, offset: int | None) -> tuple[str | None, bytes | None]:
     """One SSH call per poll: the lane's status row, then its log past `offset` (skipped when None).
 
-    Returns (status, log bytes); (None, None) when the worker can't be read."""
+    Returns (status, log bytes); (None, None) when the worker can't be read. The bytes are None, never empty,
+    when the worker has no such lane (another process cleaned it)."""
     lid = shlex.quote(lease["id"])
     script = f'"$HOME/{config.LANE_BIN}" status {lid} || exit 97\n'
     if offset is not None:
-        script += (f"printf '\\036fleet-log\\036\\n'\n"
+        script += (f'[ -d "$HOME/.fleet/lanes/"{lid} ] || exit 0\n'
+                   f"printf '\\036fleet-log\\036\\n'\n"
                    f'f="$HOME/.fleet/lanes/"{lid}/log; [ -f "$f" ] || exit 0; tail -c +{offset + 1} "$f" | head -c {_CHUNK}\n')
     try:
         res = remote.run_script(lease["host"], script, timeout=30)
@@ -105,7 +107,7 @@ def _poll(lease: dict, offset: int | None) -> tuple[str | None, bytes | None]:
     if offset is None:
         return out.decode(errors="replace"), None
     status, mark, data = out.partition(_MARK)
-    return status.decode(errors="replace"), (data if mark else b"")
+    return status.decode(errors="replace"), (data if mark else None)
 
 
 class _Stream:
@@ -134,6 +136,25 @@ class _Stream:
                 return True
 
 
+def _hand_over_rest(lease: dict, stream: _Stream, note) -> None:
+    """The lane ended: give the sink the rest of its output, from the saved whole copy whenever there is one."""
+    saved = None
+    if lease["state"] not in lanes.ACTIVE and lease["state"] != "lost":
+        try:
+            saved = lanes.ensure_log(lease)
+            if saved is None:
+                note(f"could not fetch all the output of lane {lease['id']} from {lease['host']}")
+        except lanes.LogGone as e:
+            note(f"{e}; its output is gone")
+    if not stream.sink:
+        return
+    if saved is None:
+        if stream.pull(lease, final=True):
+            return
+        saved = lanes.saved_log(lease)  # the worker can't be read: whatever part was saved here
+    stream.feed(saved.read_bytes()[stream.offset:] if saved else b"", final=True)
+
+
 def local_log_path(lane_id: str) -> Path:
     return config.LANE_LOGS / f"{lane_id}.log"
 
@@ -147,7 +168,6 @@ def follow(cfg: config.Config, lane_id: str, sink=None, note=None, timeout: floa
     """
     note = note or (lambda s: None)
     stream = _Stream(sink)
-    complete = False
     deadline = time.time() + timeout if timeout else None
     started = heard = beat = time.time()  # heard: the last new output; beat: the last heartbeat line
     try:
@@ -168,10 +188,6 @@ def follow(cfg: config.Config, lane_id: str, sink=None, note=None, timeout: floa
                     stream.pull(lease)
             lease = lanes.get(lane_id)
             if lease["state"] not in lanes.ACTIVE:
-                # The status said it ended before the log was read, so the log we got is the whole of it.
-                # (done/failed are written after the command's output is flushed; a stop isn't.)
-                complete = (sink is not None and lease["state"] in ("done", "failed") and status is not None
-                            and data is not None and len(data) < _CHUNK)
                 break
             if deadline and time.time() >= deadline:
                 return {"state": "timeout", "exit": TIMEOUT, "lane": lease, "log": None}
@@ -191,18 +207,10 @@ def follow(cfg: config.Config, lane_id: str, sink=None, note=None, timeout: floa
             lease = lanes.get(lane_id)
         finally:
             signal.signal(signal.SIGINT, old)
-        stream.pull(lease, final=True)
+        _hand_over_rest(lease, stream, note)
         return {"state": "interrupted", "exit": INTERRUPTED, "lane": lease, "log": _log_path(lease)}
 
-    # The lane ended: print what's left. If the worker is gone, fall back to the copy saved locally.
-    if complete:
-        stream.feed(b"", final=True)
-    elif not stream.pull(lease, final=True) and sink:
-        local = local_log_path(lane_id)
-        if local.exists():
-            raw = local.read_bytes()
-            if len(raw) > stream.offset:
-                sink(raw[stream.offset:].decode(errors="replace"))
+    _hand_over_rest(lease, stream, note)
     state = lease["state"]
     if state == "collected":  # someone collected it between polls
         state = lease.get("outcome", "done")

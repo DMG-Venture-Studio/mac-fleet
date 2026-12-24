@@ -217,11 +217,9 @@ def clean(cfg, lane_id: str) -> None:
 
     The worker's `lane clean`. A slot's files stay for the next lane on the repo; the bare repo keeps
     the branch, which costs nothing and lets the next hand-off of this repo be smaller (`fleet gc`
-    removes old ones).
+    removes old ones). Raises LaneError, and leaves the lane, while its output isn't saved here.
     """
-    lease = lanes.get(lane_id)
-    lanes._check(remote.run(lease["host"], [config.LANE_BIN, "clean", lane_id], timeout=60),
-                 f"{lease['host']}: clean")
+    lanes.clean_on_worker(lanes.get(lane_id))
     lease = lanes.get(lane_id)
     lease["cleaned"] = events.now_iso()
     if lease["state"] in lanes.TERMINAL:
