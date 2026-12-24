@@ -821,10 +821,11 @@ def cmd_collect(args: argparse.Namespace) -> int:
 
 def cmd_stop(args: argparse.Namespace) -> int:
     from . import detach
-    rec = detach.record(args.id)
-    if rec and rec.get("kind") in ("waiting", "local") and detach.signal_job(rec):
-        print(f"{args.id}: stopping")
-        return 0
+    for _ in range(2):  # a waiting job may become a lane or a local one just as its placer is signalled
+        rec = detach.record(args.id)
+        if rec and rec.get("kind") in ("waiting", "local") and detach.signal_job(rec):
+            print(f"{args.id}: stopping")
+            return 0
     lease = lanes.stop(config.load(), args.id)
     print(f"lane {lease['id']}: {lease['state']}")
     return 0

@@ -200,6 +200,27 @@ def test_two_hundred_lane_folders_fit_the_fast_probe(tmp_path):
     assert v["lanes_running"] == 1 and len(v["lane_ids"]) == 200
 
 
+def test_a_stop_outlasts_a_runner_that_was_still_starting(tmp_path):
+    """The runner writes `running` after `lane stop` wrote `stopped`, then dies on the Ctrl-C."""
+    import os
+    import shutil
+    from pathlib import Path
+    _folder(tmp_path, "young", "state=starting\n")
+    status = tmp_path / ".fleet" / "lanes" / "young" / "status"
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (tmp_path / "session").write_text("")
+    (bin_ / "tmux").write_text(f'#!/bin/sh\ncase "$1" in has-session) [ -f "{tmp_path}/session" ] ;; '
+                               f'send-keys) printf "state=running\\n" > "{status}"; rm "{tmp_path}/session" ;; esac\n')
+    (bin_ / "tmux").chmod(0o755)
+    runner = tmp_path / ".fleet" / "bin" / "lane"
+    runner.parent.mkdir(parents=True)
+    shutil.copy(Path(__file__).parent.parent / "worker" / "lane", runner)
+    env = {**os.environ, "HOME": str(tmp_path), "PATH": f"{bin_}:{os.environ['PATH']}"}
+    subprocess.run([str(runner), "stop", "young"], env=env, check=True, capture_output=True, timeout=30)
+    assert "state=stopped\n" in status.read_text() and "state=running" not in status.read_text()
+
+
 def test_the_reason_is_kept_on_the_lease(cfg):
     _lease("why")
     _run(cfg, "why", _view(boot=None, ids=[]))

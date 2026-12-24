@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -151,9 +152,22 @@ def start_waiting(handle: str, job: dict, keep: bool, wait_max_s: float, fresh: 
     _write_record(handle, {**rec, "placer_pid": proc.pid})
 
 
+_STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+WRAPPER_PID_WAIT_S = 10.0
+
+
+def _with_wrapper_pid(rec: dict) -> dict:
+    """A local record from the moment the job was handed over can lack its wrapper's pid: wait for it."""
+    deadline = time.time() + WRAPPER_PID_WAIT_S
+    while rec.get("kind") == "local" and not rec.get("wrapper_pid") and time.time() < deadline:
+        time.sleep(0.05)
+        rec = record(rec.get("handle")) or rec
+    return rec
+
+
 def signal_job(rec: dict) -> bool:
     """SIGTERM a waiting handle's placer or a local handle's wrapper; False when there is none to signal."""
-    import signal
+    rec = _with_wrapper_pid(rec)
     pid = rec.get("placer_pid") if rec.get("kind") == "waiting" else rec.get("wrapper_pid")
     try:
         os.kill(int(pid), signal.SIGTERM)
@@ -176,11 +190,30 @@ def _end_waiting(d: Path, code: int, state: str, text: str) -> None:
     tmp.replace(d / "rc")
 
 
+def _stop_handed_off(cfg, handle: str, job: dict, host: str, keep: bool, never_started) -> None:
+    """A stop that came during the hand-off to a worker, however it ended. A lane that is there, or may be
+    (a start with no clear answer), is stopped; with none, `never_started` says the job is stopped."""
+    try:
+        lease = lanes.get(handle)
+    except lanes.LaneError:
+        lease = None
+    if not lease or lease["state"] == "reserved" or lease["state"] not in lanes.ACTIVE:
+        lanes.release(handle)
+        never_started()
+        return
+    lease["exec"] = job["exec"]
+    lanes.save(lease)
+    record_lane(handle, job, host, keep, held=True)  # first: an unreachable worker leaves a handle that works
+    with contextlib.suppress(lanes.LaneError, OSError, subprocess.SubprocessError):
+        lanes.stop(cfg, handle)
+
+
 def placer(dir_: str, fd: int) -> None:
     """The background process of a waiting job. Holds the record's lock (`fd`) until it has written what the
-    job became: a lane, a local job (its wrapper inherits the lock), or an rc file saying why it never ran."""
-    import signal
+    job became: a lane, a local job (its wrapper inherits the lock), or an rc file saying why it never ran.
 
+    A stop before the hand-off ends it at once. From the hand-off on, a stop only sets a flag, which is acted
+    on when the hand-off has ended, so no lane or job is left that nothing tracks."""
     from . import cli, loadguard, waitroom
     from .place import outcome
 
@@ -191,10 +224,25 @@ def placer(dir_: str, fd: int) -> None:
     t0 = time.time()
     text = f"{budget / 60:g}m" if budget >= 60 else f"{budget:g}s"
 
-    def stop(*_):
+    handing_off: list[bool] = []  # non-empty once the job is being handed over
+    asked: list[int] = []  # the stop signals that came since
+
+    def end_stopped(why: str) -> None:
+        _end_waiting(d, wait.STOPPED, "stopped", f"FLEET-ERROR {wait.STOPPED} stopped: {why}")
+
+    def stop(sig, _frame):
+        if handing_off:
+            asked.append(sig)  # no lock, no SSH: the code this interrupts may hold either
+            return
         lanes.release(handle)
-        _end_waiting(d, wait.STOPPED, "stopped", f"FLEET-ERROR {wait.STOPPED} stopped: stopped while waiting for a lane")
+        end_stopped("stopped while waiting for a lane")
         os._exit(0)
+
+    def stop_asked() -> bool:
+        """The last look at the flag: from here to the exit both signals are blocked, so a later `fleet stop`
+        finds this process gone and stops the job itself. One that came in between is still pending."""
+        signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        return bool(asked) or bool(signal.sigpending() & set(_STOP_SIGNALS))
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
@@ -220,36 +268,54 @@ def placer(dir_: str, fd: int) -> None:
         return
     dec = res[1][0]
     if res[0] == "ok":
+        handing_off.append(True)
+        error = None
         try:
             lease = lanes.dispatch(cfg, job, dec.host, dec.reason, handle)
             lease["exec"] = job["exec"]
             lanes.save(lease)
             record_lane(handle, job, dec.host, keep, held=True)
         except (lanes.LaneError, OSError, subprocess.SubprocessError) as e:
+            error = e
+        if stop_asked():
+            _stop_handed_off(cfg, handle, job, dec.host, keep, lambda: end_stopped("stopped during the hand-off"))
+        elif error:
             lanes.release(handle)
-            _end_waiting(d, wait.DISPATCH_ERROR, "dispatch_error", f"FLEET-ERROR {wait.DISPATCH_ERROR} dispatch_error: {e}")
+            _end_waiting(d, wait.DISPATCH_ERROR, "dispatch_error",
+                         f"FLEET-ERROR {wait.DISPATCH_ERROR} dispatch_error: {error}")
         return
     if spec.get("remote_only"):
         _end_waiting(d, wait.NOTHING_FITS, "nothing_fits", f"FLEET-ERROR {wait.NOTHING_FITS} nothing_fits: {res[1][1]}")
         return
     try:
-        record = loadguard.admit(lanes.lease_cpus(job), budget - (time.time() - t0), note, float(spec["interval"]), cfg)
+        run_record = loadguard.admit(lanes.lease_cpus(job), budget - (time.time() - t0), note, float(spec["interval"]), cfg)
     except loadguard.MainMacBusy as e:
         _end_waiting(d, wait.NOTHING_FITS, "main_mac_busy", f"FLEET-ERROR {wait.NOTHING_FITS} main_mac_busy: {e}")
         return
+    handing_off.append(True)
+    error = None
     try:
         start_local(handle, job, job["repo"], job["exec"]["snapshot"], keep, held_fd=fd)
     except (lanes.LaneError, OSError, subprocess.SubprocessError) as e:
-        local.end_local_run(record)  # the job never started here
-        _end_waiting(d, wait.DISPATCH_ERROR, "dispatch_error", f"FLEET-ERROR {wait.DISPATCH_ERROR} dispatch_error: {e}")
+        error = e
+        local.end_local_run(run_record)  # the job never started here
+    stopped = stop_asked()
+    if stopped and not error:
+        signal_job(record(handle) or {})  # its wrapper ends the job and writes the result
+    elif stopped:
+        end_stopped("stopped during the hand-off")
+    elif error:
+        _end_waiting(d, wait.DISPATCH_ERROR, "dispatch_error", f"FLEET-ERROR {wait.DISPATCH_ERROR} dispatch_error: {error}")
 
 
 def wrapper(dir_: str) -> None:
     """The background process of a local job: run it in its own process group, then write its exit code. Holds
     the lock throughout. SIGTERM or SIGINT signals the job's group, waits 10 s, then kills it (143 or 130)."""
-    import signal
-
     d = Path(dir_)
+    asked: list[tuple[int, float]] = []
+    proc = None
+    for s in _STOP_SIGNALS:  # before the pid is published: whoever reads it may signal at once
+        signal.signal(s, lambda sig, _f: asked.append((sig, time.time())) or (proc and _signal_group(proc, sig)))
     rec = json.loads((d / "record.json").read_text())
     _write_record(d.name, {**rec, "wrapper_pid": os.getpid()})
     tree = d / TREE
@@ -260,10 +326,6 @@ def wrapper(dir_: str) -> None:
     # subshell, so `b` ran outside the tree (zsh runs the cd in front, so only Linux showed it).
     pre = ". ./.fleet/lane-pre.sh || exit $?\n" if (tree / ".fleet" / "lane-pre.sh").exists() else ""
     line = f"{wait.SHELL_PRELUDE}cd {shlex.quote(str(tree))} || exit 1\n{pre}{rec['run']}"
-    asked: list[tuple[int, float]] = []
-    proc = None
-    signal.signal(signal.SIGTERM, lambda sig, _f: asked.append((sig, time.time())) or (proc and _signal_group(proc, sig)))
-    signal.signal(signal.SIGINT, lambda sig, _f: asked.append((sig, time.time())) or (proc and _signal_group(proc, sig)))
     with open(d / "log", "wb") as log:
         try:
             proc = subprocess.Popen([wait.login_shell(), "-lc", line], env=env, stdin=subprocess.DEVNULL, stdout=log,

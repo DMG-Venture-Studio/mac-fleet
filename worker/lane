@@ -666,7 +666,8 @@ cmd_stop() {
     while session_alive "$id" && [ "$(get "$id" phase)" = post ] && [ "$i" -lt 120 ]; do sleep 1; i=$((i + 1)); done
     if session_alive "$id"; then tmux kill-session -t "lane-$id"; fi
   fi
-  put "$id" "ended=$(now)" "ended_at=$(stamp)"
+  # State again: a runner still starting up may have written `running` over the first one before it died.
+  put "$id" "state=stopped" "ended=$(now)" "ended_at=$(stamp)"
   echo "stopped $id"
 }
 
