@@ -18,4 +18,4 @@ QA: every proof command in the decision source regression-driver-load-guard pass
 
 Tried to break: the attacks recorded in the done entry filed in the decision source regression-driver-load-guard, and whatever change broke it, attacked again.
 
-Acceptance: the owner can again say "Standing order of 2026-12-23 (Yes, build until exec-anywhere): the order brief the owner confirmed and the plan both say Demo by: agent, so the gate is accepted on its proofs: the red lane's record is clear and every command in the plan's Proof block passed at 4dccbd14149fa75b7a3bcd771e2ed575bdcac12b. No demo was run, and the owner did not run it.".
+Acceptance: the gate is accepted again on its proofs, as the done entry filed in the decision source regression-driver-load-guard records it was.
