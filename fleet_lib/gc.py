@@ -156,9 +156,10 @@ def run(cfg: config.Config, hosts: list[str] | None = None, days: float = DEFAUL
                         errs.append((res.stderr or res.stdout or b"").decode(errors="replace").strip() or f"exit {res.returncode}")
                 it.result = "; ".join(errs) if errs else "removed"
                 if it.kind == "lane" and not errs and it.target in leases:
-                    lease = lanes.get(it.target)
-                    lease.setdefault("cleaned", lease.get("collected") or lease.get("updated"))
-                    lanes.save(lease)
+                    with lanes.lock():
+                        lease = lanes.get(it.target)
+                        lease.setdefault("cleaned", lease.get("collected") or lease.get("updated"))
+                        lanes.save(lease)
         report["items"] += [asdict(i) for i in items]
     return report
 

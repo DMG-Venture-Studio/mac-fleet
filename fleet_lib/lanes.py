@@ -633,9 +633,24 @@ def _set_state(lease: dict, state: str, note: str = "") -> str:
     return f"lane {lease['id']} {state} on {lease['host']}{rc}: {lease['title']}" + (f" ({note})" if note else "")
 
 
-def _transition(cfg: config.Config, lease: dict, state: str, note: str = "") -> dict:
-    text = _set_state(lease, state, note)
-    return events.emit(cfg, f"lane.{state}", lease, text)
+def mark_collected(cfg: config.Config, lane_id: str, note: str, **keys) -> dict:
+    """The one way an ended lane becomes `collected`: how it ended moves to `outcome`, `keys` are set too.
+
+    Judged by the lease on disk under lock(), never by a copy read before a slow fetch: another process may
+    have collected the lane meanwhile, and then its `outcome` stays."""
+    text = None
+    with lock():
+        lease = get(lane_id)
+        lease.update(keys)
+        if lease["state"] in TERMINAL:
+            lease["outcome"] = lease["state"]
+            lease["collected"] = events.now_iso()
+            text = _set_state(lease, "collected", note)
+        else:
+            save(lease)
+    if text:
+        events.emit(cfg, "lane.collected", lease, text)
+    return lease
 
 
 def reconcile(cfg: config.Config) -> list[dict]:
@@ -917,9 +932,7 @@ def collect(cfg: config.Config, lane_id: str, clean: bool = False) -> dict:
                 require_log(lease)
             except LaneError as e:
                 raise LaneError(f"{e}; `fleet collect {lane_id} --clean` tries again") from e
-        lease["outcome"] = lease["state"]
-        lease["collected"] = events.now_iso()
-        _transition(cfg, lease, "collected", f"{len(commits)} commit(s), {stat or 'no changes'}")
+        lease = mark_collected(cfg, lane_id, f"{len(commits)} commit(s), {stat or 'no changes'}")
         if clean:
             clean_on_worker(lease)
     return result

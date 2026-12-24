@@ -200,12 +200,9 @@ def pull(cfg, lease: dict) -> dict:
         subprocess.run(["git", "-C", repo, "update-ref", "-d", tmp_ref], capture_output=True)
     lease = lanes.get(lane_id)
     if lease["state"] in lanes.TERMINAL:
-        lease["outcome"] = lease["state"]
-        lease["collected"] = events.now_iso()
-        lease["collected_ts"] = time.time()
         what = {"applied": f"applied {len(out['files'])} file(s) to the working tree", "nothing": "no changes",
                 "branch": f"kept as {out.get('branch')}"}[out["pulled"]]
-        lanes._transition(cfg, lease, "collected", f"fleet exec --pull: {what}")
+        lanes.mark_collected(cfg, lane_id, f"fleet exec --pull: {what}", collected_ts=time.time())
     return out
 
 
@@ -220,11 +217,4 @@ def clean(cfg, lane_id: str) -> None:
     removes old ones). Raises LaneError, and leaves the lane, while its output isn't saved here.
     """
     lanes.clean_on_worker(lanes.get(lane_id))
-    lease = lanes.get(lane_id)
-    lease["cleaned"] = events.now_iso()
-    if lease["state"] in lanes.TERMINAL:
-        lease["outcome"] = lease["state"]
-        lease["collected"] = lease["cleaned"]
-        lanes._transition(cfg, lease, "collected", "fleet exec: cleaned up on the worker")
-    else:
-        lanes.save(lease)
+    lanes.mark_collected(cfg, lane_id, "fleet exec: cleaned up on the worker", cleaned=events.now_iso())
