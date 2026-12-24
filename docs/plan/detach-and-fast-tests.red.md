@@ -24,3 +24,5 @@ Attempts that found nothing:
 - [T10] The earlier red tests for the stale cache (doctest file, `pytest.toml`, attached `-c`, `@args` file, `-p` plugin) and for finishing order, with `tests/test_exec_robust.py`: 27 passed, 1 expected failure.
 - [T11] `fleet wait --any not-a-handle <real handle>`: only `not-a-handle` was named unknown; the real job came back with its output and exit 5.
 - Not run: the plan's live proofs on the real fleet (`proof_detach.sh`, `proof_collect_cache.sh`, the whole suite twice). SSH credentials are outside what this session was given.
+
+Re-pinned red-proof-interrupt-leaks-job: Test: `tests/test_red_dlog_proof_interrupted.py@2018e6a5c8b0ec89c487a77c0975bd877b923f9c`. Still fails on fd00129e462b986a9af78c24d1d08a2f20532572, from before the fix. Source: `red-repin-detach-and-fast-tests-2026-12-24`.
