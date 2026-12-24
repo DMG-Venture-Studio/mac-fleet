@@ -9,9 +9,11 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HOLD_LIMIT_S = 300
+REAP_LIMIT_S = 10
 
 
 def hold(go: Path, step: float = 0.01) -> str:
@@ -35,7 +37,18 @@ def running() -> list[str] | None:
 
 
 def reap() -> None:
-    r = subprocess.run(["pkill", "-KILL", "-f", re.escape(detached_root())], capture_output=True, text=True)
-    if r.returncode not in (0, 1) or r.stderr.strip():
-        print(f"reap: could not stop this run's detached jobs ({r.stderr.strip() or r.returncode}); "
-              "each ends by itself within its hold limit", file=sys.stderr)
+    """Kill and list again until nothing is left: a wrapper can start its shell after pkill made its list."""
+    end = time.time() + REAP_LIMIT_S
+    while True:
+        r = subprocess.run(["pkill", "-KILL", "-f", re.escape(detached_root())], capture_output=True, text=True)
+        if r.returncode not in (0, 1) or r.stderr.strip():
+            print(f"reap: could not stop this run's detached jobs ({r.stderr.strip() or r.returncode}); "
+                  "each ends by itself within its hold limit", file=sys.stderr)
+            return
+        left = running()
+        if not left:  # nothing, or (None) processes can't be listed: pkill has had its go
+            return
+        if time.time() >= end:
+            print(f"reap: still running after {REAP_LIMIT_S} s: {left}", file=sys.stderr)
+            return
+        time.sleep(0.05)

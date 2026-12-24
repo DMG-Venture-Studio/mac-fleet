@@ -200,12 +200,9 @@ def pull(cfg, lease: dict) -> dict:
         subprocess.run(["git", "-C", repo, "update-ref", "-d", tmp_ref], capture_output=True)
     lease = lanes.get(lane_id)
     if lease["state"] in lanes.TERMINAL:
-        lease["outcome"] = lease["state"]
-        lease["collected"] = events.now_iso()
-        lease["collected_ts"] = time.time()
         what = {"applied": f"applied {len(out['files'])} file(s) to the working tree", "nothing": "no changes",
                 "branch": f"kept as {out.get('branch')}"}[out["pulled"]]
-        lanes._transition(cfg, lease, "collected", f"fleet exec --pull: {what}")
+        lanes.mark_collected(cfg, lane_id, f"fleet exec --pull: {what}", collected_ts=time.time())
     return out
 
 
@@ -217,16 +214,7 @@ def clean(cfg, lane_id: str) -> None:
 
     The worker's `lane clean`. A slot's files stay for the next lane on the repo; the bare repo keeps
     the branch, which costs nothing and lets the next hand-off of this repo be smaller (`fleet gc`
-    removes old ones).
+    removes old ones). Raises LaneError, and leaves the lane, while its output isn't saved here.
     """
-    lease = lanes.get(lane_id)
-    lanes._check(remote.run(lease["host"], [config.LANE_BIN, "clean", lane_id], timeout=60),
-                 f"{lease['host']}: clean")
-    lease = lanes.get(lane_id)
-    lease["cleaned"] = events.now_iso()
-    if lease["state"] in lanes.TERMINAL:
-        lease["outcome"] = lease["state"]
-        lease["collected"] = lease["cleaned"]
-        lanes._transition(cfg, lease, "collected", "fleet exec: cleaned up on the worker")
-    else:
-        lanes.save(lease)
+    lanes.clean_on_worker(lanes.get(lane_id))
+    lanes.mark_collected(cfg, lane_id, "fleet exec: cleaned up on the worker", cleaned=events.now_iso())

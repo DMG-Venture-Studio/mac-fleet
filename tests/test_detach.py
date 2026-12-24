@@ -3,13 +3,16 @@
 import itertools
 import json
 import shutil
+import signal
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from fleet_lib import cli, config, detach, lanes
+from fleet_lib import cli, config, detach, lanes, logs, remote
 import reap
 from test_exec import git
 from test_offload import needs_tmux, worker  # noqa: F401  (fixture)
@@ -88,6 +91,27 @@ def test_the_suite_end_reaper_stops_a_detached_job_left_running_here(nowhere, ca
     while reap.running() and time.time() < end:
         time.sleep(0.05)
     assert reap.running() == []
+
+
+def test_the_reaper_also_stops_a_process_that_starts_just_after_its_first_kill(monkeypatch):
+    if reap.running() is None:
+        pytest.skip("this sandbox cannot list processes; held jobs end by themselves")
+    run, late = subprocess.run, []
+
+    def kill_then_start(argv, **kw):
+        done = run(argv, **kw)
+        if argv[0] == "pkill" and not late:
+            late.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)",
+                                          reap.detached_root() + "late"]))
+        return done
+
+    monkeypatch.setattr(reap.subprocess, "run", kill_then_start)
+    try:
+        reap.reap()
+        assert late[0].wait(10) == -signal.SIGKILL
+    finally:
+        for p in late:
+            p.kill()
 
 
 def test_every_job_a_test_holds_on_a_file_uses_the_self_ending_hold():
@@ -358,3 +382,191 @@ def test_fleet_stop_ends_a_local_job_and_its_children_with_143(nowhere, capsys):
     time.sleep(0.3)
     with pytest.raises(OSError):
         os.kill(child, signal.SIGKILL if False else 0)
+
+
+# ---------- a saved log is never emptied or lost ----------
+# Lane ids here start with "lf-", which no other test uses: saved logs are shared by the whole session.
+
+def _lane_dir(worker, h):
+    return worker.parent / "hosts" / "w1" / ".fleet" / "lanes" / h
+
+
+def _worker_status(h, state):
+    """The worker's own `lane status` once it says `state`. No lease here is moved on."""
+    end = time.time() + 30
+    while time.time() < end:
+        text = remote.run("w1", [config.LANE_BIN, "status", h]).stdout.decode()
+        if text.split("\t")[1:2] == [state]:
+            return text
+        time.sleep(0.05)
+    raise AssertionError(f"{h} never became {state}: {text!r}")
+
+
+def _start(worker, monkeypatch, capsys, h, cmd):
+    monkeypatch.chdir(worker)
+    rc, _, err = _detach("--host", "w1", "--id", h, "--", cmd, capsys=capsys)
+    assert rc == 0, err
+
+
+def _no_answer(monkeypatch):
+    monkeypatch.setattr(lanes, "fetch_log", lambda lease: None)
+
+
+@needs_tmux
+def test_a_late_second_reconcile_leaves_the_saved_output_whole(worker, monkeypatch, capsys):
+    """A second process asked the worker before the lane was cleaned and fetches the log only after."""
+    h = "lf-late"
+    _start(worker, monkeypatch, capsys, h, "echo short")
+    seen, status = lanes.get(h), _worker_status(h, "done")
+    assert _wait(h, capsys=capsys)[:2] == (0, "short\n")
+    assert not _lane_dir(worker, h).exists()
+    lanes.apply_status(config.load(), "w1", [seen], status)
+    assert _wait(h, capsys=capsys)[:2] == (0, "short\n")
+
+
+@needs_tmux
+def test_output_is_kept_when_only_the_process_that_did_not_move_the_lane_fetched_it(worker, monkeypatch, capsys):
+    h = "lf-mover"
+    _start(worker, monkeypatch, capsys, h, "echo held")
+    seen, status = lanes.get(h), _worker_status(h, "done")
+    fetched, moved, real = threading.Event(), threading.Event(), lanes.fetch_log
+
+    def fetch(lease):
+        if threading.current_thread() is not late:
+            return None  # the mover gets no answer
+        data = real(lease)
+        fetched.set()
+        assert moved.wait(20)
+        return data
+
+    monkeypatch.setattr(lanes, "fetch_log", fetch)
+    late = threading.Thread(target=lanes.apply_status, args=(config.load(), "w1", [dict(seen)], status))
+    late.start()
+    assert fetched.wait(20)
+    lanes.apply_status(config.load(), "w1", [dict(seen)], status)
+    moved.set()
+    late.join(20)
+    assert logs.lane_log_path(h).read_bytes() == b"held\n"
+    assert not list(config.LANE_LOGS.glob(f".{h}.log.*"))
+
+
+@needs_tmux
+def test_what_a_job_prints_while_fleet_stop_ends_it_is_saved(worker, monkeypatch, capsys):
+    """Another process saw the lane stopped, and saved its log, before the job had printed its last line."""
+    h = "lf-stop"
+    go = worker.parent / "go-never-stop"
+    (worker / ".fleet").mkdir()
+    (worker / ".fleet" / "lane-post.sh").write_text("echo last\n")  # the teardown prints during the stop
+    _start(worker, monkeypatch, capsys, h, "echo first; " + reap.hold(go, 0.05))
+    end = time.time() + 30
+    log = _lane_dir(worker, h) / "log"
+    while not (log.exists() and "first" in log.read_text()):
+        assert time.time() < end, "the job never started"
+        time.sleep(0.05)
+    row = _worker_status(h, "running").split("\t")
+    row[1] = "stopped"
+    lanes.apply_status(config.load(), "w1", [lanes.get(h)], "\t".join(row))
+    assert logs.lane_log_path(h).read_text() == "first\n"
+    lanes.stop(config.load(), h)
+    assert "last" in logs.lane_log_path(h).read_text()
+
+
+def _ended_with_no_saved_output(monkeypatch, h):
+    status = _worker_status(h, "done")
+    with monkeypatch.context() as m:
+        _no_answer(m)
+        lanes.apply_status(config.load(), "w1", [lanes.get(h)], status)
+    assert not logs.lane_log_path(h).exists()
+
+
+@needs_tmux
+def test_two_waits_at_once_on_a_lane_with_no_saved_output_both_get_it(worker, monkeypatch, capsys):
+    h = "lf-two"
+    _start(worker, monkeypatch, capsys, h, "echo both")
+    _ended_with_no_saved_output(monkeypatch, h)
+    second_at_the_lock, fetches, real, real_lock = threading.Event(), [], lanes.fetch_log, detach._tidy_lock
+    entries = []
+
+    def tidy_lock(handle):
+        entries.append(handle)
+        if len(entries) == 2:
+            second_at_the_lock.set()
+        return real_lock(handle)
+
+    def fetch(lease):
+        fetches.append(lease["id"])
+        assert second_at_the_lock.wait(20), "the other wait never asked for the lock"
+        return real(lease)
+
+    monkeypatch.setattr(detach, "_tidy_lock", tidy_lock)
+    monkeypatch.setattr(lanes, "fetch_log", fetch)
+    capsys.readouterr()
+    codes = []
+    waits = [threading.Thread(target=lambda: codes.append(cli.main(["wait", h]))) for _ in range(2)]
+    for t in waits:
+        t.start()
+    for t in waits:
+        t.join(40)
+    assert (codes, capsys.readouterr().out, fetches) == ([0, 0], "both\nboth\n", [h])
+
+
+@needs_tmux
+def test_a_failed_fetch_keeps_the_lane_and_the_next_wait_hands_the_output_back(worker, monkeypatch, capsys):
+    h = "lf-keep"
+    _start(worker, monkeypatch, capsys, h, "echo kept")
+    with monkeypatch.context() as m:
+        _no_answer(m)
+        rc, out, err = _wait(h, capsys=capsys)
+    assert (rc, out) == (0, "") and f"could not fetch the output of {h}" in err
+    assert _lane_dir(worker, h).exists()
+    assert _wait(h, capsys=capsys)[:2] == (0, "kept\n")
+    assert not _lane_dir(worker, h).exists()
+
+
+@needs_tmux
+def test_output_lost_with_its_lane_is_said_to_be_gone(worker, monkeypatch, capsys):
+    h = "lf-gone"
+    _start(worker, monkeypatch, capsys, h, "echo unseen")
+    with monkeypatch.context() as m:
+        _no_answer(m)
+        _wait(h, capsys=capsys)
+    shutil.rmtree(_lane_dir(worker, h))
+    rc, out, err = _wait(h, capsys=capsys)
+    assert (rc, out) == (0, "") and f"the output of {h} is gone" in err and "clean" not in err
+    assert not logs.lane_log_path(h).exists()
+
+
+@needs_tmux
+def test_collect_clean_saves_the_output_first(worker, monkeypatch, capsys):
+    h = "lf-collect"
+    _start(worker, monkeypatch, capsys, h, "echo mine")
+    _ended_with_no_saved_output(monkeypatch, h)
+    with monkeypatch.context() as m:
+        _no_answer(m)
+        assert cli.main(["collect", h, "--clean"]) == 1
+    assert f"fleet collect {h} --clean" in capsys.readouterr().err
+    assert lanes.get(h)["state"] == "done" and _lane_dir(worker, h).exists()
+    assert cli.main(["collect", h, "--clean"]) == 0
+    assert logs.lane_log_path(h).read_bytes() == b"mine\n" and not _lane_dir(worker, h).exists()
+
+
+@needs_tmux
+def test_a_log_over_4_mb_comes_back_whole(worker, monkeypatch, capsys):
+    h = "lf-big"
+    _start(worker, monkeypatch, capsys, h, "head -c 5000000 /dev/zero | tr '\\0' a; echo end")
+    rc, out, err = _wait(h, capsys=capsys)
+    assert rc == 0 and out == "a" * 5_000_000 + "end\n", err
+
+
+@needs_tmux
+@pytest.mark.parametrize("how", ["printed nothing", "has no log file"])
+def test_a_job_with_no_output_is_still_cleaned(worker, monkeypatch, capsys, how):
+    h = f"lf-empty-{how.split()[0]}"
+    _start(worker, monkeypatch, capsys, h, "true")
+    _worker_status(h, "done")
+    if how == "has no log file":  # as a lane stopped before its command began is left
+        (_lane_dir(worker, h) / "log").unlink(missing_ok=True)
+    rc, out, err = _wait(h, capsys=capsys)
+    assert (rc, out) == (0, "") and "could not" not in err and "gone" not in err
+    assert not _lane_dir(worker, h).exists() and logs.lane_log_path(h).read_bytes() == b""
+    assert _wait(h, capsys=capsys)[:2] == (0, "")
