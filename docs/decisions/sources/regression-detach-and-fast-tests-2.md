@@ -1,4 +1,11 @@
-## detach-and-fast-tests
+# Source: detach-and-fast-tests stopped passing its proof
+
+Recorded 2026-12-23 by the handoff. The done entry as it stood, then the failing output, verbatim.
+
+---
+
+## The done entry
+
 
 Date: 2026-12-17
 
@@ -26,3 +33,7 @@ Accepted by: Fili, through a standing order
 Taken: snapshot-untracked-venv-symlink: "in lane-env-hygiene, have the snapshot leave out an untracked symlink that points outside the repository, with one stderr line naming it, because such a link can never resolve on a worker; this gate fixes only this repository's .gitignore." Taken on its recommendation under the standing order of 2026-12-17; not answered by the owner, who may overrule it through /serial-build:intake.
 
 <!-- ship-gate 779103735-3427 -->
+
+## The failing output
+
+    Proofs 'uv run --group dev pytest -q tests/test_detach.py ...' (1 failed, 527 passed) and 'sh tests/proof_detach.sh' failed. Intermittent, seen on the main Mac at load up to 55 on 8 cores; lane-env-hygiene changed none of the files involved. (1) tests/test_detach.py::test_the_suite_end_reaper_stops_a_detached_job_left_running_here: a detached zsh job survives reap() (assert ['... /bin/zsh -lc ... detached/leaked/tree.noindex ...'] == []), 1 failed in the proof run, passes alone and in most whole-file runs. (2) sh tests/proof_detach.sh: 'FAIL: short again: want short/0, got '\'''\''/0' in the proof run, 'FAIL: first: want short/0, got '\''long'\''/0' on a rerun; fleet exec --detach took 8 to 13 s per job under load, so the jobs did not start together.

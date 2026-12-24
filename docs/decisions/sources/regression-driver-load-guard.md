@@ -1,4 +1,11 @@
-## driver-load-guard
+# Source: driver-load-guard stopped passing its proof
+
+Recorded 2026-12-23 by the handoff. The done entry as it stood, then the failing output, verbatim.
+
+---
+
+## The done entry
+
 
 Date: 2026-12-23
 
@@ -27,3 +34,7 @@ Accepted: "Standing order of 2026-12-23 (Yes, build until exec-anywhere): the or
 Accepted by: Fili, through a standing order
 
 <!-- ship-gate 1153322922-4655 -->
+
+## The failing output
+
+    Proofs 'uv run --group dev pytest -q tests/test_load_guard.py ... tests/test_detach.py tests/test_status.py' (1 failed, 375 passed) and 'sh tests/proof_detach.sh' failed, the same two failures as detach-and-fast-tests; driver-load-guard's own proofs (load guard, exec queue, stale lanes) passed. Intermittent, seen on the main Mac at load up to 55 on 8 cores; lane-env-hygiene changed none of the files involved. (1) tests/test_detach.py::test_the_suite_end_reaper_stops_a_detached_job_left_running_here: a detached zsh job survives reap() (assert ['... /bin/zsh -lc ... detached/leaked/tree.noindex ...'] == []), 1 failed in the proof run, passes alone and in most whole-file runs. (2) sh tests/proof_detach.sh: 'FAIL: short again: want short/0, got '\'''\''/0' in the proof run, 'FAIL: first: want short/0, got '\''long'\''/0' on a rerun; fleet exec --detach took 8 to 13 s per job under load, so the jobs did not start together.
