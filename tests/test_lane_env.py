@@ -4,6 +4,7 @@ belong to the repository. The lane runner runs from a temp FLEET_DIR with stand-
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -465,17 +466,19 @@ esac
 
 
 class Engine:
-    """A unix socket an engine would listen on: answering /_ping, accepting and never answering, or a file only."""
+    """A unix socket an engine would listen on: answering every call, answering only errors, accepting and never
+    answering, or a file only."""
 
     def __init__(self, path: Path, mode: str):
         import threading
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.bind(str(path))
-        if mode == "file only":
+        if mode == "refused":
             self.sock.close()  # the file stays, as after an engine that crashed
             return
         self.sock.listen(8)
         self.held: list[socket.socket] = []
+        status = b"200 OK" if mode == "answers" else b"500 Internal Server Error"
 
         def serve():
             while True:
@@ -483,12 +486,12 @@ class Engine:
                     conn, _ = self.sock.accept()
                 except OSError:
                     return
-                if mode == "answers":
-                    conn.recv(4096)
-                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
-                    conn.close()
-                else:
+                if mode == "hangs":
                     self.held.append(conn)
+                    continue
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                conn.close()
 
         threading.Thread(target=serve, daemon=True).start()
 
@@ -496,43 +499,16 @@ class Engine:
         self.sock.close()
 
 
-@pytest.mark.parametrize("mode,engine", [("answers", True), ("file only", False), ("hangs", False), ("missing", False)])
-@pytest.mark.parametrize("entry", ["lane", "docker-env"])
-def test_a_lane_trusts_a_socket_only_when_an_engine_answers_on_it(worker, mode, engine, entry):
-    """The socket file alone is not an engine: what a lane gets, and what `lane docker-env` says it gets, are the
-    context's socket only when something answers there, and otherwise a named reason before the command runs."""
-    (worker.bin / "curl").unlink()  # the real curl, against a real socket
-    short = Path(tempfile.mkdtemp(prefix="e", dir="/tmp"))
-    sock = short / "s"
-    served = None if mode == "missing" else Engine(sock, mode)
-    worker.set("endpoint", f"unix://{sock}")
-    try:
-        if entry == "docker-env":
-            res = worker.run("docker-env")
-            assert res.returncode == (0 if engine else 3)
-            assert (res.stdout.strip() == f"DOCKER_HOST=unix://{sock}") is engine
-        else:
-            log = worker.lane_run("s1", 'echo "ran host=${DOCKER_HOST:-unset}"')
-            ran = log.index("ran host=")
-            assert (f"ran host=unix://{sock}" in log) is engine
-            assert ("ran host=unset" in log) is not engine
-            assert any(x.startswith("lane:") for x in log[:ran].splitlines()) is not engine
-    finally:
-        if served:
-            served.close()
-        shutil.rmtree(short, ignore_errors=True)
-
-
 REMOTE_ENGINE = """#!/bin/bash
 d="$(cd "$(dirname "$0")" && pwd)"
 case "$1 $2" in
   "context show") echo default ;;
   "context inspect") case "$*" in *SkipTLSVerify*) echo "false $d/no-tls" ;; *) cat "$d/endpoint" ;; esac ;;
-  "volume ls")
-    echo "$DOCKER_HOST" >> "$d/asked"
+  "volume "*)
     case "$(cat "$d/engine")" in
-      answers) ;;
+      answers) [ "$2" = ls ] || echo "$3" ;;
       hangs) trap '' ALRM TERM HUP; sleep 30 ;;
+      errors) [ "$2" = ls ] || { echo "Error response from daemon: read-only file system" >&2; exit 1; } ;;
       *) echo "Cannot connect to the Docker daemon at $DOCKER_HOST. Is the docker daemon running?" >&2; exit 1 ;;
     esac ;;
   *) echo "not faked: $*" >&2; exit 99 ;;
@@ -540,28 +516,104 @@ esac
 """
 
 
-@pytest.mark.parametrize("mode,engine", [("answers", True), ("refused", False), ("hangs", False)])
-@pytest.mark.parametrize("endpoint", ["tcp://127.0.0.1:1", "ssh://build@127.0.0.1"])
-@pytest.mark.parametrize("entry", ["lane", "docker-env"])
-def test_a_lane_trusts_a_remote_endpoint_only_when_an_engine_answers_there(worker, mode, engine, endpoint, entry):
-    """A tcp or ssh context is asked too, through the CLI with its own settings: the lane gets its endpoint only
-    when an engine answers there, and otherwise a named reason before the command runs, within a few seconds."""
-    (worker.bin / "docker").write_text(REMOTE_ENGINE)
-    worker.set("endpoint", endpoint)
-    worker.set("engine", mode)
-    started = time.monotonic()
+def given(worker: Worker, entry: str, lane_id: str = "g1") -> str:
+    """The endpoint a lane gets, "" for none; none must come with a named reason before the command runs."""
     if entry == "docker-env":
         res = worker.run("docker-env")
-        assert res.returncode == (0 if engine else 3)
-        assert (res.stdout.strip() == f"DOCKER_HOST={endpoint}") is engine
+        if res.returncode == 0:
+            return res.stdout.strip().removeprefix("DOCKER_HOST=")
+        assert res.returncode == 3 and res.stdout.startswith("no Docker engine here ("), res.stdout + res.stderr
+        return ""
+    log = worker.lane_run(lane_id, 'echo "ran host=${DOCKER_HOST:-}"')
+    before, _, after = log.partition("ran host=")
+    host = after.splitlines()[0]
+    assert ("lane: no Docker engine here (" in before) is not bool(host), log
+    return host
+
+
+@pytest.mark.parametrize("kind", ["unix", "tcp://127.0.0.1:1", "ssh://build@127.0.0.1"])
+@pytest.mark.parametrize("mode", ["answers", "errors", "refused", "hangs", "missing"])
+@pytest.mark.parametrize("entry", ["lane", "docker-env"])
+def test_a_lane_gets_an_endpoint_exactly_when_the_write_check_passes_there(worker, kind, mode, entry):
+    """Every kind of endpoint, every way its engine can be: one check decides, for placement and for the lane."""
+    if kind != "unix" and mode == "missing":
+        pytest.skip("only a unix endpoint has a socket file to miss")
+    short = Path(tempfile.mkdtemp(prefix="e", dir="/tmp"))
+    served = None
+    if kind == "unix":
+        (worker.bin / "curl").unlink()  # the real curl, against a real socket
+        endpoint = f"unix://{short / 's'}"
+        served = None if mode == "missing" else Engine(short / "s", mode)
     else:
-        log = worker.lane_run("r1", 'echo "ran host=${DOCKER_HOST:-unset}"')
-        ran = log.index("ran host=")
-        assert (f"ran host={endpoint}" in log) is engine
-        assert ("ran host=unset" in log) is not engine
-        assert any(x.startswith("lane:") for x in log[:ran].splitlines()) is not engine
-    within(time.monotonic() - started, 9, "a hung engine is given up on at 3 s, not waited for")
-    assert (worker.bin / "asked").read_text().split() == [endpoint]
+        endpoint = kind
+        (worker.bin / "docker").write_text(REMOTE_ENGINE)
+        worker.set("engine", mode)
+    worker.set("endpoint", endpoint)
+    try:
+        assert given(worker, entry) == (endpoint if mode == "answers" else "")
+        worker.run("docker-check", "--refresh")
+        assert worker.state()["docker"] == ("1" if mode == "answers" else "0")
+    finally:
+        if served:
+            served.close()
+        shutil.rmtree(short, ignore_errors=True)
+
+
+@pytest.mark.parametrize("entry", ["lane", "docker-env"])
+@pytest.mark.parametrize("works", [True, False])
+@pytest.mark.parametrize("record,believed", [
+    (None, False), ((1, 30, "engine"), True), ((1, 901, "engine"), False), ((0, 30, "engine"), True),
+    ((0, 61, "engine"), False), ((1, 30, "other"), False), ((0, 30, "other"), False),
+])
+def test_a_lane_follows_a_current_record_and_has_any_other_made_again(worker, record, believed, works, entry):
+    """A current record decides whatever the engine does now; a missing, old or other endpoint's one never does."""
+    endpoint = f"unix://{worker.bin}/engine.sock"
+    worker.set("curlmode", "ok" if works else "refuse")
+    if record:
+        ok, age, name = record
+        (worker.fleet / "docker-state").write_text(
+            f"epoch={int(time.time()) - age}\nendpoint=unix://{worker.bin}/{name}.sock\ndocker={ok}\n"
+            f"docker_why={'' if ok else 'recorded reason'}\n")
+    passes = bool(record[0]) if believed else works
+    assert given(worker, entry) == (endpoint if passes else "")
+    assert bool(worker.calls()) is not believed  # a check was made only when the record could not be used
+    assert worker.state()["endpoint"] == endpoint and worker.state()["docker"] == str(int(passes))
+
+
+def test_lanes_starting_during_a_slow_check_wait_for_its_result(worker):
+    worker.set("createsleep", "3")
+    logs = [worker.make_lane(x, 'echo "host=${DOCKER_HOST:-unset}"') / "log" for x in ("w1", "w2")]
+    procs = [subprocess.Popen([worker.lane, "_run", x], env=worker.env, stdout=subprocess.DEVNULL)
+             for x in ("w1", "w2")]
+    assert [p.wait(timeout=60) for p in procs] == [0, 0]
+    assert all(f"host=unix://{worker.bin}/engine.sock" in p.read_text() for p in logs)
+    assert worker.calls().count("create") == 1
+
+
+@pytest.mark.parametrize("during", ["check", "command"])
+@pytest.mark.parametrize("sig,stop_asked,state", [
+    (signal.SIGHUP, False, "dead"), (signal.SIGHUP, True, "stopped"), (signal.SIGINT, False, "stopped"),
+])
+def test_a_lane_cut_short_reads_as_stopped_only_when_someone_stopped_it(worker, during, sig, stop_asked, state):
+    """A lane waiting for the write check can lose its session as one running its command can: either way it reads
+    as lost, not stopped, unless `lane stop` (which writes the state first) or Ctrl-C ended it."""
+    worker.set("createsleep", "3" if during == "check" else "0")
+    ran = worker.home / "ran"
+    d = worker.make_lane("c1", f'touch "{ran}"; sleep 30')
+    p = subprocess.Popen([worker.lane, "_run", "c1"], env=worker.env, stdout=subprocess.DEVNULL,
+                         start_new_session=True)
+    reached = worker.bin / "calls" if during == "check" else ran
+    end = time.time() + 30
+    while not reached.exists() and time.time() < end:
+        time.sleep(0.05)
+    assert reached.exists()
+    if stop_asked:
+        (d / "status").write_text((d / "status").read_text().replace("state=running", "state=stopped"))
+    (worker.bin / "alive" / "c1").unlink()
+    os.killpg(p.pid, sig)
+    p.wait(timeout=60)
+    assert worker.run("status", "c1").stdout.split("\t")[1] == state
+    assert ran.exists() is (during == "command")
 
 
 # ---------- test times belong to the repository ----------

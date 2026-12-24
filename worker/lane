@@ -15,7 +15,8 @@
 #   lane count | lane repos
 #   lane features                            what this runner can do (the probe reads it)
 #   lane docker-env                          what a lane gets: DOCKER_HOST=<the active context's endpoint> and its TLS
-#                                            settings, or why there is no engine (exit 3)
+#                                            settings when the write check passed, or why there is no engine
+#                                            (exit 3); makes the check first when the last one is outdated
 #   lane docker-check [--refresh]            the last write check of the Docker engine; --refresh makes one
 #   lane gc-scan                             TSV of lanes, lane branches, compose projects left by removed checkouts
 #   lane gc-compose <project>                remove a compose project whose ~/.fleet checkout is gone
@@ -46,7 +47,9 @@ SELF="$FLEET_DIR/bin/lane"
 FEATURES="scoped-secrets payload-files docker-check"
 DOCKER_STATE="$FLEET_DIR/docker-state"
 DOCKER_PASS_S=900   # how long a passing write check is believed (decision docker-write-probe)
-DOCKER_FAIL_S=60    # a failing one is made again at the next probe after this long
+DOCKER_FAIL_S=60    # a failing one is made again at the next probe or lane start after this long
+DOCKER_WAIT_S=60    # how long a lane waits for a check it needs (one check gives up on each call at 10 s)
+DOCKER_RECORD=""    # docker-state as docker_fresh last read it
 
 # Run first in the lane's login shell (fleet_lib/wait.py SHELL_PRELUDE is the same): ~/.local/bin
 # ahead of MacPorts and Homebrew, and under zsh, sh rules (unquoted $var word-splits as in sh/bash).
@@ -165,37 +168,32 @@ $1
 EOF_ENV
 }
 
-docker_lane_env() { # what a lane gets: docker_env, only when an engine answers at its endpoint, whatever its kind
-  local env_line ep rc=0 out
-  env_line="$(docker_env)" || { echo "$env_line"; return 3; }
-  ep="$(docker_endpoint "$env_line")"
-  case "$ep" in
-    unix://*)
-      # A crashed engine can leave its socket file behind: ask, rather than trust the file.
-      curl -s -o /dev/null -m 3 --unix-socket "${ep#unix://}" http://localhost/_ping 2>/dev/null || rc=$?
-      case "$rc" in
-        0) ;;
-        28) echo "no Docker engine here (the engine on \`${ep#unix://}\` did not answer in 3 s)"; return 3 ;;
-        *) echo "no Docker engine here (no engine listens on \`${ep#unix://}\`)"; return 3 ;;
-      esac ;;
-    *)
-      # tcp or ssh: one call through the CLI with the endpoint's TLS, as the write check makes it.
-      out="$(DOCKER_KILL_S=3 docker_volume "$env_line" ls)" || rc=$?
-      case "$rc" in
-        0) ;;
-        124) echo "no Docker engine here (the engine at \`$ep\` did not answer in 3 s)"; return 3 ;;
-        *) echo "no Docker engine here (no engine answers at \`$ep\`: $out)"; return 3 ;;
-      esac ;;
-  esac
+docker_lane_env() { # what a lane gets: docker_env when the recorded write check of its endpoint passed, else
+  # `no Docker engine here (<reason>)` and 3. It never judges the engine itself (decision
+  # lane-docker-uses-write-check): with no record, or an outdated one, it has the check made and waits.
+  local env_line end
+  end=$(( $(date +%s) + DOCKER_WAIT_S ))
+  while :; do
+    env_line="$(docker_env)" || { echo "$env_line"; return 3; }
+    if docker_fresh "$env_line"; then break; fi
+    if [ "$(date +%s)" -ge "$end" ]; then
+      echo "no Docker engine here (the write check did not finish in $DOCKER_WAIT_S s)"; return 3
+    fi
+    # Its own process: the check's lock and traps are per process. Returns after 1 s when another is running.
+    if ! "$SELF" docker-check --refresh </dev/null >/dev/null 2>&1; then
+      echo "no Docker engine here (the write check could not be recorded)"; return 3
+    fi
+  done
+  if [ "$(docker_state docker)" != 1 ]; then echo "no Docker engine here ($(docker_state docker_why))"; return 3; fi
   echo "$env_line"
 }
 
-docker_group() { # run docker for a tcp/ssh endpoint in its own process group, SIGKILLed at ${DOCKER_KILL_S:-10} s (exit 124)
-  DOCKER_KILL_S="${DOCKER_KILL_S:-10}" perl -e '
+docker_group() { # run docker for a tcp/ssh endpoint in its own process group, SIGKILLed at 10 s (exit 124)
+  perl -e '
     my $pid = fork(); defined $pid or exit 125;
     if (!$pid) { setpgrp(0, 0); exec @ARGV; exit 127 }
     local $SIG{ALRM} = sub { kill "KILL", -$pid; waitpid $pid, 0; exit 124 };
-    alarm $ENV{DOCKER_KILL_S}; waitpid $pid, 0; alarm 0;
+    alarm 10; waitpid $pid, 0; alarm 0;
     exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' -- "$@"
 }
 
@@ -246,11 +244,12 @@ docker_socket() { # the test from before the write check: is there a socket wher
   if [ -S "$HOME/.orbstack/run/docker.sock" ] || [ -S /var/run/docker.sock ]; then echo 1; else echo 0; fi
 }
 
-docker_state() { sed -n "s/^$1=//p" "$DOCKER_STATE" 2>/dev/null | head -n 1; }
+docker_state() { printf '%s\n' "$DOCKER_RECORD" | sed -n "s/^$1=//p" | head -n 1; } # <key>: from the record docker_fresh read
 
 docker_fresh() { # <docker_env line>: true when docker-state is recent enough and about the same endpoint
   local at ok age ep=""
-  [ -f "$DOCKER_STATE" ] || return 1
+  # Read once: another check may replace the file between two reads.
+  DOCKER_RECORD="$(cat "$DOCKER_STATE" 2>/dev/null)" || return 1
   ep="$(docker_endpoint "$1")"
   [ "$(docker_state endpoint)" = "$ep" ] || return 1
   at="$(docker_state epoch)"; ok="$(docker_state docker)"
@@ -494,8 +493,10 @@ cmd_run() { # runs inside tmux
   local id="$1" dir="$LANES/$1" wt cpus
   wt="$(get "$id" worktree)"
   put "$id" "state=running" "started=$(now)" "phase=command"
-  local stopped=0
-  trap 'stopped=1' INT TERM HUP
+  local stopped=0 gone=0
+  trap 'stopped=1' INT TERM
+  # A hangup alone is a lost session, not a stop: `lane stop` writes state=stopped before it ends the session.
+  trap 'gone=1' HUP
   FLEET_SLOT="$(get "$id" slot)"; FLEET_REPO="$(get "$id" repo)"
   # FLEET_LANE_DIR: where a command can leave files for the driver to fetch (`fleet test` puts junit there).
   export FLEET_LANE="$id" FLEET_WORKTREE="$wt" FLEET_SLOT FLEET_REPO FLEET_LANE_DIR="$dir"
@@ -544,7 +545,7 @@ cmd_run() { # runs inside tmux
     if [ "$rc" != 0 ]; then echo "lane: .fleet/lane-pre.sh exited $rc; the command didn't run" | tee -a "$dir/log"; fi
     put "$id" "phase=command"
   fi
-  if [ "$rc" = 0 ] && [ "$stopped" = 0 ]; then
+  if [ "$rc" = 0 ] && [ "$stopped" = 0 ] && [ "$gone" = 0 ]; then
     if [ -f "$dir/payload/secrets" ]; then
       # The job names secrets: check them (and fetch missing ones from the provider) inside the login shell.
       "$sh" -lc "exec \"$SELF\" _exec \"$id\" \"$sh\"" 2>&1 | tee -a "$dir/log"
@@ -569,6 +570,8 @@ cmd_run() { # runs inside tmux
   trap - INT TERM HUP
   if [ "$stopped" = 1 ] || [ "$(get "$id" state)" = "stopped" ]; then
     put "$id" "state=stopped" "rc=$rc" "ended=$(now)" "ended_at=$(stamp)" "phase=end"
+  elif [ "$gone" = 1 ]; then
+    put "$id" "phase=end"   # still `running` with no session: `lane status` reads it as dead
   elif [ "$rc" = "0" ]; then
     put "$id" "state=done" "rc=0" "ended=$(now)" "ended_at=$(stamp)" "phase=end"
   else

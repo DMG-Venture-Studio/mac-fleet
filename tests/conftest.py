@@ -41,8 +41,8 @@ os.mkdir(os.path.join(FAKE_DOCKER_DIR, "bin"))
 
 
 def _stand_in_engine(path: str) -> None:
-    """Answers what a lane runner asks on its own (/_ping before it hands a lane the socket, and the write
-    check's volume list, create and remove) as a working engine; refuses anything else and records it, so a
+    """Answers what a lane runner asks on its own (the write check's volume list, create and remove) as a
+    working engine; refuses anything else and records it, so a
     test that reaches it fails as one reaching the stand-in `docker` does."""
     import threading
 
@@ -59,7 +59,7 @@ def _stand_in_engine(path: str) -> None:
                 return
             method, _, rest = head.partition(" ")
             path = rest.split(" ", 1)[0]
-            answers = {("GET", "/_ping"): (200, b"OK"), ("GET", "/volumes"): (200, b'{"Volumes":[]}'),
+            answers = {("GET", "/volumes"): (200, b'{"Volumes":[]}'),
                        ("POST", "/volumes/create"): (201, b"{}")}
             code, body = answers.get((method, path), (204, b"") if method == "DELETE" and
                                      path.startswith("/volumes/fleet-probe-") else (0, b""))
