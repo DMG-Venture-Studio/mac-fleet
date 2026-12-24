@@ -38,7 +38,7 @@ Later:
 - affected-tests: a test run reports which tests it could have skipped, then skips them once that is proven safe.
 - race-and-night-shift: several attempts at one brief race on the fleet, and approved work runs overnight with a morning digest.
 - exec-anywhere: `fleet exec` outside a git repository runs locally instead of failing.
-- fleet-mcp-server: an MCP server (typed tools a Claude session calls directly) offers the fleet's status, exec, detach, wait and test, once the contract that `consumer-ready` writes down has settled.
+- fleet-mcp-server: an MCP server (typed tools a Claude session calls directly) offers the fleet's status, exec, detach, wait and test on the workers, once the contract that `consumer-ready` writes down has settled.
 
 ## Tooling fixes
 
