@@ -14,7 +14,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 bare() { env -u FLEET_STATE -u FLEET_CONFIG FLEET_HOME="$home" ./fleet "$@"; } # a fleet with no worker at all
 
 cleanup() {
-  trap '' INT TERM # a second signal must not cut the cleanup short
+  trap '' HUP INT QUIT TERM # a second signal must not cut the cleanup short
   [ -n "$lh" ] && bare stop "$lh" >/dev/null 2>&1
   for h in $handles; do
     ./fleet stop "$h" >/dev/null 2>&1
@@ -28,17 +28,20 @@ trap cleanup EXIT
 # signal during a start only leaves a note, and the script ends once the cleanup knows the handle.
 starting=""
 interrupted=""
-trap 'interrupted=1; [ -n "$starting" ] || exit 130' INT TERM
+trap 'interrupted=1; [ -n "$starting" ] || exit 130' HUP INT QUIT TERM
 
 started() { # after a start whose handle is recorded: act on a signal that came meanwhile
   starting=""
   [ -z "$interrupted" ] || exit 130
 }
 
+# A closed terminal, Ctrl-C or a kill of the process group signals every process in it. A start runs in a
+# session of its own, where none of them reaches it, so once begun it always ends with a handle.
+apart() { python3 -I -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@"; }
+
 detach() { # command -> sets $handle (not a subshell, so the cleanup knows every handle)
   starting=1
-  # Ctrl-C reaches every process of the terminal: the start ignores it, so it always ends with a handle.
-  handle=$(trap '' INT; ./fleet exec --detach -q --remote-only --cpus 1 -- "$1" 2>"$tmp/exec.err") && rc=0 || rc=$?
+  handle=$(apart ./fleet exec --detach -q --remote-only --cpus 1 -- "$1" 2>"$tmp/exec.err") && rc=0 || rc=$?
   handles="$handles $handle"
   started
   [ "$rc" = 0 ] || fail "fleet exec --detach failed: $(cat "$tmp/exec.err")"
@@ -121,7 +124,7 @@ printf '[local]\nload_max_per_core = 1000\n' >"$home/fleet.toml" # a busy main M
 go="$tmp/go-local" # the job waits for this, so its handle coming back shows it runs in the background
 job="end=\$((\$(date +%s)+300)); while [ ! -e '$go' ] && [ -d '$tmp' ] && [ \$(date +%s) -lt \$end ]; do sleep 1; done; echo local; exit 3"
 starting=1
-lh=$(trap '' INT; bare exec --detach -q -- "$job" 2>"$tmp/local.err") && rc=0 || rc=$?
+lh=$(apart env -u FLEET_STATE -u FLEET_CONFIG FLEET_HOME="$home" ./fleet exec --detach -q -- "$job" 2>"$tmp/local.err") && rc=0 || rc=$?
 started
 [ "$rc" = 0 ] || fail "local detach failed: $(cat "$tmp/local.err")"
 [ -n "$lh" ] || fail "no handle from the local detach"

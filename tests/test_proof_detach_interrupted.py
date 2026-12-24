@@ -1,7 +1,8 @@
 """tests/proof_detach.sh interrupted during any of its four starts stops every job it had started.
 
 A stand-in `fleet` plays the whole proof, records every call and holds one start open while the signal lands.
-SIGINT goes to the whole process group, as Ctrl-C in a terminal does; SIGTERM to the script alone."""
+Each signal goes to the whole process group, as from a terminal that closes or takes Ctrl-C, or from a tool that
+ends a command with all its children; SIGTERM also to the script alone, as from `kill`."""
 
 import os
 import shutil
@@ -40,9 +41,18 @@ exit 0
 """
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT], ids=["term", "ctrl-c"])
+SIGNALS = [signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM]
+
+
+def _default_signals():  # a suite run in the background ignores some, and a shell can't trap those then
+    for sig in SIGNALS:
+        signal.signal(sig, signal.SIG_DFL)
+
+
+@pytest.mark.parametrize("sig,group", [*((s, True) for s in SIGNALS), (signal.SIGTERM, False)],
+                         ids=["terminal-closed", "ctrl-c", "ctrl-backslash", "group-term", "term"])
 @pytest.mark.parametrize("start", [1, 2, 3, 4], ids=["long", "medium", "short", "here"])
-def test_every_job_started_is_stopped(tmp_path, start, sig):
+def test_every_job_started_is_stopped(tmp_path, start, sig, group):
     (tmp_path / "tests").mkdir()
     shutil.copy(ROOT / "tests" / "proof_detach.sh", tmp_path / "tests")
     (tmp_path / "fleet").write_text(FAKE.replace("HOLD\n", reap.hold(tmp_path / "go", 0.1) + "\n"))
@@ -51,15 +61,14 @@ def test_every_job_started_is_stopped(tmp_path, start, sig):
     with open(tmp_path / "out", "w") as out:
         proc = subprocess.Popen(["sh", str(tmp_path / "tests" / "proof_detach.sh")], stdout=out, stderr=out,
                                 start_new_session=True,
-                                # a suite run in the background ignores SIGINT, and a shell can't trap it then
-                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+                                preexec_fn=_default_signals,
                                 env={**os.environ, "TMPDIR": str(tmp_path), "HOLD_START": str(start)})
     try:
         end = time.time() + 60
         while not (tmp_path / "starting").exists():
             assert time.time() < end and proc.poll() is None, (tmp_path / "out").read_text()
             time.sleep(0.05)
-        os.killpg(proc.pid, sig) if sig == signal.SIGINT else proc.send_signal(sig)
+        os.killpg(proc.pid, sig) if group else proc.send_signal(sig)
         time.sleep(0.3)
         (tmp_path / "go").touch()
         assert proc.wait(60) == 130, (tmp_path / "out").read_text()
