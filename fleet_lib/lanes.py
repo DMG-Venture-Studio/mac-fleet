@@ -681,26 +681,34 @@ def apply_status(cfg: config.Config, host: str, leases: list[dict], status: str 
                     update["slot"] = row["slot"]  # the warm slot it runs in (worker/lane), empty for a fresh worktree
                 new = "lost" if row["state"] == "dead" else row["state"]
                 note = "session ended without a result (reboot or crash?)" if row["state"] == "dead" else ""
-        log = None
+        tmp = None
         if new in ("done", "failed", "stopped") and new != lease["state"]:
-            log = _pull_log(lease)  # an SSH call: before taking the lock
-        with lock():
-            try:
-                cur = get(lease["id"])
-            except LaneError:
-                continue  # cleaned up meanwhile
-            if cur["state"] not in ACTIVE or cur["state"] == "reserved":
-                continue  # someone else already moved it on
-            cur.update(update)
-            if log:
-                cur["log"] = log
-            lease.clear()
-            lease.update(cur)
-            if new and new != cur["state"]:
-                moved.append((cur, new, _set_state(cur, new, note)))
+            tmp = _fetch_to_temp(lease)  # the SSH call and the write: before taking the lock
+        try:
+            with lock():
+                try:
+                    cur = get(lease["id"])
+                except LaneError:
+                    cur = None  # cleaned up meanwhile
+                if cur is None or cur["state"] not in ACTIVE or cur["state"] == "reserved":
+                    # Someone else already moved it on; our fetch may be the only one that worked.
+                    if tmp and (cur is None or cur["state"] != "reserved"):
+                        _place_log(lease["id"], tmp, _saved_size(lease["id"], 0))
+                    continue
+                cur.update(update)
+                if tmp:
+                    # The mover's copy replaces anything: a reused lane id must not keep the old log.
+                    cur["log"] = _place_log(lease["id"], tmp, -1)
+                lease.clear()
                 lease.update(cur)
-            elif update:
-                save(cur)
+                if new and new != cur["state"]:
+                    moved.append((cur, new, _set_state(cur, new, note)))
+                    lease.update(cur)
+                elif update:
+                    save(cur)
+        finally:
+            if tmp:
+                tmp.unlink(missing_ok=True)
     # Notifiers run after the lock is released: one may well call `fleet` itself.
     return [events.emit(cfg, f"lane.{state}", cur, text) for cur, state, text in moved]
 
@@ -747,16 +755,69 @@ def reconcile_one(cfg: config.Config, lane_id: str, status: str | None) -> list[
     return apply_status(cfg, lease["host"], [lease], status)
 
 
-def _pull_log(lease: dict) -> str | None:
-    """Keep a local copy of the lane's whole output, byte for byte: `fleet wait` hands it back, and doctor
-    and a waiter whose worker is gone read it later. `lane log <id> +1` is `tail -n +1`: every line."""
+_GONE_RC = 96  # the log script's own exit code: the worker has no folder for this lane
+
+
+class LogGone(LaneError):
+    """The worker no longer has the lane, so its output can't be fetched again."""
+
+
+def fetch_log(lease: dict) -> bytes | None:
+    """The lane's whole output from its worker, byte for byte; None when it didn't answer. Raises LogGone.
+
+    A lane folder with no log file is a job that printed nothing (stopped before its command began)."""
+    d = f'"$HOME/.fleet/lanes/"{shlex.quote(lease["id"])}'
+    script = f'[ -d {d} ] || exit {_GONE_RC}\nf={d}/log; [ -f "$f" ] || exit 0; cat "$f"\n'
     try:
-        res = remote.run(lease["host"], [config.LANE_BIN, "log", lease["id"], "+1"], timeout=120)
-        if res.returncode == 0:
-            return str(logs.save_lane_log(lease["id"], res.stdout))
-    except subprocess.TimeoutExpired:
-        pass
-    return None
+        res = remote.run_script(lease["host"], script, timeout=120)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if res.returncode == _GONE_RC:
+        raise LogGone(f"{lease['host']} no longer has lane {lease['id']}")
+    return res.stdout if res.returncode == 0 else None
+
+
+def _fetch_to_temp(lease: dict) -> Path | None:
+    try:
+        data = fetch_log(lease)
+    except LogGone:
+        return None
+    return None if data is None else logs.write_lane_log_temp(lease["id"], data)
+
+
+def _saved_size(lane_id: str, none: int) -> int:
+    p = logs.lane_log_path(lane_id)
+    return p.stat().st_size if p.exists() else none
+
+
+def _place_log(lane_id: str, tmp: Path, longer_than: int) -> str | None:
+    """Put `tmp` in place when it is longer than `longer_than` bytes (-1: whatever its length), and return
+    the saved copy's path. Call under lock(); the caller deletes a `tmp` left over."""
+    p = logs.lane_log_path(lane_id)
+    if tmp.stat().st_size > longer_than:
+        tmp.replace(p)
+    return str(p) if p.exists() else None
+
+
+def keep_log(lane_id: str, data: bytes, empty: bool = False) -> str | None:
+    """Save a fetched log unless the saved copy is as long (a lane's log only grows). `empty`: with no
+    saved copy, an empty log is saved too (a job that printed nothing)."""
+    tmp = logs.write_lane_log_temp(lane_id, data)
+    try:
+        with lock():  # only the compare and the rename: a long log holds up no other command
+            return _place_log(lane_id, tmp, _saved_size(lane_id, -1 if empty else 0))
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def ensure_log(lease: dict) -> Path | None:
+    """The saved copy of an ended lane's output, fetched once when there is none. None: the worker didn't
+    answer, so keep the lane. Raises LogGone."""
+    for p in (lease.get("log"), logs.lane_log_path(lease["id"])):
+        if p and Path(p).exists():
+            return Path(p)
+    data = fetch_log(lease)
+    return None if data is None else Path(keep_log(lease["id"], data, empty=True))
 
 
 def collect(cfg: config.Config, lane_id: str, clean: bool = False) -> dict:
@@ -773,6 +834,13 @@ def collect(cfg: config.Config, lane_id: str, clean: bool = False) -> dict:
     result = {"id": lane_id, "branch": b, "repo": lease["repo_path"], "commits": commits, "diffstat": stat,
               "state": lease["state"], "review": f"git -C {lease['repo_path']} diff {rng}"}
     if lease["state"] in TERMINAL:
+        if clean:  # cleaning removes the only other copy of the output
+            try:
+                if ensure_log(lease) is None:
+                    raise LaneError(f"{lease['host']}: could not fetch lane {lane_id}'s output; "
+                                    f"`fleet collect {lane_id} --clean` tries again")
+            except LogGone as e:
+                print(f"fleet: {e}; its output is gone", file=sys.stderr)
         lease["outcome"] = lease["state"]
         lease["collected"] = events.now_iso()
         _transition(cfg, lease, "collected", f"{len(commits)} commit(s), {stat or 'no changes'}")
@@ -786,6 +854,13 @@ def stop(cfg: config.Config, lane_id: str) -> dict:
     # Up to ~2 min: the runner waits for the repo's .fleet/lane-post.sh teardown before giving up on it.
     _check(remote.run(lease["host"], [config.LANE_BIN, "stop", lane_id], timeout=150), f"{lease['host']}: stop")
     reconcile(cfg)
+    # A job goes on printing after its lane first reads as stopped, so fetch again now the stop has returned.
+    try:
+        data = fetch_log(lease)
+    except LogGone:
+        data = None
+    if data is not None:
+        keep_log(lane_id, data)
     return get(lane_id)
 
 

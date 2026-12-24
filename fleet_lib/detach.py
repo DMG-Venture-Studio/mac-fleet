@@ -332,15 +332,6 @@ def ended_at(rec: dict) -> float:
         return float("inf")
 
 
-def _lane_log(lease: dict) -> bytes:
-    """The whole output, from the copy kept here; fetched once from the worker only when there is none."""
-    for p in (lease.get("log"), wait.local_log_path(lease["id"])):
-        if p and Path(p).exists():
-            return Path(p).read_bytes()
-    got = lanes._pull_log(lease)
-    return Path(got).read_bytes() if got else b""
-
-
 @contextlib.contextmanager
 def _tidy_lock(handle: str):
     with open(_dir(handle) / "tidy.lock", "a") as f:
@@ -349,6 +340,19 @@ def _tidy_lock(handle: str):
             yield
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _lane_log(handle: str, lease: dict, note) -> tuple[bytes, bool]:
+    """The whole output and whether it was had; without it the lane must not be cleaned."""
+    try:
+        with _tidy_lock(handle):  # two waiters fetch once, and neither cleans while the other fetches
+            saved = lanes.ensure_log(lease)
+        if saved:
+            return saved.read_bytes(), True
+        note(f"could not fetch the output of {handle} from {lease['host']}; `fleet wait {handle}` tries again")
+    except lanes.LogGone:
+        note(f"the output of {handle} is gone: {lease['host']} no longer has the lane")
+    return b"", False
 
 
 def _tidy_lane(cfg, handle: str, rec: dict, lease: dict, note) -> None:
@@ -390,8 +394,9 @@ def _finish(cfg, handle: str, rec: dict, note) -> tuple[dict, bytes]:
     if rec["kind"] == "lane":
         res = _check_lane(cfg, handle, rec)
         lease = lanes.get(handle)
-        data = _lane_log(lease)
-        _tidy_lane(cfg, handle, rec, lease, note)
+        data, had = _lane_log(handle, lease, note)
+        if had:
+            _tidy_lane(cfg, handle, rec, lease, note)
         return res, data
     if rec["kind"] == "waiting":
         st = _waiting_state(handle)

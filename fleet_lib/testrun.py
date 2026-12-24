@@ -1203,18 +1203,23 @@ class Run:
             files = self._fetch(s.host, s.lane, ["junit.xml", "report.json"])
             for name, data in files.items():
                 (out / name).write_bytes(data)
-        if not lease.get("log"):
-            lanes._pull_log(lease)
-            lease = lanes.get(s.lane)
-        if lease.get("log") and Path(lease["log"]).exists():
-            shutil.copyfile(lease["log"], out / "log")
+        log = None
+        try:
+            log = lanes.ensure_log(lease)
+            if log is None:
+                self.note(f"kept lane {s.lane} on {s.host}: could not fetch its output. "
+                          f"Later: fleet collect {s.lane} --clean")
+        except lanes.LogGone as e:
+            self.note(f"{e}; its output is gone")
+        if log:
+            shutil.copyfile(log, out / "log")
         self._read_outputs(s, out)
         s.state = state
         try:
             s.ended_ts = float(lease.get("ended_at") or time.time())
         except (TypeError, ValueError):
             s.ended_ts = time.time()
-        if state in ("done", "failed"):
+        if state in ("done", "failed") and log:
             self._clean(s.lane)
 
     def _finish_here(self, s: Shard) -> None:

@@ -70,12 +70,22 @@ def read_jsonl(path: Path, since: float = 0) -> list[dict]:
     return out
 
 
-def save_lane_log(lane_id: str, data: bytes | str) -> Path:
+def lane_log_path(lane_id: str) -> Path:
+    return config.LANE_LOGS / f"{lane_id}.log"
+
+
+def write_lane_log_temp(lane_id: str, data: bytes | str) -> Path:
+    """The whole log in a temp file beside the saved copy; the caller renames it into place or deletes it."""
     config.LANE_LOGS.mkdir(parents=True, exist_ok=True)
-    p = config.LANE_LOGS / f"{lane_id}.log"
+    p = lane_log_path(lane_id)
     tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")  # threads pull one log too
     tmp.write_bytes(data.encode() if isinstance(data, str) else data)
-    tmp.replace(p)  # a reader never sees half a log
+    return tmp
+
+
+def save_lane_log(lane_id: str, data: bytes | str) -> Path:
+    p = lane_log_path(lane_id)
+    write_lane_log_temp(lane_id, data).replace(p)  # a reader never sees half a log
     return p
 
 
