@@ -93,8 +93,9 @@ while :; do
     fail "(1) a run waited for a lane before its first shard on all 5 tries: other sessions took the room, or one run took it all"
   wait_room
   pids=""
-  run_bg "$tmp/A" "$tmp/A.json" "$tmp/A.err" --json --shards "$k" --cpus "$cpus" --runner "$runner" -- tests/test_sleep.py
-  run_bg "$tmp/B" "$tmp/B.json" "$tmp/B.err" --json --shards "$k" --cpus "$cpus" --runner "$runner" -- tests/test_sleep.py
+  # Bounded: two runs each holding out for room the other wants must fail here, not wait forever.
+  run_bg "$tmp/A" "$tmp/A.json" "$tmp/A.err" --json --wait-max 10m --shards "$k" --cpus "$cpus" --runner "$runner" -- tests/test_sleep.py
+  run_bg "$tmp/B" "$tmp/B.json" "$tmp/B.err" --json --wait-max 10m --shards "$k" --cpus "$cpus" --runner "$runner" -- tests/test_sleep.py
   failed=""
   for p in $pids; do wait "$p" || failed=$?; done
   pids=""
