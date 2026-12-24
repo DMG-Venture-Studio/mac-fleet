@@ -788,6 +788,13 @@ class LaneLog(NamedTuple):
     whole: bool  # the lane had finished on the worker before the log was read, so nothing can follow
 
 
+def _runner_pattern(lane_id: str) -> str:
+    """`pgrep -f` pattern for the lane's own runner: a whole command line that is the runner script and its
+    arguments, after at most a shell and its options. Anything else that only mentions them is not the runner:
+    the worker's tmux server keeps the `tmux new-session ... lane _run <id>` that started it for as long as it lives."""
+    return rf"^([^ ]+ (-[^ ]+ )*)?[^ ]*/\.fleet/bin/lane _run {re.escape(lane_id)}$"
+
+
 def fetch_log(lease: dict) -> LaneLog | None:
     """The lane's output so far from its worker, byte for byte; None when it didn't answer. Raises LogGone.
 
@@ -801,7 +808,7 @@ def fetch_log(lease: dict) -> LaneLog | None:
 key() {{ sed -n "s/^$1=//p" "$d/status" 2>/dev/null | head -n 1; }}
 ended=1
 if [ "$(key phase)" != end ]; then
-  pgrep -f {shlex.quote(f"/.fleet/bin/lane _run {re.escape(lid)}$")} >/dev/null 2>&1
+  pgrep -f {shlex.quote(_runner_pattern(lid))} >/dev/null 2>&1
   [ $? = 1 ] || ended=0
   # no process yet: `lane start` is still preparing the checkout (the runner gives it 10 minutes too)
   created="$(key created_epoch)"

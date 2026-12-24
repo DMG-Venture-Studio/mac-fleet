@@ -149,6 +149,36 @@ def test_a_lane_is_cleaned_only_with_its_whole_output_saved(worker, monkeypatch,
     assert not log.exists() or lease["state"] == "lost" and cleaner == "wait"  # a wait leaves a lost lane
 
 
+# What a process's command line says before `<runner> _run <id>`, and whether it is a lane's runner.
+SEEN_AS = {"bash": True, "/bin/bash": True, "/bin/zsh -c": True, "/bin/bash -l -c": True,
+           "tmux new-session -d -s lane-x -c /tmp/x": False, "tmux -u new-session -d -s lane-x": False,
+           "/opt/homebrew/bin/tmux -L other new-session -d": False}
+
+
+@needs_tmux
+@pytest.mark.parametrize("argv0,shown", [*((a, "{}") for a in SEEN_AS), ("bash", "x-{}"), ("bash", "any-dot")])
+def test_only_the_lanes_own_runner_keeps_it_unfinished(worker, request, monkeypatch, capsys, argv0, shown):  # noqa: F811
+    """The runner was killed; a process whose command line ends like the runner's lives on."""
+    h = f"lw-run.{request.node.callspec.indices['argv0']}"  # a lane id of its own for each case
+    shown = h.replace(".", "x") if shown == "any-dot" else shown.format(h)
+    _ended(worker, monkeypatch, capsys, h)
+    _put(worker, h, state="running", phase="command", ended=None, ended_at=None, rc=None)
+    runner = worker.parent / "other" / ".fleet" / "bin" / "lane"
+    runner.parent.mkdir(parents=True)
+    runner.write_text("read -r _\n")
+    proc = subprocess.Popen([argv0, str(runner), "_run", shown], executable="/bin/bash", stdin=subprocess.PIPE)
+    try:
+        _apply(h)
+        assert lanes.get(h)["state"] == "lost"
+        cli.main(["collect", h, "--clean"])
+        assert _lane_dir(worker, h).exists() == (SEEN_AS[argv0] and shown == h)
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stdin.close()
+
+
 def _no_more(h):
     """Nothing happens to the lane between two reads."""
 
