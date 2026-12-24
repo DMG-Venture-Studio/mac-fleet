@@ -12,7 +12,8 @@ export FLEET_NOTIFY=0
 handle=""
 # The sleeper and its leases live in a state folder of this script's own, so no other session's probe or watcher
 # moves them on; it copies what names the workers, never the keys.
-mine() { FLEET_STATE="$tmp/state" FLEET_NO_WATCH=1 "$@"; }
+# In a subshell: macOS sh would keep `VAR=x a_function` set after the function returns.
+mine() { (export FLEET_STATE="$tmp/state" FLEET_NO_WATCH=1; "$@"); }
 py() { python3 -I -c "$@"; }
 fpy() { PYTHONPATH="$here" uv run --quiet --frozen --project "$here" python -c "$@"; } # fleet's own interpreter, as ./fleet uses
 fail() { echo "FAIL: $*" >&2; exit 1; }
