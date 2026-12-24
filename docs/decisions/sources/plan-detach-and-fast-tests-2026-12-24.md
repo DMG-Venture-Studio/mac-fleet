@@ -1,3 +1,9 @@
+# Source: the plan for detach-and-fast-tests, as shipped
+
+Filed 2026-12-24 by ship-gate.sh when the gate shipped. The plan as it stood, verbatim: its tasks, its demo brief, and the red lane's record.
+
+---
+
 # detach-and-fast-tests
 
 Acceptance: the shipped gate's proofs pass again: an agent starts three detached `fleet exec` jobs of different lengths, and `fleet wait --any` hands each back in the order it finishes, with its output and exit code, and hands one back again with the same output when asked a second time; a made-up handle beside a real one is refused by name while the real one still comes back; a second identical `fleet test` says its collection came from the cache; and the whole suite passes on the fleet twice in a row. Fili can then say again: "Sessions launch work on the fleet and keep going."
@@ -55,3 +61,47 @@ Blocking open questions: none
 New open questions (written to docs/open/ on approval): none
 
 Review: stopped after the second pass, the most this project allows, whose verdict "Fold and approve" is folded.
+
+## Red
+
+Red run: 2026-12-23, 20 attempts, 7 findings. Source: `red-detach-and-fast-tests-2026-12-23`. Cut from `fd00129`. Cost: 18 min, 159k tokens.
+
+- red-wait-during-stop-partial: [T2, T5] A `fleet wait` running while `fleet stop` ends the job hands back only what was printed so far. Asked again, it gives a longer output, so the first answer was wrong and a session acts on half a log. Kind: `a partly fetched log is taken as the whole output`. Test: `tests/test_red_dlog_wait_during_stop.py@843312e38bd629623746d112eaa6483e4774072d`. Reproduce: `uv run --group dev pytest tests/test_red_dlog_wait_during_stop.py -q -p no:cacheprovider`.
+- red-stop-fetch-fails-output-lost: [T3, T5] The watcher saves a stopping job's log early, then `fleet stop`'s own last fetch gets no answer. The next `fleet wait` hands back the early part without a word and deletes the worker's copy, the only whole one. Kind: `a partly fetched log is taken as the whole output`. Test: `tests/test_red_dlog_stop_fetch_fails.py@97119ca59582c6cf2cc0bf85e9a5bd79e3905b2b`. Reproduce: `uv run --group dev pytest tests/test_red_dlog_stop_fetch_fails.py -q -p no:cacheprovider`.
+- red-lost-lane-collect-clean: [T9] A worker is out of reach past the lease while its job runs on, and `fleet wait` saves a partial log once the worker is back. After the job ends, `fleet collect --clean` deletes the worker's whole log and keeps only the partial one. Kind: `a partly fetched log is taken as the whole output`. Test: `tests/test_red_dlog_lost_lane_collect.py@07fc336e4f2e3e3eb4a9ee9e9a97fd719dc32aec`. Reproduce: `uv run --group dev pytest tests/test_red_dlog_lost_lane_collect.py -q -p no:cacheprovider`.
+- red-exec-json-cleans-unfetched: [T3] A blocking `fleet exec --json` whose one log fetch gets no answer still cleans the lane. It exits 0 with no warning, and the job's output no longer exists anywhere. Kind: `a lane is cleaned though its output was never fetched`. Test: `tests/test_red_dlog_exec_json_clean.py@24f7e46a8cfa5be84b2e2f5c3bfb3b1031c6aaad`. Reproduce: `uv run --group dev pytest tests/test_red_dlog_exec_json_clean.py -q -p no:cacheprovider`.
+- red-test-timeout-cleans-unfetched: [T3] When `fleet test --timeout` stops its shards and the log fetch gets no answer, it still cleans the lane. The output that would show why the shard hung is lost, with no word. Kind: `a lane is cleaned though its output was never fetched`. Test: `tests/test_red_dlog_test_timeout_clean.py@005cb21293b89ce9b57bbbb753d5bc9312ffc279`. Reproduce: `uv run --group dev pytest tests/test_red_dlog_test_timeout_clean.py -q -p no:cacheprovider`.
+- red-logs-empty-after-clean: `fleet logs <handle>` on a job `fleet wait` has already collected prints an empty line and exits 0, though the whole output is saved on this Mac. Kind: `a missing log on the worker is read as an empty output`. Test: `tests/test_red_dlog_logs_after_clean.py@0b3c6e0002a0da7157052106eabe846989accc7b`. Reproduce: `uv run --group dev pytest tests/test_red_dlog_logs_after_clean.py -q -p no:cacheprovider`.
+- red-proof-interrupt-leaks-job: [T8] If `tests/proof_detach.sh` is terminated while `fleet exec --detach` is starting a job, its cleanup never stops that job. The job then holds a worker lane for up to 40 minutes. The trap runs before the new handle joins `$handles`. Kind: `an interrupted start leaves its job running`. Test: `tests/test_red_dlog_proof_interrupted.py@423ef9b4bf25993142d53a48288e7c429e094439`. Reproduce: `uv run --group dev pytest tests/test_red_dlog_proof_interrupted.py -q -p no:cacheprovider`.
+
+Attempts that found nothing:
+- [T1] Two and five real processes on one ending lane (`wait`, `watch`, `lanes`, `board`, a second `wait`), with repeated `fleet lanes` beside them, 4 rounds each: the saved log was always the whole 20,000 lines and no `.tmp` file stayed.
+- [T2] Two `fleet wait` processes at once, then two more after cleaning, for 150,000 lines with exit 4, no final newline, non-ASCII text, and a job that printed nothing: same output and exit code each time.
+- [T3] For `fleet wait`, a log fetch that timed out, then one that dropped part way with exit 255: it said it could not fetch, kept the lane, and the next wait gave the whole output.
+- [T4] The mover's fetch fails while another process's succeeds: I ran only the builder's own forced-order test for this (in `tests/test_detach.py`, 289 passed) and read `apply_status`; I found no order that loses the output.
+- [T5] `fleet stop` on a job printing every 10 ms with a real `fleet watch` running, 3 rounds: the saved log matched the worker's byte for byte.
+- [T6] Saving a 300 MB log through `keep_log` while timing the lane lock: the lock was held 0.0002 s of 0.07 s.
+- [T7] `reap()` with nothing of its own running, with look-alike processes under a sibling state folder and a real-looking fleet path, and with a process starting 20 ms after its first kill: it spared the outsiders and ended the late one.
+- [T8] `tests/proof_detach.sh` against a simulated local worker, not the real fleet: it passed unloaded, and passed with 14 busy processes (load 17 to 35). It failed, as it should, against `wait --any` changed to typed order and to started order. Terminated at 6, 10 and 16 s it left nothing running. With a stand-in `fleet` reporting 2 free lanes and the 30-minute limit cut to 5 s, it named the full fleet.
+- [T9] `fleet gc`, `collect --clean`, `collect` then `gc`, and `fleet stop` on a vanished lane, each with the output never saved, then `fleet wait`: it gave the output or said it was gone.
+- [T10] Beside a real handle: an empty string, `../`, `$(...)`, `;`, a newline, a leading space, `-`, wrong case, an accent and 5,000 characters. The real job came back each time and nothing was executed.
+- [T10] The earlier red tests for the stale cache (doctest file, `pytest.toml`, attached `-c`, `@args` file, `-p` plugin) and for finishing order, with `tests/test_exec_robust.py`: 27 passed, 1 expected failure.
+- [T11] `fleet wait --any not-a-handle <real handle>`: only `not-a-handle` was named unknown; the real job came back with its output and exit 5.
+- Not run: the plan's live proofs on the real fleet (`proof_detach.sh`, `proof_collect_cache.sh`, the whole suite twice). SSH credentials are outside what this session was given.
+
+Re-pinned red-proof-interrupt-leaks-job: Test: `tests/test_red_dlog_proof_interrupted.py@2018e6a5c8b0ec89c487a77c0975bd877b923f9c`. Still fails on fd00129e462b986a9af78c24d1d08a2f20532572, from before the fix. Source: `red-repin-detach-and-fast-tests-2026-12-24`.
+
+Red run: 2026-12-24, 10 attempts, 4 findings. Source: `red-detach-and-fast-tests-2026-12-24`. Delta run. Cut from `ece326d`. Cost: 8 min, 179k tokens.
+
+- red-collect-race-exit-code: [T2, T9] If a `fleet wait` cleans a lane while `fleet collect --clean` on the same lane is fetching its branch, `collect` records the outcome as `collected`. Every later `fleet wait` then exits 1 for a job that succeeded, so a session is told finished work failed. `ensure_log` now refreshes the lease in place, and `collect` copies that refreshed state into `outcome`. Kind: `a concurrent clean overwrites how the job ended`. Test: `tests/test_red_delta_collect_wait_race.py@cd867272ef3bffde6734570ae68734a16df434a6`. Reproduce: `uv run --group dev pytest tests/test_red_delta_collect_wait_race.py -q -p no:cacheprovider`.
+- red-part-silent-after-collect: [T9] Only part of a job's output was saved and the worker then lost the lane. The first `fleet wait` warns and names `fleet collect --clean` as the next step. After that command, `fleet wait` hands back the same part with no warning, so a session takes half a log for all of it. `ensure_log` drops the warning once the lease is `collected`, even when `log_whole` was never set. Kind: `a partly fetched log is taken as the whole output`. Test: `tests/test_red_delta_part_second_wait.py@ce3de5edc9be9dd7306043133f6f524ed3b7181a`. Reproduce: `uv run --group dev pytest tests/test_red_delta_part_second_wait.py -q -p no:cacheprovider`.
+- red-first-lane-never-whole: [T9] If the runner of the lane that started a worker's tmux server is killed, `fleet collect --clean` refuses to clean that lane for as long as other lanes keep the server alive. The tmux server keeps that first lane's `lane _run <id>` on its command line, so the new `pgrep` check takes the server for the dead runner. Kind: `a finished lane is taken for one still printing`. Test: `tests/test_red_delta_killed_runner_clean.py@e6540016a2e093b09a7cc9b0a9e415a4aef9c7c2`. Reproduce: `uv run --group dev pytest tests/test_red_delta_killed_runner_clean.py -q -p no:cacheprovider`.
+- red-proof-hangup-leaks-job: [T8] Closing the terminal while `tests/proof_detach.sh` is starting a job (SIGHUP to its process group) ends the script without stopping that job. On a real worker it could then hold a lane for up to 40 minutes. The fix and its test cover only SIGINT and SIGTERM. Kind: `an interrupted start leaves its job running`. Test: `tests/test_red_delta_proof_hangup.py@a51b6262bf36a012a598402a2124d2184d6b2441`. Reproduce: `uv run --group dev pytest tests/test_red_delta_proof_hangup.py -q -p no:cacheprovider`.
+
+Attempts that found nothing:
+- [T1, T2] Many processes on one ending lane: ran three `fleet wait`, three `fleet lanes` and two `fleet watch` at once. The jobs were 120,000 lines, no final newline, no output, and exit 7. Every wait gave the right output and code, a later wait gave the same, and no `.tmp` file was left.
+- [T5] `fleet wait` during `fleet stop` on a job that takes over 3 s to handle Ctrl-C, with and without a printing `.fleet/lane-post.sh`: the wait returns early with a part, but says so each time and keeps the lane. The last wait without a teardown script carried no part warning.
+- `fleet stop` on a failed job that `fleet wait` had already collected: the next `fleet wait` gave the same output and code.
+- The builder's own tests, `tests/test_lane_log_whole.py` and `tests/test_proof_detach_interrupted.py`: all 40 pass.
+- Read only, not run: a log fetch racing the worker's clean, `fleet gc` removing a branch after its lane could not be cleaned, and how `fleet test` uses the refreshed lease. I saw no failure in any of them.
+- Not attempted in this delta run: T3, T4, T6, T7, T10 and T11 as separate attacks, and the live proofs on the real fleet.
