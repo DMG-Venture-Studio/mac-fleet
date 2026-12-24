@@ -8,11 +8,12 @@ import subprocess
 import sys
 import tarfile
 import threading
+from pathlib import Path
 import time
 
 import pytest
 
-from fleet_lib import cli, config, events, lanes, mesh, probe, remote, wait
+from fleet_lib import cli, config, events, lanes, mesh, probe, remote, wait, logs
 from fleet_lib.place import Needs, place
 from timing import within
 from test_offload import ROOT, needs_tmux, view, worker  # noqa: F401  (fixture)
@@ -300,3 +301,23 @@ def test_cached_probe_json_is_written_atomically(worker):
     probe.probe_all(config.load())
     assert json.loads(config.PROBE.read_text())["hosts"][0]["name"] == "w1"
     assert not list(config.PROBE.parent.glob(".probe.*.tmp"))
+
+
+def test_two_threads_saving_one_lane_log_do_not_take_each_others_temp_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "LANE_LOGS", tmp_path)
+    both_written, real = threading.Barrier(2, timeout=10), Path.replace
+    monkeypatch.setattr(Path, "replace", lambda self, to: both_written.wait() is None or real(self, to))
+    failed = []
+
+    def save():
+        try:
+            logs.save_lane_log("x", b"whole\n")
+        except OSError as e:
+            failed.append(e)
+
+    threads = [threading.Thread(target=save) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert failed == [] and (tmp_path / "x.log").read_bytes() == b"whole\n"
