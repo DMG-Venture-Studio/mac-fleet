@@ -3,7 +3,9 @@
 import itertools
 import json
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -89,6 +91,27 @@ def test_the_suite_end_reaper_stops_a_detached_job_left_running_here(nowhere, ca
     while reap.running() and time.time() < end:
         time.sleep(0.05)
     assert reap.running() == []
+
+
+def test_the_reaper_also_stops_a_process_that_starts_just_after_its_first_kill(monkeypatch):
+    if reap.running() is None:
+        pytest.skip("this sandbox cannot list processes; held jobs end by themselves")
+    run, late = subprocess.run, []
+
+    def kill_then_start(argv, **kw):
+        done = run(argv, **kw)
+        if argv[0] == "pkill" and not late:
+            late.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)",
+                                          reap.detached_root() + "late"]))
+        return done
+
+    monkeypatch.setattr(reap.subprocess, "run", kill_then_start)
+    try:
+        reap.reap()
+        assert late[0].wait(10) == -signal.SIGKILL
+    finally:
+        for p in late:
+            p.kill()
 
 
 def test_every_job_a_test_holds_on_a_file_uses_the_self_ending_hold():
