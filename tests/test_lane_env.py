@@ -344,6 +344,18 @@ def test_with_every_block_held_a_lane_runs_without_one(worker):
     assert "lane: every block of 100 ports from 20000 is taken" in log
 
 
+# `mkdir` from uutils (Ubuntu 26.04) can report success to two callers making one folder at once.
+LOOSE_MKDIR = '#!/bin/sh\nexec /bin/mkdir -p "$@"\n'
+
+
+@pytest.mark.parametrize("case", [test_two_checks_at_once_make_one_write, test_two_lanes_at_once_get_different_blocks,
+                                  test_a_dead_lanes_block_is_taken_back_by_exactly_one_claimer])
+def test_a_lock_holds_when_mkdir_lets_two_callers_in(worker, case):
+    (worker.bin / "mkdir").write_text(LOOSE_MKDIR)
+    (worker.bin / "mkdir").chmod(0o755)
+    case(worker)
+
+
 # ---------- what a lane holds, and for how long ----------
 
 @pytest.mark.parametrize("state", ["starting", "running", "stopped", "done", "failed"])
