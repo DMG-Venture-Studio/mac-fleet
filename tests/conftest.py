@@ -1,4 +1,7 @@
+import atexit
 import os
+import shutil
+import socket
 import sys
 import tempfile
 from pathlib import Path
@@ -27,6 +30,71 @@ os.environ.pop("FLEET_HOME", None)
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+# Docker: no test reads or writes this machine's. A lane (fleet test on a worker) hands its shell a real
+# DOCKER_HOST, so clear it, and put a stand-in `docker` first on PATH: it names a stand-in engine's socket
+# and exits 99 on anything else. Set up at import too, so a tmux server a test starts inherits it.
+for _k in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"):
+    os.environ.pop(_k, None)
+FAKE_DOCKER_DIR = tempfile.mkdtemp(prefix="fleet-docker-", dir="/tmp" if os.access("/tmp", os.W_OK) else None)
+atexit.register(shutil.rmtree, FAKE_DOCKER_DIR, ignore_errors=True)
+os.mkdir(os.path.join(FAKE_DOCKER_DIR, "bin"))
+
+
+def _stand_in_engine(path: str) -> None:
+    """Answers what a lane runner asks on its own (the write check's volume list, create and remove) as a
+    working engine; refuses anything else and records it, so a
+    test that reaches it fails as one reaching the stand-in `docker` does."""
+    import threading
+
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(path)
+    srv.listen(64)
+
+    def answer(conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(5)
+            try:
+                head = conn.recv(4096).decode(errors="replace").split("\r\n", 1)[0]
+            except OSError:
+                return
+            method, _, rest = head.partition(" ")
+            path = rest.split(" ", 1)[0]
+            answers = {("GET", "/volumes"): (200, b'{"Volumes":[]}'),
+                       ("POST", "/volumes/create"): (201, b"{}")}
+            code, body = answers.get((method, path), (204, b"") if method == "DELETE" and
+                                     path.startswith("/volumes/fleet-probe-") else (0, b""))
+            if code:
+                conn.sendall(b"HTTP/1.1 %d OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+                             % (code, len(body), body))
+                return
+            with open(os.path.join(FAKE_DOCKER_DIR, "refused"), "a") as f:
+                f.write(f"engine API: {head}\n")
+            conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=answer, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
+_stand_in_engine(os.path.join(FAKE_DOCKER_DIR, "docker.sock"))
+_stand_in = Path(FAKE_DOCKER_DIR, "bin", "docker")
+_stand_in.write_text(f"""#!/bin/sh
+case "$1 $2" in
+  "context show") echo default ;;
+  "context inspect") echo "unix://{FAKE_DOCKER_DIR}/docker.sock" ;;
+  *) echo "$*" >> "{FAKE_DOCKER_DIR}/refused"; echo "stand-in docker: not faked: $*" >&2; exit 99 ;;
+esac
+""")
+_stand_in.chmod(0o755)
+os.environ["PATH"] = os.path.join(FAKE_DOCKER_DIR, "bin") + os.pathsep + os.environ.get("PATH", os.defpath)
+os.environ["DOCKER_CONFIG"] = FAKE_DOCKER_DIR
+
 
 import pytest  # noqa: E402 - after the environment above is set
 
@@ -54,6 +122,30 @@ def _no_load_record_carries_over():
     clear()
     yield
     clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_docker(monkeypatch):
+    """A test that needs another `docker` puts its own ahead of the stand-in; reaching the stand-in with
+    anything it doesn't fake fails the test."""
+    for k in ("DOCKER_HOST", "DOCKER_CONTEXT"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("DOCKER_CONFIG", FAKE_DOCKER_DIR)
+    monkeypatch.setenv("PATH", os.path.join(FAKE_DOCKER_DIR, "bin") + os.pathsep + os.environ["PATH"])
+    refused = Path(FAKE_DOCKER_DIR, "refused")
+    refused.unlink(missing_ok=True)
+    yield
+    assert not refused.exists(), f"a test ran `docker` commands the stand-in doesn't fake: {refused.read_text()}"
+
+
+@pytest.fixture(autouse=True)
+def _no_real_docker_in_probes(monkeypatch):
+    """A probe run on this machine (local transport) reports a working Docker without looking for one."""
+    from fleet_lib import probe
+
+    lines = [x for x in probe.PROBE_SCRIPT.splitlines() if "docker-check" in x]
+    assert len(lines) == 1, "the probe script's Docker line moved: update this fixture"
+    monkeypatch.setattr(probe, "PROBE_SCRIPT", probe.PROBE_SCRIPT.replace(lines[0], "echo docker=1"))
 
 
 FAKE_BOOT_AGE_S = 30 * 86400

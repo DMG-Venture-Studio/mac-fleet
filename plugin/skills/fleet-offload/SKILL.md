@@ -32,6 +32,8 @@ fleet wait "$h2"                    # the rest; several handles without --any wa
 
 `fleet wait` exits with the job's own status; `--any` returns as soon as one ends and the others stay waitable, so call it again on what is left. Add `--timeout 10m` so a hung worker never holds you (exit 124, the jobs keep running). A handle that already ended returns the same output and status every time. An unknown handle is named on stderr (`fleet: unknown handle <x>`) and the others still come back; if none is known, `fleet: FLEET-ERROR 125` and exit 125, never read as the job's own code. `--detach` takes no `--pull` or `--timeout` (both need someone waiting). With no worker it runs here in the background on a copy of the tree as it was when you started it, so edits made afterwards are not seen, and the copy is cold: no `.git`, no ignored files, so the repo's `.fleet/lane-pre.sh` does the setup. Handles nobody waits on keep their slot on the worker until `fleet collect <handle> --clean` or `fleet gc`.
 
+**Ports and Docker in a lane.** A lane on a worker owns the ports `$FLEET_PORT_BASE` to `$FLEET_PORT_BASE + $FLEET_PORT_COUNT - 1` (100 of them) that no other lane there has: bind test servers and containers inside that range. When `FLEET_PORT_BASE` is not set (a run on this Mac, or a worker whose blocks are all taken), pick your own ports. `DOCKER_HOST` is already set to the worker's active Docker context, so client libraries reach the engine; a lane with none says why in its log (`lane: no Docker engine here (...)`).
+
 **pytest suites: `fleet test`.** For a pytest suite, don't hand-shard: one command splits it by test id across every free lane and gives back one result.
 
 ```sh

@@ -243,6 +243,7 @@ def summary(cwd: str | None = None, now: float | None = None) -> dict:
             "lanes_running": running,
             "lanes_free": max(0, cap - running) if online and v.get("lane_runner", True) and v.get("on_ac", True) else 0,
             "docker": bool(v.get("docker")) if online else False,
+            "docker_why": (v.get("docker_why") or None) if online and not v.get("docker") else None,
             "disk_free_gb": v.get("disk_free_gb"),
             "tools": sorted(t for t, ok in (v.get("tools") or {}).items() if ok) if online else [],
             "error": v.get("error") if not online else None,
@@ -441,13 +442,21 @@ def refresh_main() -> int:
 
 # ---------- CLI ----------
 
+def _docker_cell(w: dict) -> str:
+    if not w["online"]:
+        return "-"
+    if w["docker"]:
+        return "up"
+    return f"down ({w['docker_why']})" if w.get("docker_why") else "down"
+
+
 def table(s: dict) -> str:
     rows = [("NAME", "ONLINE", "SEEN", "ARCH", "LANES FREE", "THREADS", "RAM FREE", "DOCKER", "DISK", "TOOLS")]
     for w in s["workers"]:
         rows.append((w["name"], "yes" if w["online"] else "no", _age(w["last_seen_age_s"]) if w["last_seen_age_s"] is not None else "never",
                      w["arch"] or "-", f"{w['lanes_free']}/{w['lanes_capacity']}", str(w["cpu_threads"] or "-"),
                      f"{w['ram_free_gb']:g}/{w['ram_gb']:g}G" if w["online"] else "-",
-                     ("up" if w["docker"] else "down") if w["online"] else "-",
+                     _docker_cell(w),
                      f"{w['disk_free_gb']}G" if w["online"] and w["disk_free_gb"] is not None else "-",
                      ",".join(w["tools"]) or (w["error"] or "-")[:40]))
     widths = [max(len(str(r[i])) for r in rows) for i in range(len(rows[0]))]

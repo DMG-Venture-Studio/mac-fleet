@@ -122,6 +122,12 @@ class Decision:
         return asdict(self)
 
 
+def docker_reason(view: dict) -> str:
+    """Why the lane runner's write check says Docker is down, or "" when it gives no reason."""
+    why = view.get("docker_why") or ""
+    return "" if why == "write check pending" else why
+
+
 def _reject(view: dict, needs: Needs, pending: int, cpu_used: int = 0) -> tuple[str, str] | None:
     """Why this worker can't take the job, as (reason, kind), or None. `capacity` means it would fit once
     something frees up (or a relayed link turns direct); `misfit` never will; the kinds are REJECT_KINDS."""
@@ -136,7 +142,8 @@ def _reject(view: dict, needs: Needs, pending: int, cpu_used: int = 0) -> tuple[
     if not view.get("on_ac", True):
         return "on battery", "misfit"
     if needs.docker and not view.get("docker"):
-        return "OrbStack (Docker engine) isn't running", "misfit"
+        why = docker_reason(view)
+        return (f"Docker down: {why}" if why else "OrbStack (Docker engine) isn't running"), "misfit"
     # In a container lane the tools come from the image, not the worker.
     missing = [] if needs.image else [t for t in needs.tools if not view.get("tools", {}).get(t)]
     if missing:

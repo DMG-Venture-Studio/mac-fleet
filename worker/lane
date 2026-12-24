@@ -14,6 +14,10 @@
 #   lane clean <id>                          release the slot (or remove the worktree) and the lane dir (branch stays)
 #   lane count | lane repos
 #   lane features                            what this runner can do (the probe reads it)
+#   lane docker-env                          what a lane gets: DOCKER_HOST=<the active context's endpoint> and its TLS
+#                                            settings when the write check passed, or why there is no engine
+#                                            (exit 3); makes the check first when the last one is outdated
+#   lane docker-check [--refresh]            the last write check of the Docker engine; --refresh makes one
 #   lane gc-scan                             TSV of lanes, lane branches, compose projects left by removed checkouts
 #   lane gc-compose <project>                remove a compose project whose ~/.fleet checkout is gone
 #   lane gc-branch <repo> <branch>           delete a lane/<id> branch and its base ref
@@ -21,6 +25,9 @@
 # Warm slots: when the payload's lane.conf says slots=N, the lane runs in ~/.fleet/slots/<repo>/<n>
 # (a git worktree kept between lanes) instead of a fresh ~/.fleet/work/<id>. It is reset with
 # `checkout -f --detach` + `clean -ffdx`, keeping .venv, node_modules and the like, so setup is skipped.
+# Ports: each running lane owns 100 ports no other lane on this worker has, FLEET_PORT_BASE to
+# FLEET_PORT_BASE + FLEET_PORT_COUNT - 1, from 20000 to 29999 (below macOS's ephemeral ports).
+#
 # .fleet/lane-pre.sh and .fleet/lane-post.sh in the checkout run before and after the command.
 #
 # Scoped secrets: when the payload has `scoped` (agent lanes, and any lane that bypasses permissions),
@@ -37,7 +44,12 @@ REPOS="$FLEET_DIR/repos"
 WORK="$FLEET_DIR/work"
 SLOTS="$FLEET_DIR/slots"
 SELF="$FLEET_DIR/bin/lane"
-FEATURES="scoped-secrets payload-files"
+FEATURES="scoped-secrets payload-files docker-check"
+DOCKER_STATE="$FLEET_DIR/docker-state"
+DOCKER_PASS_S=900   # how long a passing write check is believed (decision docker-write-probe)
+DOCKER_FAIL_S=60    # a failing one is made again at the next probe or lane start after this long
+DOCKER_WAIT_S=60    # how long a lane waits for a check it needs (one check gives up on each call at 10 s)
+DOCKER_RECORD=""    # docker-state as docker_fresh last read it
 
 # Run first in the lane's login shell (fleet_lib/wait.py SHELL_PRELUDE is the same): ~/.local/bin
 # ahead of MacPorts and Homebrew, and under zsh, sh rules (unquoted $var word-splits as in sh/bash).
@@ -76,29 +88,228 @@ conf() { # conf <id> <key>: first value from the payload's lane.conf
   sed -n "s/^$2=//p" "$LANES/$1/payload/lane.conf" 2>/dev/null | head -n 1
 }
 
-lane_active() { # running with a live session, or starting (its session may not exist yet) for under 10 minutes
-  local st created
-  st="$(get "$1" state)"
-  case "$st" in
-    running) session_alive "$1" ;;
-    starting)
-      session_alive "$1" && return 0
-      created="$(get "$1" created_epoch)"
-      case "$created" in ''|*[!0-9]*) return 1 ;; esac
-      [ $(( $(date +%s) - created )) -lt 600 ] ;;
-    *) return 1 ;;
-  esac
+lane_active() { # still holds its slot and ports: its session is alive, or it is starting (no session yet) for under 10 minutes
+  local created
+  # Whatever the state says: a stopped lane's session is alive while its .fleet/lane-post.sh tears down.
+  session_alive "$1" && return 0
+  [ "$(get "$1" state)" = starting ] || return 1
+  created="$(get "$1" created_epoch)"
+  case "$created" in ''|*[!0-9]*) return 1 ;; esac
+  [ $(( $(date +%s) - created )) -lt 600 ]
 }
 
-mutex_lock() { # mkdir lock; taken over when its holder has died. Gives up after ~30 s.
+mutex_lock() { # <dir> [tries]: mkdir lock; taken over when its holder has died. Gives up after ~30 s (0.1 s a try).
   local m="$1" i=0 pid
-  while ! mkdir "$m" 2>/dev/null; do
+  # The pid file, created exclusively (noclobber), decides who holds it: uutils `mkdir` (Ubuntu 26.04)
+  # can report success to two callers making one folder at once.
+  while ! { mkdir "$m" 2>/dev/null; (set -C; echo "$$" > "$m/pid") 2>/dev/null; }; do
     pid="$(cat "$m/pid" 2>/dev/null || true)"
     if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then rm -rf "${m:?}"; continue; fi
-    i=$((i + 1)); [ "$i" -lt 300 ] || return 1
+    i=$((i + 1)); [ "$i" -lt "${2:-300}" ] || return 1
     sleep 0.1
   done
-  echo "$$" > "$m/pid"
+}
+
+port_acquire() { # <id>: claim the lowest block of 100 ports no live lane holds and print its number
+  local id="$1" d="$FLEET_DIR/ports" n=0 owner pick=""
+  mkdir -p "$d"
+  mutex_lock "$d/.mutex" || return 0
+  while [ "$n" -lt 100 ]; do
+    owner="$(cat "$d/$n/owner" 2>/dev/null || true)"
+    if [ -z "$owner" ] || [ ! -d "$LANES/$owner" ] || ! lane_active "$owner"; then pick="$n"; break; fi
+    n=$((n + 1))
+  done
+  if [ -n "$pick" ]; then mkdir -p "$d/$pick"; echo "$id" > "$d/$pick/owner"; echo "$pick"; fi
+  rm -rf "${d:?}/.mutex"
+}
+
+port_release() { # <id> <block>: give the block back, if it is still this lane's
+  [ -n "$2" ] || return 0
+  if [ "$(cat "$FLEET_DIR/ports/$2/owner" 2>/dev/null || true)" = "$1" ]; then rm -f "${FLEET_DIR:?}/ports/${2:?}/owner"; fi
+}
+
+# ---------- Docker: the endpoint a lane gets, and whether the engine behind it takes a write ----------
+
+docker_env() { # prints DOCKER_HOST=<the active context's endpoint> and its TLS settings, one per line,
+  # or `no Docker engine here (<reason>)` and returns 3
+  local name ep why="" tls skip dir
+  if ! command -v docker >/dev/null 2>&1; then echo "no Docker engine here (no docker CLI)"; return 3; fi
+  # DOCKER_HOST unset: one left in the tmux server's environment would hide the context.
+  # `context show` prints a name that doesn't exist too, so `inspect` is what judges it.
+  name="$(env -u DOCKER_HOST docker context show 2>/dev/null)" || name="${DOCKER_CONTEXT:-default}"
+  if ! ep="$(env -u DOCKER_HOST docker context inspect --format '{{.Endpoints.docker.Host}}' "$name" 2>/dev/null)"; then
+    why="context \`$name\` not found"
+  else
+    case "$ep" in
+      unix://*) [ -S "${ep#unix://}" ] || why="context \`$name\`'s socket \`${ep#unix://}\` missing" ;;
+      tcp://*|ssh://*) ;;
+      *) why="context \`$name\` has no endpoint a lane can use: ${ep:-none}" ;;
+    esac
+  fi
+  if [ -n "$why" ]; then echo "no Docker engine here ($why)"; return 3; fi
+  echo "DOCKER_HOST=$ep"
+  # With DOCKER_HOST set, clients stop reading the context: a tcp context's TLS must travel with it.
+  case "$ep" in tcp://*) ;; *) return 0 ;; esac
+  tls="$(env -u DOCKER_HOST docker context inspect --format '{{.Endpoints.docker.SkipTLSVerify}} {{.Storage.TLSPath}}' "$name" 2>/dev/null)" || return 0
+  skip="${tls%% *}"; dir="${tls#* }/docker"
+  case "$skip" in true|false) ;; *) return 0 ;; esac
+  if [ -f "$dir/ca.pem" ] || [ -f "$dir/cert.pem" ] || [ -f "$dir/key.pem" ]; then echo "DOCKER_CERT_PATH=$dir"; else dir=""; fi
+  if [ "$skip" = true ]; then echo "DOCKER_TLS=1"; elif [ -n "$dir" ]; then echo "DOCKER_TLS_VERIFY=1"; fi
+}
+
+docker_endpoint() { # <docker_env output>: the endpoint alone, empty when there is none
+  case "$1" in DOCKER_HOST=*) printf '%s\n' "$1" | head -n 1 | sed 's/^DOCKER_HOST=//' ;; esac
+}
+
+docker_apply() { # <docker_env output>: export the endpoint and exactly its TLS settings, none left from before
+  local line
+  unset DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_TLS
+  while IFS= read -r line; do [ -z "$line" ] || export "${line?}"; done <<EOF_ENV
+$1
+EOF_ENV
+}
+
+docker_lane_env() { # what a lane gets: docker_env when the recorded write check of its endpoint passed, else
+  # `no Docker engine here (<reason>)` and 3. It never judges the engine itself (decision
+  # lane-docker-uses-write-check): with no record, or an outdated one, it has the check made and waits.
+  local env_line end
+  end=$(( $(date +%s) + DOCKER_WAIT_S ))
+  while :; do
+    env_line="$(docker_env)" || { echo "$env_line"; return 3; }
+    if docker_fresh "$env_line"; then break; fi
+    if [ "$(date +%s)" -ge "$end" ]; then
+      echo "no Docker engine here (the write check did not finish in $DOCKER_WAIT_S s)"; return 3
+    fi
+    # Its own process: the check's lock and traps are per process. Returns after 1 s when another is running.
+    if ! "$SELF" docker-check --refresh </dev/null >/dev/null 2>&1; then
+      echo "no Docker engine here (the write check could not be recorded)"; return 3
+    fi
+  done
+  if [ "$(docker_state docker)" != 1 ]; then echo "no Docker engine here ($(docker_state docker_why))"; return 3; fi
+  echo "$env_line"
+}
+
+docker_group() { # run docker for a tcp/ssh endpoint in its own process group, SIGKILLed at 10 s (exit 124)
+  perl -e '
+    my $pid = fork(); defined $pid or exit 125;
+    if (!$pid) { setpgrp(0, 0); exec @ARGV; exit 127 }
+    local $SIG{ALRM} = sub { kill "KILL", -$pid; waitpid $pid, 0; exit 124 };
+    alarm 10; waitpid $pid, 0; alarm 0;
+    exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' -- "$@"
+}
+
+docker_api() { # <endpoint> <method> <path> [json]: one engine API call; prints the body, then the HTTP status
+  local sock="${1#unix://}" method="$2" path="$3"
+  if [ $# -gt 3 ]; then
+    curl -sS -m 10 --unix-socket "$sock" -X "$method" -H 'Content-Type: application/json' -d "$4" -w '\n%{http_code}' "http://localhost$path" 2>&1
+  else
+    curl -sS -m 10 --unix-socket "$sock" -X "$method" -w '\n%{http_code}' "http://localhost$path" 2>&1
+  fi
+}
+
+docker_volume() { # <docker_env output> <create|rm|ls> [name]: 0 done; 124 no answer in 10 s; else prints the engine's first line
+  local env_line="$1" ep op="$2" name="${3:-}" out rc=0 code
+  ep="$(docker_endpoint "$env_line")"
+  case "$ep" in
+    unix://*)
+      case "$op" in
+        create) out="$(docker_api "$ep" POST /volumes/create "{\"Name\":\"$name\"}")" || rc=$? ;;
+        rm) out="$(docker_api "$ep" DELETE "/volumes/$name")" || rc=$? ;;
+        ls) out="$(docker_api "$ep" GET /volumes)" || rc=$? ;;
+      esac
+      [ "$rc" != 28 ] || return 124
+      code="${out##*$'\n'}"; out="${out%$'\n'*}"
+      if [ "$rc" = 0 ]; then case "$code" in 2*) ;; *) rc=1 ;; esac; fi
+      if [ "$rc" = 0 ]; then
+        [ "$op" != ls ] || printf '%s\n' "$out" | grep -o 'fleet-probe-[A-Za-z0-9._-]*' | sort -u || true
+        return 0
+      fi
+      [ -n "$out" ] || out="curl exit $rc, HTTP $code" ;;
+    *)
+      case "$op" in
+        create) out="$(docker_apply "$env_line"; docker_group docker volume create "$name" 2>&1)" || rc=$? ;;
+        rm) out="$(docker_apply "$env_line"; docker_group docker volume rm "$name" 2>&1)" || rc=$? ;;
+        ls) out="$(docker_apply "$env_line"; docker_group docker volume ls -q 2>&1)" || rc=$? ;;
+      esac
+      [ "$rc" != 124 ] || return 124
+      if [ "$rc" = 0 ]; then
+        [ "$op" != ls ] || printf '%s\n' "$out" | grep '^fleet-probe-' || true
+        return 0
+      fi ;;
+  esac
+  printf '%s\n' "$out" | head -n 1 | cut -c1-200
+  return 1
+}
+
+docker_socket() { # the test from before the write check: is there a socket where an engine would listen?
+  if [ -S "$HOME/.orbstack/run/docker.sock" ] || [ -S /var/run/docker.sock ]; then echo 1; else echo 0; fi
+}
+
+docker_state() { printf '%s\n' "$DOCKER_RECORD" | sed -n "s/^$1=//p" | head -n 1; } # <key>: from the record docker_fresh read
+
+docker_fresh() { # <docker_env line>: true when docker-state is recent enough and about the same endpoint
+  local at ok age ep=""
+  # Read once: another check may replace the file between two reads.
+  DOCKER_RECORD="$(cat "$DOCKER_STATE" 2>/dev/null)" || return 1
+  ep="$(docker_endpoint "$1")"
+  [ "$(docker_state endpoint)" = "$ep" ] || return 1
+  at="$(docker_state epoch)"; ok="$(docker_state docker)"
+  case "$at" in ''|*[!0-9]*) return 1 ;; esac
+  age=$DOCKER_FAIL_S; [ "$ok" != 1 ] || age=$DOCKER_PASS_S
+  [ $(( $(date +%s) - at )) -lt "$age" ]
+}
+
+docker_refresh() { # make the write check and record it; one at a time
+  trap '' HUP
+  local lock="$FLEET_DIR/docker-check.lock" env_line ep="" host name old at out rc ok=0 why="" tmp
+  mkdir -p "$FLEET_DIR"
+  mutex_lock "$lock" 10 || return 0   # another refresh is running
+  trap 'rm -rf "${FLEET_DIR:?}/docker-check.lock"' EXIT
+  env_line="$(docker_env)" || true
+  if docker_fresh "$env_line"; then return 0; fi
+  ep="$(docker_endpoint "$env_line")"
+  if [ -z "$ep" ]; then why="${env_line#no Docker engine here (}"; why="${why%)}"; fi
+  if [ -n "$ep" ]; then
+    rc=0; out="$(docker_volume "$env_line" ls)" || rc=$?
+    # Volumes a killed refresh left behind (the name carries when it was made).
+    if [ "$rc" = 0 ]; then
+      for old in $out; do
+        case "$old" in fleet-probe-*-*-*) ;; *) continue ;; esac
+        at="${old%-*}"; at="${at##*-}"
+        case "$at" in ''|*[!0-9]*) continue ;; esac
+        [ $(( $(date +%s) - at )) -le 60 ] || docker_volume "$env_line" rm "$old" >/dev/null || true
+      done
+    fi
+    if [ "$rc" != 124 ]; then   # an engine that didn't answer the list won't answer the write either
+      host="$(hostname -s 2>/dev/null | tr -cd 'A-Za-z0-9._-')"
+      name="fleet-probe-${host:-worker}-$(date +%s)-$$"
+      rc=0; out="$(docker_volume "$env_line" create "$name")" || rc=$?
+      if [ "$rc" = 0 ]; then rc=0; out="$(docker_volume "$env_line" rm "$name")" || rc=$?; fi
+    fi
+    case "$rc" in
+      0) ok=1 ;;
+      124) why="engine did not answer in 10 s" ;;
+      *) why="engine refused a write: $out" ;;
+    esac
+  fi
+  tmp="$(mktemp "$FLEET_DIR/.docker-state.XXXXXX")"
+  printf 'epoch=%s\nendpoint=%s\ndocker=%s\ndocker_why=%s\n' "$(date +%s)" "$ep" "$ok" "$why" > "$tmp"
+  mv "$tmp" "$DOCKER_STATE"
+}
+
+cmd_docker_check() { # what the probe reads; never waits for the engine
+  if [ "${1:-}" = --refresh ]; then docker_refresh; return 0; fi
+  local env_line
+  env_line="$(docker_env)" || true
+  if ! docker_fresh "$env_line"; then
+    ( "$SELF" docker-check --refresh </dev/null >/dev/null 2>&1 & )
+  fi
+  if [ -f "$DOCKER_STATE" ]; then
+    cat "$DOCKER_STATE"
+  else
+    echo "docker=$(docker_socket)"
+    echo "docker_why=write check pending"
+  fi
 }
 
 slot_acquire() { # <id> <repo> <count>: take a slot and print its number; print nothing when none is free
@@ -283,8 +494,10 @@ cmd_run() { # runs inside tmux
   local id="$1" dir="$LANES/$1" wt cpus
   wt="$(get "$id" worktree)"
   put "$id" "state=running" "started=$(now)" "phase=command"
-  local stopped=0
-  trap 'stopped=1' INT TERM HUP
+  local stopped=0 gone=0
+  trap 'stopped=1' INT TERM
+  # A hangup alone is a lost session, not a stop: `lane stop` writes state=stopped before it ends the session.
+  trap 'gone=1' HUP
   FLEET_SLOT="$(get "$id" slot)"; FLEET_REPO="$(get "$id" repo)"
   # FLEET_LANE_DIR: where a command can leave files for the driver to fetch (`fleet test` puts junit there).
   export FLEET_LANE="$id" FLEET_WORKTREE="$wt" FLEET_SLOT FLEET_REPO FLEET_LANE_DIR="$dir"
@@ -311,13 +524,29 @@ cmd_run() { # runs inside tmux
       scope_env "$dir/payload/scoped"
     fi
   fi
+  if [ -z "$blocked" ]; then
+    # Libraries dial DOCKER_HOST or the default socket, never the CLI's context: hand them the context's
+    # endpoint. The shell files and the command can still set their own.
+    local docker_line
+    if docker_line="$(docker_lane_env)"; then docker_apply "$docker_line"; else echo "lane: $docker_line" | tee -a "$dir/log"; fi
+  fi
+  local block=""
+  unset FLEET_PORT_BASE FLEET_PORT_COUNT
+  if [ -z "$blocked" ]; then
+    block="$(port_acquire "$id")"
+    if [ -n "$block" ]; then
+      export FLEET_PORT_BASE=$((20000 + 100 * block)) FLEET_PORT_COUNT=100
+    else
+      echo "lane: every block of 100 ports from 20000 is taken; FLEET_PORT_BASE isn't set" | tee -a "$dir/log"
+    fi
+  fi
   if [ -z "$blocked" ] && [ -f "$wt/.fleet/lane-pre.sh" ]; then
     put "$id" "phase=pre"
     run_hook "$id" pre; rc=$?
     if [ "$rc" != 0 ]; then echo "lane: .fleet/lane-pre.sh exited $rc; the command didn't run" | tee -a "$dir/log"; fi
     put "$id" "phase=command"
   fi
-  if [ "$rc" = 0 ] && [ "$stopped" = 0 ]; then
+  if [ "$rc" = 0 ] && [ "$stopped" = 0 ] && [ "$gone" = 0 ]; then
     if [ -f "$dir/payload/secrets" ]; then
       # The job names secrets: check them (and fetch missing ones from the provider) inside the login shell.
       "$sh" -lc "exec \"$SELF\" _exec \"$id\" \"$sh\"" 2>&1 | tee -a "$dir/log"
@@ -337,10 +566,13 @@ cmd_run() { # runs inside tmux
     FLEET_RC="$rc" run_hook "$id" post; prc=$?
     if [ "$prc" != 0 ]; then echo "lane: .fleet/lane-post.sh exited $prc" | tee -ai "$dir/log"; fi
   fi
+  port_release "$id" "$block"
   set -e
   trap - INT TERM HUP
   if [ "$stopped" = 1 ] || [ "$(get "$id" state)" = "stopped" ]; then
     put "$id" "state=stopped" "rc=$rc" "ended=$(now)" "ended_at=$(stamp)" "phase=end"
+  elif [ "$gone" = 1 ]; then
+    put "$id" "phase=end"   # still `running` with no session: `lane status` reads it as dead
   elif [ "$rc" = "0" ]; then
     put "$id" "state=done" "rc=0" "ended=$(now)" "ended_at=$(stamp)" "phase=end"
   else
@@ -595,5 +827,7 @@ case "$sub" in
   count) cmd_count ;;
   repos) cmd_repos ;;
   features) echo "$FEATURES" ;;
-  *) sed -n '2,24p' "$0"; exit 2 ;;
+  docker-env) docker_lane_env ;;
+  docker-check) cmd_docker_check "$@" ;;
+  *) sed -n '2,36p' "$0"; exit 2 ;;
 esac

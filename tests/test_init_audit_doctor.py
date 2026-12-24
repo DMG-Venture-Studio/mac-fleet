@@ -116,15 +116,19 @@ def two_workers(tmp_path, monkeypatch):
     (config.HOSTS / "w1.json").unlink(missing_ok=True)
 
 
-def test_doctor_findings_and_logs(two_workers):
+def test_doctor_findings_and_logs(two_workers, tmp_path, monkeypatch):
+    (tmp_path / "fakebin").mkdir()  # doctor lists compose projects and asks docker's version
+    (tmp_path / "fakebin" / "docker").write_text("#!/bin/sh\n")
+    (tmp_path / "fakebin" / "docker").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'fakebin'}:{os.environ['PATH']}")
+    monkeypatch.setattr(probe, "PROBE_SCRIPT", probe.PROBE_SCRIPT.replace("echo docker=1", "echo docker=0"))
     cfg = config.load()
     report = doctor.run(cfg, engines_check=False)
     found = {(f["check"], f["host"]) for f in report["findings"]}
     assert ("reachable", "w2") in found
     assert ("lane runner", "w1") in found  # hash differs from worker/lane
     assert ("manual step", "w1") in found
-    if not Path("/var/run/docker.sock").exists():  # CI runners have Docker running; then there's nothing to flag
-        assert ("docker", "w1") in found
+    assert ("docker", "w1") in found
     assert ("provisioned", "w2") in found
     sev = [f["severity"] for f in report["findings"]]
     assert sev == sorted(sev, key=lambda s: doctor.SEVERITY[s])
