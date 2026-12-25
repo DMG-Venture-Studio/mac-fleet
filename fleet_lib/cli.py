@@ -323,7 +323,7 @@ def _decide(cfg: config.Config, job: dict, fresh: bool, reserve: str | None = No
     needs = _job_needs(job)
     views, ts = _views(cfg, fresh, needs.secrets, fast)
     with lanes.lock():
-        d = place(needs, views, lanes.pending_by_host(ts), cfg.local_below_min, lanes.cpus_by_host())
+        d = place(needs, views, lanes.pending_by_host(ts, views), cfg.local_below_min, lanes.cpus_by_host())
         if reserve and d.host not in (None, "local"):
             lanes.reserve(job, d.host, d.reason, reserve)
     _log_placement(needs, job, d)

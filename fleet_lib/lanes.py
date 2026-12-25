@@ -320,11 +320,33 @@ def all_leases() -> list[dict]:
     return sorted(out, key=lambda x: x["created_ts"])
 
 
-def pending_by_host(since_ts: float) -> dict[str, int]:
-    """Lanes started (or reserved) after the last probe, which that probe couldn't have counted."""
+def answered_at(view: dict | None, since_ts: float) -> float:
+    """When the worker had answered the probe that made `view`; `since_ts`, the whole probe's end, if it doesn't say."""
+    asked = (view or {}).get("driver_ts")
+    return since_ts if asked is None else asked + (view.get("rtt_s") or 0)
+
+
+def uncounted(lease: dict, view: dict | None, since_ts: float) -> bool:
+    """Whether the probe that made `view` of the lease's worker missed this active lane: the worker did not list
+    its folder, or the lane began after the worker had answered (its id may be an earlier lane's).
+
+    Judged per worker, by what it listed: one worker answers seconds before the slowest does, and a hand-off can
+    take minutes. With no listing, by time: when the worker was asked, else `since_ts`, the whole probe's end."""
+    view = view or {}
+    created, asked = lease.get("created_ts") or 0, view.get("driver_ts")
+    if asked is None:
+        return created > since_ts
+    if not view.get("lane_ids_ok") or "lane_ids" not in view:
+        return created > asked
+    return lease["id"] not in view["lane_ids"] or created > answered_at(view, since_ts)
+
+
+def pending_by_host(since_ts: float, views: list[dict] | None = None) -> dict[str, int]:
+    """Lanes started (or reserved) that the probe behind `views` didn't count."""
+    by_name = {v.get("name"): v for v in views or []}
     out: dict[str, int] = {}
     for lease in all_leases():
-        if lease["state"] in ACTIVE and lease["created_ts"] > since_ts:
+        if lease["state"] in ACTIVE and uncounted(lease, by_name.get(lease["host"]), since_ts):
             out[lease["host"]] = out.get(lease["host"], 0) + 1
     return out
 

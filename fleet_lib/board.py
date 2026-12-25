@@ -26,7 +26,7 @@ def snapshot(cfg: config.Config, fresh: bool = False, with_insights: bool = True
     props = queue.all_proposals(queue.OPEN)
 
     # Lanes started since the probe aren't in it yet; count them the way placement does.
-    pending = lanes.pending_by_host(probe.cached_ts() or 0)
+    pending = lanes.pending_by_host(probe.cached_ts() or 0, views)
     workers = []
     for v in views:
         capacity, running = v.get("lanes_capacity", 0), v.get("lanes_running", 0) + pending.get(v["name"], 0)
