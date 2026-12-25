@@ -229,6 +229,7 @@ def _stop_handed_off(cfg, handle: str, job: dict, host: str, keep: bool, never_s
     if not lease or lease["state"] == "reserved" or lease["state"] not in lanes.ACTIVE:
         lanes.release(handle)
         never_started()
+        lanes.end_start(host, handle)  # the worker said it has no lane, but the start may still be on its way
         return
     lease["exec"] = job["exec"]
     lanes.save(lease)

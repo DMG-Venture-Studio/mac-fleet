@@ -536,8 +536,10 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
     lane_id = lane_id or job.get("id") or new_id()
     if not re.fullmatch(r"[A-Za-z0-9._-]+", lane_id):
         raise LaneError(f"bad lane id {lane_id!r}")
+    asked_ts = time.time()
     if _path(lane_id).exists():
         mine = get(lane_id)
+        asked_ts = mine.get("created_ts") or asked_ts  # a stop may have come since the reservation
         if not (mine.get("state") == "reserved" and mine.get("pid") == os.getpid()):
             raise LaneError(f"lane {lane_id} already exists")
     repo, name = repo_info(job.get("repo"))
@@ -574,19 +576,38 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
                                started=False) from e
     started_ts = time.time()
     try:
-        _check(remote.run(host, [config.LANE_BIN, "start", lane_id, name, base_ref, branch],
-                          stdin=payload), f"{host}: start lane")
-        start_error = None
-    except (LaneError, subprocess.TimeoutExpired, OSError) as e:
-        start_error = str(e) if not isinstance(e, subprocess.TimeoutExpired) else f"{host}: start lane: no answer"
-    if start_error and not _not_started(host, lane_id):
-        # The start may have reached the worker. Track it as a lane (reconcile finds it or marks it lost)
-        # and never run the command anywhere else.
-        _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirty, started_ts)
-        raise HandoffError(f"{start_error}; lane {lane_id} may have started on {host}", started=None)
-    if start_error:
-        raise HandoffError(start_error, started=False)
-    return _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirty, started_ts, emit=True)
+        try:
+            _check(remote.run(host, [config.LANE_BIN, "start", lane_id, name, base_ref, branch, _micros(asked_ts)],
+                              stdin=payload), f"{host}: start lane")
+            start_error = None
+        except (LaneError, subprocess.TimeoutExpired, OSError) as e:
+            start_error = str(e) if not isinstance(e, subprocess.TimeoutExpired) else f"{host}: start lane: no answer"
+        if start_error and not _not_started(host, lane_id):
+            # The start may have reached the worker. Track it as a lane (reconcile finds it or marks it lost)
+            # and never run the command anywhere else.
+            _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirty, started_ts)
+            raise HandoffError(f"{start_error}; lane {lane_id} may have started on {host}", started=None)
+        if start_error:
+            raise HandoffError(start_error, started=False)
+        return _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirty, started_ts, emit=True)
+    except KeyboardInterrupt:
+        end_start(host, lane_id)
+        raise
+
+
+def _micros(ts: float) -> str:
+    """A time for the lane runner to compare; bash has only whole numbers."""
+    return str(int(ts * 1e6))
+
+
+def end_start(host: str, lane_id: str) -> None:
+    """End a start this Mac has no lease for: the call may be gone from here and still at work on the worker, so
+    whatever is there is stopped and removed, and a start that has not got to its folder yet is refused."""
+    for argv in (["stop", lane_id, _micros(time.time())], ["clean", lane_id]):
+        try:
+            remote.run(host, [config.LANE_BIN, *argv], timeout=15)
+        except (subprocess.TimeoutExpired, OSError):
+            return
 
 
 def _not_started(host: str, lane_id: str) -> bool:
@@ -978,7 +999,7 @@ def collect(cfg: config.Config, lane_id: str, clean: bool = False) -> dict:
 def stop(cfg: config.Config, lane_id: str) -> dict:
     lease = get(lane_id)
     # Up to ~2 min: the runner waits for the repo's .fleet/lane-post.sh teardown before giving up on it.
-    res = remote.run(lease["host"], [config.LANE_BIN, "stop", lane_id], timeout=150)
+    res = remote.run(lease["host"], [config.LANE_BIN, "stop", lane_id, _micros(time.time())], timeout=150)
     reconcile(cfg)
     # A waiter can see the lane end, and clean it, before the runner's stop has returned: that lane is stopped.
     if res.returncode != 0 and get(lane_id)["state"] in ACTIVE | {"lost"}:

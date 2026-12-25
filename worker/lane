@@ -6,9 +6,10 @@
 #   lane prepare <repo>                      create ~/.fleet/repos/<repo>.git if missing
 #   lane heads <repo>                        commit ids the repo already has (for a smaller bundle)
 #   lane receive <repo>                      git bundle on stdin -> fetched into the repo (no hooks run)
-#   lane start <id> <repo> <base-ref> <branch>   payload tar.gz on stdin (cmd.sh, optional BRIEF.md, lane.conf, files/)
+#   lane start <id> <repo> <base-ref> <branch> [asked]   payload tar.gz on stdin (cmd.sh, optional BRIEF.md, lane.conf, files/)
 #   lane status [id]                         TSV: id state rc started ended branch slot ended_at
-#   lane stop <id>
+#   lane stop <id> [asked]                   also refuses a `lane start` asked for before it that has yet to arrive
+#                                            (asked: when, in microseconds by the driver's clock)
 #   lane log <id> [lines]
 #   lane attach <id>                         live tmux session, or the log if it has finished
 #   lane clean <id>                          release the slot (or remove the worktree) and the lane dir (branch stays)
@@ -43,6 +44,7 @@ LANES="$FLEET_DIR/lanes"
 REPOS="$FLEET_DIR/repos"
 WORK="$FLEET_DIR/work"
 SLOTS="$FLEET_DIR/slots"
+STOPPED="$FLEET_DIR/stopped"   # stops that came before the lane had a folder, one file per id
 SELF="$FLEET_DIR/bin/lane"
 FEATURES="scoped-secrets payload-files docker-check"
 DOCKER_STATE="$FLEET_DIR/docker-state"
@@ -114,6 +116,15 @@ lane_active() { # still holds its slot and ports: its session is alive, or it is
   created="$(get "$1" created_epoch)"
   case "$created" in ''|*[!0-9]*) return 1 ;; esac
   [ $(( $(date +%s) - created )) -lt 600 ]
+}
+
+stopped_early() { # <id> [asked]: a stop came before its folder; believed for an hour, far longer than a start takes to arrive
+  local at
+  [ -n "$(find "$STOPPED/$1" -mmin -60 2>/dev/null)" ] || return 1
+  # Both times are the driver's, so a job given this id again after the stop is not refused.
+  at="$(cut -d' ' -f3 "$STOPPED/$1" 2>/dev/null)"
+  case "${2:-x}${at:-x}" in *[!0-9]*) return 0 ;; esac   # one of them named no time: refused
+  [ "$at" -ge "$2" ]
 }
 
 mutex_lock() { # <dir> [tries]: mkdir lock; taken over when its holder has died. Gives up after ~30 s (0.1 s a try).
@@ -463,12 +474,14 @@ cmd_receive() { # the hand-off: a bundle, not a push, so the sending repo's push
 }
 
 cmd_start() {
-  local id="$1" repo="$2" base="$3" branch="$4"
+  local id="$1" repo="$2" base="$3" branch="$4" asked="${5:-}"
   valid_id "$id"; valid_id "$repo"
   local dir="$LANES/$id" wt="$WORK/$id" bare="$REPOS/$repo.git"
   [ -d "$bare" ] || die "repo $repo not prepared"
   [ ! -e "$dir" ] || die "lane $id already exists"
   mkdir -p "$dir/payload" "$WORK"
+  # The folder first, then this look; `lane stop` leaves its mark first, then looks for the folder. One sees the other.
+  if stopped_early "$id" "$asked"; then rm -rf "${dir:?}"; die "lane $id was stopped before it started"; fi
   tar -xzf - -C "$dir/payload"
   [ -f "$dir/payload/cmd.sh" ] || die "payload has no cmd.sh"
   # starting before a slot is taken, so no other lane takes this one's slot as left over
@@ -673,17 +686,38 @@ row() {
     "$(get "$id" branch)" "$(get "$id" slot)" "$(get "$id" ended_at)"
 }
 
+early_row() { # <id>: the row of a lane stopped before it had a folder; nothing when there was no such stop
+  local ended
+  stopped_early "$1" || return 0
+  ended="$(cat "$STOPPED/$1" 2>/dev/null)" || return 0
+  # shellcheck disable=SC2086  # its words: ended, ended_at, when the driver asked
+  set -- "$1" $ended
+  printf '%s\tstopped\t\t\t%s\t\t\t%s\n' "$1" "${2:-}" "${3:-}"
+}
+
 cmd_status() {
-  [ -d "$LANES" ] || return 0
-  if [ $# -gt 0 ]; then valid_id "$1"; [ -d "$LANES/$1" ] && row "$1"; return 0; fi
+  if [ $# -gt 0 ]; then
+    valid_id "$1"
+    if [ -d "$LANES/$1" ]; then row "$1"; else early_row "$1"; fi
+    return 0
+  fi
   local d
-  for d in "$LANES"/*/; do [ -d "$d" ] && row "$(basename "$d")"; done
+  for d in "$LANES"/*/; do [ ! -d "$d" ] || row "$(basename "$d")"; done
+  for d in "$STOPPED"/*; do
+    d="$(basename "$d")"
+    [ -d "$LANES/$d" ] || early_row "$d"
+  done
 }
 
 cmd_stop() {
   local id="$1"; valid_id "$id"
+  # No folder yet, perhaps: `lane start` may still be on its way, and must not run the job after this.
+  mkdir -p "$STOPPED"
+  find "$STOPPED" -type f -mmin +60 -delete 2>/dev/null || true
+  echo "$(now) $(stamp) ${2:-}" > "$STOPPED/$id"
+  if [ ! -d "$LANES/$id" ]; then echo "stopped $id"; return 0; fi
   # A file of its own, first: `lane start` may be rewriting the status, and must not run the job after this.
-  [ ! -d "$LANES/$id" ] || : > "$LANES/$id/stop"
+  : > "$LANES/$id/stop"
   put "$id" "state=stopped"
   if session_alive "$id"; then
     tmux send-keys -t "=$(session "$id"):" C-c || true   # the session may end by itself just now
@@ -696,6 +730,7 @@ cmd_stop() {
   fi
   # State again: a runner still starting up may have written `running` over the first one before it died.
   put "$id" "state=stopped" "ended=$(now)" "ended_at=$(stamp)"
+  rm -f "${STOPPED:?}/${id:?}"   # the folder holds the mark now
   echo "stopped $id"
 }
 
@@ -858,5 +893,5 @@ case "$sub" in
   features) echo "$FEATURES" ;;
   docker-env) docker_lane_env ;;
   docker-check) cmd_docker_check "$@" ;;
-  *) sed -n '2,36p' "$0"; exit 2 ;;
+  *) sed -n '2,37p' "$0"; exit 2 ;;
 esac
