@@ -143,7 +143,7 @@ def lane_figure(views: list[dict], ts: float | None) -> dict:
     from . import fairshare, lanes
     from .place import Needs
     with lanes.lock():
-        pending = lanes.pending_by_host(ts or 0)
+        pending = lanes.pending_by_host(ts or 0, views)
         recs = fairshare.records()
         counted = {r["run"] for r in recs if r.get("state") in fairshare.COUNTED}
         held, holding = fairshare.held_by_run(counted)
@@ -212,11 +212,9 @@ def summary(cwd: str | None = None, now: float | None = None) -> dict:
     age = (now - ts) if ts else None
     out["probe"].update(ts=ts, age_s=round(age) if age is not None else None)
     views = {v.get("name"): v for v in data.get("hosts") or [] if isinstance(v, dict)}
+    from . import lanes
     leases = _leases()
-    pending: dict[str, int] = {}
-    for lease in leases:
-        if lease.get("state") in ACTIVE and ts and (lease.get("created_ts") or 0) > ts:
-            pending[lease.get("host")] = pending.get(lease.get("host"), 0) + 1
+    pending = lanes.pending_by_host(ts, list(views.values())) if ts else {}  # as placement counts them
     history = _last_seen([n for n in names if not (views.get(n) or {}).get("reachable")])
 
     workers = []

@@ -973,12 +973,17 @@ class Run:
                       "start as its lanes free up")
         return got
 
-    def _pending(self, ts: float) -> dict[str, int]:
-        """Lanes placement counts beyond the probe taken at `ts`: those started since, less this run's own lanes
-        that the probe saw running and that have ended since, so a lane this run frees is free to it at once."""
-        pending = lanes.pending_by_host(ts)
+    def _pending(self, views: list[dict], ts: float) -> dict[str, int]:
+        """Lanes placement counts beyond the probe that made `views`: those it missed, less this run's own lanes
+        that it saw running and that have ended since, so a lane this run frees is free to it at once."""
+        pending = lanes.pending_by_host(ts, views)
+        by_name = {v.get("name"): v for v in views}
         for s in self.shards:
-            if s.ended_ts is not None and s.placed_ts <= ts < s.ended_ts and s.host and s.host != "local":
+            if s.ended_ts is None or not s.host or s.host == "local":
+                continue
+            view = by_name.get(s.host)
+            seen = not lanes.uncounted({"id": s.lane, "created_ts": s.placed_ts}, view, ts)
+            if seen and lanes.answered_at(view, ts) < s.ended_ts:
                 pending[s.host] = pending.get(s.host, 0) - 1
         return pending
 
@@ -1003,7 +1008,7 @@ class Run:
         placed: list[Shard] = []
         d = None
         with lanes.lock():
-            share = fairshare.share_now(self.id, views, cli._job_needs(jobs[widest.index]), ts, self._pending(ts))
+            share = fairshare.share_now(self.id, views, cli._job_needs(jobs[widest.index]), ts, self._pending(views, ts))
             if first:
                 self.share_shards = share
                 target = min(len(pieces), share)
@@ -1012,7 +1017,7 @@ class Run:
             for s in pieces[:max(0, target)]:
                 lid = f"{lanes.new_id()}-{'serial' if s.serial else s.index + 1}"
                 needs = cli._job_needs(jobs[s.index])
-                d = place_job(needs, views, self._pending(ts), self.cfg.local_below_min, lanes.cpus_by_host())
+                d = place_job(needs, views, self._pending(views, ts), self.cfg.local_below_min, lanes.cpus_by_host())
                 cli._log_placement(needs, jobs[s.index], d)
                 if d.host in (None, "local"):
                     break
@@ -1103,8 +1108,9 @@ class Run:
 
         # First lane per worker carries the hand-off (in parallel across workers); the rest just start.
         firsts = [v[0] for h, v in by_host.items() if h not in self.base_refs]
-        remote.parallel(go, firsts)
-        remote.parallel(go, [s for v in by_host.values() for s in v if s not in firsts])
+        with lanes.hold_interrupts():  # each start finishes, and dispatch ends the job of one that was interrupted
+            remote.parallel(go, firsts)
+            remote.parallel(go, [s for v in by_host.values() for s in v if s not in firsts])
         lanes.ensure_watcher()
         local = [s for s in shards if s.host == "local" and s.state == "reserved"]
         if self.remote_only:
@@ -1531,11 +1537,8 @@ def _run(run: Run, args: argparse.Namespace) -> int:
                       wait.DISPATCH_ERROR, "dispatch_error", str(e))
     except KeyboardInterrupt:
         note("interrupted; stopping the shards")
-        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
+        with lanes.hold_interrupts(drop=True):
             run.stop_all()
-        finally:
-            signal.signal(signal.SIGINT, old)
         for s in run.shards:
             if s.lane and s.state == "reserved":
                 lanes.release(s.lane)

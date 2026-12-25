@@ -93,7 +93,7 @@ def drain(cfg: config.Config, dry: bool = False, limit: int | None = None, views
             queue.note(p, f"bad needs: {e}")
             continue
         needs.repo = needs.repo or p["repo_name"]
-        pending = lanes.pending_by_host(probe_ts)
+        pending = lanes.pending_by_host(probe_ts, views)
         for h, n in extra_pending.items():
             pending[h] = pending.get(h, 0) + n
         cpu_used = lanes.cpus_by_host()

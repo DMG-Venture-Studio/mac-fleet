@@ -12,7 +12,7 @@ case "$tmp" in "$here" | "$here"/* | / | "$HOME") echo "FAIL: temp folder $tmp i
 pids=""
 runner="uv run --no-project --with pytest --with pytest-xdist pytest"
 cleanup() {
-  trap '' EXIT INT TERM
+  trap '' HUP INT QUIT TERM # a second signal must not cut the cleanup short
   for p in $pids; do kill -TERM "$p" 2>/dev/null; done
   for p in $pids; do wait "$p" 2>/dev/null; done
   # Any lane of a throwaway checkout that is still going (a killed run cannot be trusted to have stopped it).
@@ -24,18 +24,47 @@ for l in json.load(sys.stdin):
   rm -rf "$tmp"
 }
 trap cleanup EXIT
-trap 'exit 1' INT TERM
+# The shell runs a trap between commands, so a signal that lands between a start and the note of its pid only
+# leaves a note, and the script ends once the cleanup knows the pid.
+starting=""
+interrupted=""
+trap 'interrupted=1; [ -n "$starting" ] || exit 130' HUP INT QUIT TERM
+started() { # after a start that is recorded: act on a signal that came meanwhile
+  starting=""
+  [ -z "$interrupted" ] || exit 130
+}
 fail() { echo "FAIL: $*" >&2; exit 1; }
 py() { python3 -I -c "$@"; }
+# A background run goes in a session of its own, where a signal to this process group does not reach it: the
+# cleanup stops it. Started as a plain command, so $! is the run's own pid.
+SETSID='import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])'
+run_bg() { # checkout, output file, stderr file, fleet test arguments...
+  dir=$1 out=$2 err=$3
+  shift 3
+  starting=1
+  cd "$dir" || fail "no checkout $dir"
+  python3 -I -c "$SETSID" "$here/fleet" test "$@" >"$out" 2>"$err" &
+  bg=$!
+  pids="$pids $bg"
+  cd "$here" || exit 1
+  started
+}
 
 cpus=2
-free=$("$here/fleet" status --json | py '
-import json, sys
-w = json.load(sys.stdin)["workers"]
-print(sum(max(0, x["cpu_threads"] - x["lanes_running"]) for x in w if x["online"]))')
+# What a new caller may take, in one-thread lanes: each run below asks for this many 2-thread shards, so the two
+# always want at least all the room, and a run that ignores its share leaves the other waiting.
+room() {
+  "$here/fleet" probe >/dev/null 2>&1
+  k=$("$here/fleet" status --json | py 'import json, sys; print(json.load(sys.stdin)["lanes_for_new_caller"]["free"])')
+  [ "$k" -ge 8 ]
+}
+wait_room() {
+  give_up=$(($(date +%s) + 1800))
+  until room; do [ "$(date +%s)" -lt "$give_up" ] || fail "a new caller could never take 8 lanes in 30 minutes"; sleep 10; done
+  [ "$k" -le 14 ] || k=14
+}
 total=$("$here/fleet" status --json | py 'import json, sys; print(json.load(sys.stdin)["totals"]["cpu_threads"])')
-[ "$free" -ge 4 ] || fail "the fleet has only $free free threads; the proof needs 4"
-k=$((free / cpus)); [ "$k" -le 14 ] || k=14
+wait_room
 
 # A throwaway repository of sleep tests; each run below is a clone of it.
 mkdir -p "$tmp/base/tests"
@@ -46,23 +75,39 @@ printf '[pytest]\naddopts = -p no:cacheprovider\n' >"$tmp/base/pytest.ini"
 py 'import sys
 k = int(sys.argv[1])
 open(sys.argv[2] + "/tests/test_sleep.py", "w").write(
-    "import time, pytest\n\n@pytest.mark.parametrize(\"n\", range(%d))\ndef test_s(n):\n    time.sleep(5)\n" % (4 * k))
+    "import time, pytest\n\n@pytest.mark.parametrize(\"n\", range(%d))\ndef test_s(n):\n    time.sleep(20)\n" % (4 * k))
 open(sys.argv[2] + "/tests/test_hold.py", "w").write(
-    "import time, pytest\n\n@pytest.mark.parametrize(\"n\", range(60))\ndef test_h(n):\n    time.sleep(45)\n")
+    "import time, pytest\n\n@pytest.mark.parametrize(\"n\", range(60))\ndef test_h(n):\n    time.sleep(600)\n")
 open(sys.argv[2] + "/tests/test_quick.py", "w").write(
-    "import pytest\n\n@pytest.mark.parametrize(\"n\", range(8))\ndef test_q(n):\n    pass\n")' "$k" "$tmp/base"
+    "import pytest\n\n@pytest.mark.parametrize(\"n\", range(8))\ndef test_q(n):\n    pass\n")' 14 "$tmp/base"
 git -C "$tmp/base" add -A
 git -C "$tmp/base" commit -qm proof
 for c in A B C; do git clone -q "$tmp/base" "$tmp/$c"; done
 
-# (1) Two runs started in the same second, together wanting twice the free threads.
-for c in A B; do
-  (cd "$tmp/$c" && exec "$here/fleet" test -q --json --shards "$k" --cpus "$cpus" --runner "$runner" -- tests/test_sleep.py \
-     >"$tmp/$c.json" 2>"$tmp/$c.err") &
-  pids="$pids $!"
+# (1) Two runs started in the same second, together wanting twice the room. A try in which either waits before
+# its first shard starts does not count: other sessions took the room, or one run took it all.
+try=0
+while :; do
+  try=$((try + 1))
+  [ "$try" -le 5 ] ||
+    fail "(1) a run waited for a lane before its first shard on all 5 tries: other sessions took the room, or one run took it all"
+  wait_room
+  pids=""
+  # Bounded: two runs each holding out for room the other wants must fail here, not wait forever.
+  run_bg "$tmp/A" "$tmp/A.json" "$tmp/A.err" --json --wait-max 10m --shards "$k" --cpus "$cpus" --runner "$runner" -- tests/test_sleep.py
+  run_bg "$tmp/B" "$tmp/B.json" "$tmp/B.err" --json --wait-max 10m --shards "$k" --cpus "$cpus" --runner "$runner" -- tests/test_sleep.py
+  failed=""
+  for p in $pids; do wait "$p" || failed=$?; done
+  pids=""
+  waited=""
+  for c in A B; do
+    # The first of "waiting" and "shard(s) on" is a waiting line: it waited before anything of it started.
+    case "$(grep -Eo 'waiting for a lane|shard\(s\) on' "$tmp/$c.err" | head -n 1)" in waiting*) waited=1 ;; esac
+  done
+  [ -n "$waited" ] && continue
+  [ -z "$failed" ] || fail "(1) a run exited $failed: $(tail -3 "$tmp/A.err" "$tmp/B.err")"
+  break
 done
-for p in $pids; do wait "$p" || fail "(1) a run exited $?: $(tail -3 "$tmp/A.err" "$tmp/B.err")"; done
-pids=""
 "$here/fleet" lanes --all --json >"$tmp/lanes.json" || fail "(1) fleet lanes failed"
 py '
 import calendar, json, sys, time
@@ -116,24 +161,37 @@ free_now() { "$here/fleet" status --json | py '
 import json, sys
 w = json.load(sys.stdin)["workers"]
 print(sum(max(0, x["cpu_threads"] - x["lanes_running"]) for x in w if x["online"]))'; }
-(cd "$tmp/A" && exec "$here/fleet" test -q --shards "$k" --cpus "$cpus" --runner "$runner" -- tests/test_hold.py >/dev/null 2>&1) &
-pids="$pids $!"
+# The holding run's tests take 600 s each, so it lasts 20 minutes or more at any share.
+hold() { run_bg "$tmp/A" "$tmp/hold.out" "$tmp/hold.err" --shards "$k" --cpus "$cpus" --runner "$runner" -- tests/test_hold.py; holder=$bg; }
+filler=""
+hold
 attempt=0
 ok=""
-while [ "$attempt" -lt 3 ]; do
+while [ "$attempt" -lt 6 ]; do
   attempt=$((attempt + 1))
-  t=0
-  until [ "$(running_of "$tmp/A")" -ge 1 ]; do t=$((t + 1)); [ "$t" -le 60 ] || fail "(3) the holding run never had a shard running"; sleep 2; done
-  if ! saturated; then
+  kill -0 "$holder" 2>/dev/null || hold
+  give_up=$(($(date +%s) + 600))
+  until [ "$(running_of "$tmp/A")" -ge 1 ]; do
+    [ "$(date +%s)" -lt "$give_up" ] || fail "(3) the holding run had no shard running after 10 minutes: $(tail -3 "$tmp/hold.err")"
+    kill -0 "$holder" 2>/dev/null || hold
+    sleep 5
+  done
+  if ! saturated && ! { [ -n "$filler" ] && kill -0 "$filler" 2>/dev/null; }; then
     n=$(free_now)
     [ "$n" -ge 1 ] || n=1
-    (cd "$tmp/B" && exec "$here/fleet" test -q --shards "$n" --cpus 1 --runner "$runner" -- tests/test_hold.py >/dev/null 2>&1) &
-    pids="$pids $!"
+    run_bg "$tmp/B" "$tmp/fill.out" "$tmp/fill.err" --shards "$n" --cpus 1 --runner "$runner" -- tests/test_hold.py
+    filler=$bg
     sleep 20
   fi
   (cd "$tmp/C" && "$here/fleet" test -q --json --wait-max 0 --shards 2 --cpus 2 --runner "$runner" -- tests/test_quick.py \
-     >"$tmp/zero.json" 2>"$tmp/zero.err")
-  rc=$?
+     >"$tmp/zero.json" 2>"$tmp/zero.err") && rc=0 || rc=$?
+  grep -q 'running here\|runs here\|run here:' "$tmp/zero.err" "$tmp/hold.err" ${filler:+"$tmp/fill.err"} && fail "(3) a run went here"
+  [ "$rc" = 0 ] || [ "$rc" = 120 ] || fail "(3) --wait-max 0 exited $rc: $(tail -3 "$tmp/zero.err")"
+  py 'import json, sys
+r = json.load(open(sys.argv[1]))
+shards = r.get("shards") or []
+assert all(s["host"] != "local" for s in shards), r
+assert sys.argv[2] == "120" or shards, r' "$tmp/zero.json" "$rc" || fail "(3) a shard on this Mac, or exit 0 with none on a worker"
   if [ "$rc" = 120 ]; then ok=yes; break; fi
 done
 [ -n "$ok" ] || fail "(3) fleet not saturated: --wait-max 0 found room on $attempt tries"

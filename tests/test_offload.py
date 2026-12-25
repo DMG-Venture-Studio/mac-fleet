@@ -134,6 +134,7 @@ def worker(tmp_path, monkeypatch):
     monkeypatch.setenv("FLEET_NOTIFY", "0")
     for d in (config.LANES, config.HOSTS):
         shutil.rmtree(d, ignore_errors=True)
+    config.EVENTS.unlink(missing_ok=True)  # earlier tests reuse these lane ids, and their events would be read as ours
     bin_dir = hosts / "w1" / ".fleet" / "bin"
     bin_dir.mkdir(parents=True)
     shutil.copy(ROOT / "worker" / "lane", bin_dir / "lane")

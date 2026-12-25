@@ -135,7 +135,7 @@ def share_now(me: str, views: list[dict], needs: Needs, since_ts: float, pending
     recs = records()
     counted = {r["run"] for r in recs if r.get("state") in COUNTED} | {me}
     held, holding = held_by_run(counted)
-    pending = lanes.pending_by_host(since_ts) if pending is None else pending
+    pending = lanes.pending_by_host(since_ts, views) if pending is None else pending
     pool = pool_slots(views, needs, pending, lanes.cpus_by_host(), held)
     return share_shards(recs, me, pool, holding)
 

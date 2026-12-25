@@ -1,7 +1,9 @@
 """`fleet exec --detach` and `fleet wait`: handles, the local run on a snapshot, every wait rule."""
 
+import fcntl
 import itertools
 import json
+import os
 import shutil
 import signal
 import subprocess
@@ -9,10 +11,11 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from fleet_lib import cli, config, detach, lanes, logs, remote
+from fleet_lib import cli, config, detach, exec_, lanes, logs, remote
 import reap
 from test_exec import git
 from test_offload import needs_tmux, worker  # noqa: F401  (fixture)
@@ -382,6 +385,125 @@ def test_fleet_stop_ends_a_local_job_and_its_children_with_143(nowhere, capsys):
     time.sleep(0.3)
     with pytest.raises(OSError):
         os.kill(child, signal.SIGKILL if False else 0)
+
+
+# ---------- a stop during the hand-off ----------
+
+def _place_in_process(monkeypatch, handle, command, host):
+    """Run a waiting job's placer in this process, so a test can raise a stop at one exact step of the hand-off."""
+    job = exec_.build_job(command)
+    sha, _ = exec_.snapshot(job["repo"], "test")
+    job["ref"], job["exec"] = sha, {"command": job["exec_command"], "snapshot": sha}
+    with monkeypatch.context() as m:  # no placer process of its own; the pid is one nothing has
+        m.setattr(detach, "subprocess", SimpleNamespace(run=subprocess.run, DEVNULL=subprocess.DEVNULL,
+                                                        Popen=lambda *a, **k: SimpleNamespace(pid=99_999_999)))
+        detach.start_waiting(handle, job, False, 30, False, 0.1)
+    monkeypatch.setattr(cli, "_decide", lambda *a, **k: SimpleNamespace(host=host, reason="test", rejected_kinds={}))
+    d = config.STATE / "detached" / handle
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    try:
+        with open(d / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            detach.placer(str(d), lock.fileno())
+    finally:
+        for s in handlers:
+            signal.signal(s, signal.SIG_IGN)  # drops one still pending, before it can end pytest
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        for s, h in handlers.items():
+            signal.signal(s, h)
+
+
+def _stop_self():
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _no_session(handle):
+    return subprocess.run(["tmux", "has-session", "-t", f"lane-{handle}"], capture_output=True).returncode != 0
+
+
+@needs_tmux
+def test_a_stop_between_the_workers_start_and_the_saved_lease_stops_the_lane(worker, monkeypatch, capsys):
+    monkeypatch.chdir(worker)
+    saved = lanes._save_started
+    monkeypatch.setattr(lanes, "_save_started", lambda *a, **k: (_stop_self(), saved(*a, **k))[1])
+    _place_in_process(monkeypatch, "hs1", ["sleep", "60"], "w1")
+    rc, _, err = _wait("hs1", capsys=capsys)
+    assert rc == 121 and "FLEET-ERROR 121 stopped" in err
+    assert lanes.get("hs1")["outcome"] == "stopped" and _no_session("hs1")
+
+
+@needs_tmux
+@pytest.mark.parametrize("reached", [True, False], ids=["it had reached the worker", "it never arrived"])
+def test_a_stop_during_a_start_that_then_times_out_leaves_no_lane(worker, monkeypatch, capsys, reached):
+    monkeypatch.chdir(worker)
+    run = remote.run
+
+    def timing_out_start(host, argv, *a, **k):
+        if argv[1:2] != ["start"]:
+            return run(host, argv, *a, **k)
+        if reached:
+            run(host, argv, *a, **k)
+        _stop_self()
+        raise subprocess.TimeoutExpired(argv, 30)
+
+    monkeypatch.setattr(remote, "run", timing_out_start)
+    handle = f"ht{int(reached)}"
+    _place_in_process(monkeypatch, handle, ["sleep", "60"], "w1")
+    rc, _, err = _wait(handle, capsys=capsys)
+    assert rc == 121 and "FLEET-ERROR 121 stopped" in err
+    assert not [x for x in lanes.all_leases() if x["id"] == handle and x["state"] in lanes.ACTIVE]
+    assert _no_session(handle)
+
+
+@needs_tmux
+def test_a_stop_during_the_hand_off_to_a_silent_worker_leaves_a_handle_a_second_stop_works_on(worker, monkeypatch, capsys):
+    monkeypatch.chdir(worker)
+    saved, stop = lanes._save_started, lanes.stop
+    monkeypatch.setattr(lanes, "_save_started", lambda *a, **k: (_stop_self(), saved(*a, **k))[1])
+
+    def silent(cfg, lane_id):
+        raise lanes.LaneError("w1: no answer")
+
+    monkeypatch.setattr(lanes, "stop", silent)
+    _place_in_process(monkeypatch, "hu1", ["sleep", "60"], "w1")
+    assert detach.record("hu1")["kind"] == "lane" and lanes.get("hu1")["state"] in lanes.ACTIVE
+    monkeypatch.setattr(lanes, "stop", stop)
+    assert cli.main(["stop", "hu1"]) == 0
+    assert _wait("hu1", capsys=capsys)[0] == 121 and _no_session("hu1")
+
+
+def _nothing_left_here():
+    end = time.time() + 10
+    while reap.running() and time.time() < end:
+        time.sleep(0.05)
+    assert not reap.running()  # None where processes can't be listed
+
+
+def test_a_stop_during_the_hand_off_to_this_mac_ends_the_job(nowhere, monkeypatch, capsys):
+    start = detach.start_local
+    monkeypatch.setattr(detach, "start_local", lambda *a, **k: (_stop_self(), start(*a, **k))[1])
+    _place_in_process(monkeypatch, "hl1", ["sleep", "300"], "local")
+    assert _wait("--timeout", "60s", "hl1", capsys=capsys)[0] == 143
+    _nothing_left_here()
+
+
+def test_a_stop_on_a_local_record_waits_for_its_wrappers_pid(nowhere, monkeypatch, capsys):
+    spawn, timers = detach._spawn_wrapper, []
+
+    def late(d, fd):
+        held = os.dup(fd)
+        timers.append(threading.Timer(1.0, lambda: (spawn(d, held), os.close(held))))
+        timers[-1].start()
+
+    monkeypatch.setattr(detach, "_spawn_wrapper", late)
+    assert _detach("--id", "hw1", "--", "sleep 300", capsys=capsys)[0] == 0
+    assert detach.record("hw1")["kind"] == "local" and not detach.record("hw1").get("wrapper_pid")
+    assert cli.main(["stop", "hw1"]) == 0
+    assert capsys.readouterr().out == "hw1: stopping\n"
+    timers[0].join()
+    assert _wait("--timeout", "60s", "hw1", capsys=capsys)[0] == 143
+    _nothing_left_here()
 
 
 # ---------- a saved log is never emptied or lost ----------

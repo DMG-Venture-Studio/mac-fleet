@@ -104,12 +104,19 @@ def test_a_returning_worker_is_reconciled_by_the_probe_itself(cfg, monkeypatch):
 
 # ---------- the probe script itself ----------
 
-def _script(home, sessions=""):
-    """Run the probe script with HOME=home and a `tmux` that lists `sessions`."""
+def _stand_in_tmux(home, sessions):
+    """A `tmux` whose `list-sessions` and `has-session` answer from the same list."""
     bin_ = home / "bin"
     bin_.mkdir(exist_ok=True)
-    (bin_ / "tmux").write_text(f"#!/bin/sh\nprintf '%s\\n' {sessions}\n")
+    (home / "sessions").write_text("".join(f"{s}\n" for s in sessions.split()))
+    (bin_ / "tmux").write_text(f'#!/bin/sh\ncase "$1" in has-session) grep -qxF -- "$3" "{home}/sessions" ;; *) cat "{home}/sessions" ;; esac\n')
     (bin_ / "tmux").chmod(0o755)
+    return bin_
+
+
+def _script(home, sessions=""):
+    """Run the probe script with HOME=home and a `tmux` that lists `sessions`."""
+    bin_ = _stand_in_tmux(home, sessions)
     import os
     env = {**os.environ, "HOME": str(home), "PATH": f"{bin_}:{os.environ['PATH']}"}
     res = subprocess.run(["sh", "-s"], input=probe.PROBE_SCRIPT.replace("__TOOLS__", "true"), capture_output=True, text=True,
@@ -124,18 +131,69 @@ def _folder(home, lid, status=None):
         (d / "status").write_text(status)
 
 
-def test_the_probe_counts_only_lanes_with_a_live_session(tmp_path):
+def _mixed_folders(home):
+    """One folder per case the count turns on; returns the ids whose session is alive and the ids that hold a slot."""
     now = int(time.time())
-    _folder(tmp_path, "alive", "state=running\n")
-    _folder(tmp_path, "nosession", "state=running\n")
-    _folder(tmp_path, "starting-new", f"state=starting\ncreated_epoch={now - 30}\n")
-    _folder(tmp_path, "starting-old", f"state=starting\ncreated_epoch={now - 3000}\n")
-    _folder(tmp_path, "nostatus")
-    _folder(tmp_path, "done", "state=done\n")
-    v = _script(tmp_path, sessions="lane-alive")
-    assert v["lanes_running"] == 2  # alive + starting-new; the session-less and the old one are not counted
-    assert set(v["lane_ids"]) == {"alive", "nosession", "starting-new", "starting-old", "nostatus", "done"}
-    assert v["lane_ids_ok"] is True
+    held = {"alive", "stopped-live", "done-live", "failed-live", "starting-new", "starting-old-live"}
+    for lid, status in (("alive", "state=running\n"), ("nosession", "state=running\n"),
+                        ("stopped-live", "state=stopped\n"), ("stopped-gone", "state=stopped\n"),
+                        ("done-live", "state=done\n"), ("done-gone", "state=done\n"),
+                        ("failed-live", "state=failed\n"), ("failed-gone", "state=failed\n"),
+                        ("starting-new", f"state=starting\ncreated_epoch={now - 30}\n"),
+                        ("starting-old", f"state=starting\ncreated_epoch={now - 3000}\n"),
+                        ("starting-old-live", f"state=starting\ncreated_epoch={now - 3000}\n"),
+                        ("starting-undated", "state=starting\n"), ("nostatus", None)):
+        _folder(home, lid, status)
+    live = " ".join(f"lane-{i}" for i in ("alive", "stopped-live", "done-live", "failed-live", "starting-old-live"))
+    return live, held
+
+
+def test_the_probe_counts_a_lane_while_its_session_is_alive_whatever_its_state(tmp_path):
+    live, held = _mixed_folders(tmp_path)
+    v = _script(tmp_path, sessions=live)
+    assert v["lanes_running"] == len(held)
+    assert len(v["lane_ids"]) == 13 and v["lane_ids_ok"] is True
+
+
+def test_the_probe_and_the_lane_runner_count_the_same_folders(tmp_path):
+    import os
+    import shutil
+    from pathlib import Path
+    live, held = _mixed_folders(tmp_path)
+    bin_ = _stand_in_tmux(tmp_path, live)
+    runner = tmp_path / ".fleet" / "bin" / "lane"
+    runner.parent.mkdir(parents=True)
+    shutil.copy(Path(__file__).parent.parent / "worker" / "lane", runner)
+    env = {**os.environ, "HOME": str(tmp_path), "PATH": f"{bin_}:{os.environ['PATH']}"}
+    folders = sorted(p.name for p in (tmp_path / ".fleet" / "lanes").iterdir())
+    active = {i for i in folders
+              if subprocess.run(["bash", "-c", f'. "$0" features >/dev/null; lane_active {i}', str(runner)],
+                                env=env, timeout=30).returncode == 0}
+    assert active == held
+    assert _script(tmp_path, sessions=live)["lanes_running"] == len(active)
+
+
+@pytest.mark.parametrize("state", ["", "starting", "stopped"])
+@pytest.mark.parametrize("at_work", [True, False], ids=["at work", "its process id is another's"])
+def test_a_lane_whose_start_is_at_work_is_held_whatever_its_state(tmp_path, state, at_work):
+    """A stop during the start writes `stopped`, and the start works on in the lane's slot until it ends."""
+    import os
+    import shutil
+    from pathlib import Path
+    _folder(tmp_path, "busy", f"state={state}\n")
+    proc = subprocess.Popen(["sh", "-c", "sleep 60; :", "lane", "start", "busy" if at_work else "other", "repo"], start_new_session=True)
+    try:
+        (tmp_path / ".fleet" / "lanes" / "busy" / "start.pid").write_text(f"{proc.pid}\n")
+        runner = tmp_path / ".fleet" / "bin" / "lane"
+        runner.parent.mkdir(parents=True)
+        shutil.copy(Path(__file__).parent.parent / "worker" / "lane", runner)
+        env = {**os.environ, "HOME": str(tmp_path), "PATH": f"{_stand_in_tmux(tmp_path, '')}:{os.environ['PATH']}"}
+        active = subprocess.run(["bash", "-c", '. "$0" features >/dev/null; lane_active busy', str(runner)], env=env, timeout=30)
+        assert (active.returncode == 0) is at_work
+        assert _script(tmp_path)["lanes_running"] == int(at_work)
+    finally:
+        os.killpg(proc.pid, 9)
+        proc.wait()
 
 
 @pytest.mark.real_boot_line
@@ -158,11 +216,32 @@ def test_a_missing_lanes_folder_is_a_good_empty_listing(tmp_path):
 def test_two_hundred_lane_folders_fit_the_fast_probe(tmp_path):
     from timing import within
     for i in range(200):
-        _folder(tmp_path, f"l{i}", "state=running\n")
+        _folder(tmp_path, f"l{i}", "state=stopped\n" if i % 10 else "state=running\n")
     t = time.time()
     v = _script(tmp_path, sessions="lane-l1")
     within(time.time() - t, probe.FAST["script"] / 2, "counting 200 lane folders")
     assert v["lanes_running"] == 1 and len(v["lane_ids"]) == 200
+
+
+def test_a_stop_outlasts_a_runner_that_was_still_starting(tmp_path):
+    """The runner writes `running` after `lane stop` wrote `stopped`, then dies on the Ctrl-C."""
+    import os
+    import shutil
+    from pathlib import Path
+    _folder(tmp_path, "young", "state=starting\n")
+    status = tmp_path / ".fleet" / "lanes" / "young" / "status"
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (tmp_path / "session").write_text("")
+    (bin_ / "tmux").write_text(f'#!/bin/sh\ncase "$1" in has-session) [ -f "{tmp_path}/session" ] ;; '
+                               f'send-keys) printf "state=running\\n" > "{status}"; rm "{tmp_path}/session" ;; esac\n')
+    (bin_ / "tmux").chmod(0o755)
+    runner = tmp_path / ".fleet" / "bin" / "lane"
+    runner.parent.mkdir(parents=True)
+    shutil.copy(Path(__file__).parent.parent / "worker" / "lane", runner)
+    env = {**os.environ, "HOME": str(tmp_path), "PATH": f"{bin_}:{os.environ['PATH']}"}
+    subprocess.run([str(runner), "stop", "young"], env=env, check=True, capture_output=True, timeout=30)
+    assert "state=stopped\n" in status.read_text() and "state=running" not in status.read_text()
 
 
 def test_the_reason_is_kept_on_the_lease(cfg):

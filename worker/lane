@@ -6,12 +6,16 @@
 #   lane prepare <repo>                      create ~/.fleet/repos/<repo>.git if missing
 #   lane heads <repo>                        commit ids the repo already has (for a smaller bundle)
 #   lane receive <repo>                      git bundle on stdin -> fetched into the repo (no hooks run)
-#   lane start <id> <repo> <base-ref> <branch>   payload tar.gz on stdin (cmd.sh, optional BRIEF.md, lane.conf, files/)
-#   lane status [id]                         TSV: id state rc started ended branch slot ended_at
-#   lane stop <id>
+#   lane start <id> <repo> <base-ref> <branch> [token]   payload tar.gz on stdin (cmd.sh, optional BRIEF.md, lane.conf, files/)
+#                                            (token: made up by the driver for this one start; stop and clean name it)
+#   lane status [id]                         TSV: id state rc started ended branch slot ended_at token
+#   lane stop <id> [token]                   with a token: that start's lane only, and the start is refused if it has yet
+#                                            to arrive. Without: the lane there is, or an error
 #   lane log <id> [lines]
 #   lane attach <id>                         live tmux session, or the log if it has finished
-#   lane clean <id>                          release the slot (or remove the worktree) and the lane dir (branch stays)
+#   lane clean <id> [token] [branch]         release the slot (or remove the worktree) and the lane dir. The branch stays,
+#                                            unless `branch` is given and the lane's own start made it. While that start
+#                                            is still at work on a stopped lane, it does this itself when it ends
 #   lane count | lane repos
 #   lane features                            what this runner can do (the probe reads it)
 #   lane docker-env                          what a lane gets: DOCKER_HOST=<the active context's endpoint> and its TLS
@@ -43,6 +47,7 @@ LANES="$FLEET_DIR/lanes"
 REPOS="$FLEET_DIR/repos"
 WORK="$FLEET_DIR/work"
 SLOTS="$FLEET_DIR/slots"
+STOPPED="$FLEET_DIR/stopped"   # stops that came before their start had a folder, one file per start: <id>,<token>
 SELF="$FLEET_DIR/bin/lane"
 FEATURES="scoped-secrets payload-files docker-check"
 DOCKER_STATE="$FLEET_DIR/docker-state"
@@ -82,17 +87,53 @@ put() { # put <id> key=value ...   (atomic rewrite, keeps other keys)
   mv "$tmp" "$f"
 }
 
-session_alive() { tmux has-session -t "lane-$1" 2>/dev/null; }
+session() { printf 'lane-%s' "${1//./+}"; } # the lane's tmux session; tmux allows no dot in a name, and no id holds a `+`
+
+session_alive() { # by its exact name: `-t` also takes the start of another session's name
+  local names name
+  name="$(session "$1")"
+  tmux has-session -t "$name" 2>/dev/null || return 1
+  names="$(tmux list-sessions -F '#{session_name}' 2>/dev/null)" || names=""
+  # No list: it could not be read, and has-session's word stands. `=` in the commands below means exactly this name.
+  case "
+$names
+" in "
+
+" | *"
+$name
+"*) return 0 ;; esac
+  return 1
+}
 
 conf() { # conf <id> <key>: first value from the payload's lane.conf
   sed -n "s/^$2=//p" "$LANES/$1/payload/lane.conf" 2>/dev/null | head -n 1
 }
 
-lane_active() { # still holds its slot and ports: its session is alive, or it is starting (no session yet) for under 10 minutes
-  local created
+starting_now() { # <id>: its `lane start` is still at work. By its command line too: after a reboot the process id may be anyone's
+  local pid
+  pid="$(cat "$LANES/$1/start.pid" 2>/dev/null)" || return 1
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  case "$(ps -ww -o command= -p "$pid" 2>/dev/null)" in *" start $1 "*) return 0 ;; esac
+  return 1
+}
+
+lane_is() { # <id> [token]: there is such a lane, and the start the token names made it
+  local made
+  [ -d "$LANES/$1" ] || return 1
+  [ -n "${2:-}" ] || return 0
+  made="$(cat "$LANES/$1/token" 2>/dev/null)" || made=""
+  # A status and no token: a runner from before tokens started it, so its id is all there is to go by.
+  if [ -n "$made" ]; then [ "$made" = "$2" ]; else [ -f "$LANES/$1/status" ]; fi
+}
+
+lane_active() { # still holds its slot and ports: its start is at work or its session alive; or `starting` for under 10 minutes
+  local created state
+  # The state, the start, the session: the order a lane goes through, so one that moves on meanwhile is seen by the next look.
+  state="$(get "$1" state)"
+  starting_now "$1" && return 0
   # Whatever the state says: a stopped lane's session is alive while its .fleet/lane-post.sh tears down.
   session_alive "$1" && return 0
-  [ "$(get "$1" state)" = starting ] || return 1
+  [ "$state" = starting ] || return 1
   created="$(get "$1" created_epoch)"
   case "$created" in ''|*[!0-9]*) return 1 ;; esac
   [ $(( $(date +%s) - created )) -lt 600 ]
@@ -445,16 +486,25 @@ cmd_receive() { # the hand-off: a bundle, not a push, so the sending repo's push
 }
 
 cmd_start() {
-  local id="$1" repo="$2" base="$3" branch="$4"
-  valid_id "$id"; valid_id "$repo"
-  local dir="$LANES/$id" wt="$WORK/$id" bare="$REPOS/$repo.git"
+  local id="$1" repo="$2" base="$3" branch="$4" token="${5:-}"
+  valid_id "$id"; valid_id "$repo"; [ -z "$token" ] || valid_id "$token"
+  local dir="$LANES/$id" wt="$WORK/$id" bare="$REPOS/$repo.git" own=1
   [ -d "$bare" ] || die "repo $repo not prepared"
   [ ! -e "$dir" ] || die "lane $id already exists"
+  STARTING="$id"; trap 'land' EXIT
   mkdir -p "$dir/payload" "$WORK"
+  echo "$$" > "$dir/start.pid"
+  if [ -n "$token" ]; then
+    echo "$token" > "$dir/token"
+    # The token first, then this look; `lane stop` leaves its mark first, then looks for the token. One sees the other.
+    if [ -e "$STOPPED/$id,$token" ]; then rm -rf "${dir:?}"; die "lane $id was stopped before it started"; fi
+  fi
   tar -xzf - -C "$dir/payload"
   [ -f "$dir/payload/cmd.sh" ] || die "payload has no cmd.sh"
+  # A branch that is there already holds another lane's work: `lane clean` never removes it for this one.
+  if git -C "$bare" show-ref -q --verify "refs/heads/$branch"; then own=""; fi
   # starting before a slot is taken, so no other lane takes this one's slot as left over
-  put "$id" "state=starting" "repo=$repo" "branch=$branch" "base=$base" "created=$(now)" "created_epoch=$(date +%s)"
+  put "$id" "state=starting" "repo=$repo" "branch=$branch" "own_branch=$own" "base=$base" "created=$(now)" "created_epoch=$(date +%s)"
   local n=""
   n="$(slot_acquire "$id" "$repo" "$(conf "$id" slots)")" || n=""
   if [ -n "$n" ]; then
@@ -473,8 +523,28 @@ cmd_start() {
     git -C "$bare" worktree add -q -b "$branch" "$wt" "$base"
   fi
   put "$id" "worktree=$wt"
-  tmux new-session -d -s "lane-$id" -c "$wt" "$SELF _run $id"
+  # Also for a lane stopped meanwhile: its session runs nothing and says how it ended.
+  tmux new-session -d -s "$(session "$id")" -c "$wt" "$SELF _run $id"
+  land
   echo "ok $id"
+}
+
+land() { # `lane start` has ended, however it did: a clean that came meanwhile was left to it, since only now is nothing at work there
+  local id="$STARTING"
+  local dir="$LANES/$id"
+  trap - EXIT
+  [ -d "$dir" ] || return 0
+  # start.pid goes first, then this look; `lane clean` leaves its request first, then looks for start.pid. One sees the other.
+  rm -f "$dir/start.pid"
+  if mv "$dir/clean" "$dir/cleaning" 2>/dev/null; then
+    session_ends "$id" 100
+    clean_now "$id" "$(cat "$dir/cleaning")" >/dev/null || true
+  fi
+}
+
+session_ends() { # <id> <tenths>: wait for the lane's session to end, at most this long
+  local i=0
+  while session_alive "$1" && [ "$i" -lt "$2" ]; do sleep 0.1; i=$((i + 1)); done
 }
 
 run_hook() { # <id> <pre|post>: the checkout's .fleet/lane-<name>.sh in the lane's login shell; returns its exit code
@@ -492,6 +562,13 @@ run_hook() { # <id> <pre|post>: the checkout's .fleet/lane-<name>.sh in the lane
 
 cmd_run() { # runs inside tmux
   local id="$1" dir="$LANES/$1" wt cpus
+  # A stop that came while `lane start` was still preparing found no session to end. It left its mark before it
+  # looked, and this session was there before this line, so either it sees the session or this sees the mark.
+  if [ -e "$dir/stop" ]; then
+    [ -n "$(get "$id" ended)" ] || put "$id" "ended=$(now)" "ended_at=$(stamp)"
+    put "$id" "state=stopped" "phase=end"
+    return 0
+  fi
   wt="$(get "$id" worktree)"
   put "$id" "state=running" "started=$(now)" "phase=command"
   local stopped=0 gone=0
@@ -635,38 +712,72 @@ cmd_exec() { # runs in the lane's login shell when the job has needs.secrets; pr
 row() {
   local id="$1" state
   state="$(get "$id" state)"
-  if { [ "$state" = "running" ] || [ "$state" = "starting" ]; } && ! session_alive "$id"; then
+  # The start, then the session: a lane goes from one to the other, so one that moves on meanwhile is seen by the second look.
+  if starting_now "$id"; then
+    state="starting"
+    [ ! -e "$LANES/$id/stop" ] || state="stopped"
+  elif { [ "$state" = "running" ] || [ "$state" = "starting" ]; } && ! session_alive "$id"; then
     # The lane may have written its end state between the read above and the session check:
     # read it again before calling the lane dead, or a finished lane is reported lost.
     state="$(get "$id" state)"
     if [ "$state" = "running" ] || [ "$state" = "starting" ]; then
       state="dead"   # the session vanished without writing an end state (reboot, crash)
+      [ ! -e "$LANES/$id/stop" ] || state="stopped"   # stopped while `lane start` prepared it, which wrote over the state
     fi
   fi
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$(get "$id" rc)" "$(get "$id" started)" "$(get "$id" ended)" \
-    "$(get "$id" branch)" "$(get "$id" slot)" "$(get "$id" ended_at)"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$(get "$id" rc)" "$(get "$id" started)" "$(get "$id" ended)" \
+    "$(get "$id" branch)" "$(get "$id" slot)" "$(get "$id" ended_at)" "$(cat "$LANES/$id/token" 2>/dev/null || true)"
 }
 
-cmd_status() {
-  [ -d "$LANES" ] || return 0
-  if [ $# -gt 0 ]; then valid_id "$1"; [ -d "$LANES/$1" ] && row "$1"; return 0; fi
+early_rows() { # [id]: a row for each start stopped before it had a folder
+  local f id at
+  for f in "$STOPPED"/*,*; do
+    id="$(basename "$f")"; id="${id%%,*}"
+    [ "$id" = "${1:-$id}" ] || continue
+    at="$(cat "$f" 2>/dev/null)" || continue   # no such file: the pattern matched nothing, or it has just gone
+    printf '%s\tstopped\t\t\t%s\t\t\t%s\t%s\n' "$id" "${at%% *}" "${at#* }" "${f##*,}"
+  done
+}
+
+cmd_status() { # the folders last: a driver that does not know tokens goes by an id's last row
+  if [ $# -gt 0 ]; then
+    valid_id "$1"
+    early_rows "$1"
+    if [ -d "$LANES/$1" ]; then row "$1"; fi
+    return 0
+  fi
   local d
-  for d in "$LANES"/*/; do [ -d "$d" ] && row "$(basename "$d")"; done
+  early_rows
+  for d in "$LANES"/*/; do [ ! -d "$d" ] || row "$(basename "$d")"; done
 }
 
 cmd_stop() {
-  local id="$1"; valid_id "$id"
+  local id="$1" token="${2:-}"; valid_id "$id"
+  if [ -n "$token" ]; then
+    # The start this names may still be on its way, and must not run the job after this.
+    valid_id "$token"
+    mkdir -p "$STOPPED"
+    find "$STOPPED" -type f -mmin +60 -delete 2>/dev/null || true   # far longer than a start takes to arrive
+    echo "$(now) $(stamp)" > "$STOPPED/$id,$token"
+  fi
+  if ! lane_is "$id" "$token"; then
+    [ -n "$token" ] || die "no such lane: $id"
+    echo "stopped $id"; return 0
+  fi
+  # A file of its own, first: `lane start` may be rewriting the status, and must not run the job after this.
+  : > "$LANES/$id/stop"
   put "$id" "state=stopped"
   if session_alive "$id"; then
-    tmux send-keys -t "lane-$id" C-c
-    local i=0
-    while session_alive "$id" && [ "$i" -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+    tmux send-keys -t "=$(session "$id"):" C-c || true   # the session may end by itself just now
+    session_ends "$id" 30
     # The repo's .fleet/lane-post.sh (a stack's teardown, say) gets up to two minutes.
-    i=0
+    local i=0
     while session_alive "$id" && [ "$(get "$id" phase)" = post ] && [ "$i" -lt 120 ]; do sleep 1; i=$((i + 1)); done
-    if session_alive "$id"; then tmux kill-session -t "lane-$id"; fi
+    if session_alive "$id"; then tmux kill-session -t "=$(session "$id")" || true; fi
   fi
-  put "$id" "ended=$(now)" "ended_at=$(stamp)"
+  # State again: a runner still starting up may have written `running` over the first one before it died.
+  put "$id" "state=stopped" "ended=$(now)" "ended_at=$(stamp)"
+  [ -z "$token" ] || rm -f "${STOPPED:?}/${id:?},${token:?}"   # the folder holds the mark now
   echo "stopped $id"
 }
 
@@ -674,23 +785,43 @@ cmd_log() { valid_id "$1"; tail -n "${2:-200}" "$LANES/$1/log" 2>/dev/null || tr
 
 cmd_attach() {
   valid_id "$1"
-  if session_alive "$1"; then exec tmux attach -t "lane-$1"; fi
+  if session_alive "$1"; then exec tmux attach -t "=$(session "$1")"; fi
   echo "lane $1 is $(get "$1" state) (rc=$(get "$1" rc)). Last output:"
   cmd_log "$1" 200
 }
 
 cmd_clean() {
-  local id="$1"; valid_id "$id"
-  local wt repo
-  wt="$(get "$id" worktree)"; repo="$(get "$id" repo)"
+  local id="$1" token="${2:-}" what="${3:-}" dir="$LANES/$1"; valid_id "$id"
+  if ! lane_is "$id" "$token"; then echo "cleaned $id"; return 0; fi   # already gone, or the id is a later start's now
+  if starting_now "$id"; then
+    [ -e "$dir/stop" ] || die "lane $id is still starting; stop it first"
+    # Not under a start at work: it would finish a checkout or a branch nothing knows, or work on in the next lane's slot.
+    if [ -n "$what" ] || [ ! -e "$dir/clean" ]; then echo "$what" > "$dir/clean"; fi
+    if starting_now "$id"; then echo "lane $id goes when its start has ended"; return 0; fi
+    if ! mv "$dir/clean" "$dir/cleaning" 2>/dev/null; then echo "cleaned $id"; return 0; fi   # the start has just taken it on
+  fi
+  [ ! -e "$dir/stop" ] || session_ends "$id" 30   # stopped before it ran anything: the session is closing by itself
   session_alive "$id" && die "lane $id is still running; stop it first"
+  clean_now "$id" "$what"
+}
+
+clean_now() { # <id> [branch]: nothing is at work in the lane any more
+  local id="$1" what="${2:-}" wt repo branch own said=""
+  wt="$(get "$id" worktree)"; repo="$(get "$id" repo)"; branch="$(get "$id" branch)"; own="$(get "$id" own_branch)"
   if [ -n "$(get "$id" slot)" ]; then
     slot_release "$id"   # the slot's files stay: they are the warm cache
-  elif [ -n "$wt" ] && [ -n "$repo" ]; then
-    git -C "$REPOS/$repo.git" worktree remove --force "$wt" 2>/dev/null || true
+  elif [ -n "$repo" ]; then
+    # No worktree named: the start ended before it could say where, and this is where.
+    git -C "$REPOS/$repo.git" worktree remove --force "${wt:-$WORK/$id}" 2>/dev/null || true
+  fi
+  if [ "$what" = branch ] && [ -n "$repo" ]; then
+    git -C "$REPOS/$repo.git" worktree prune 2>/dev/null || true
+    if [ "$own" = 1 ]; then git -C "$REPOS/$repo.git" branch -q -D "$branch" 2>/dev/null || true; fi
+    git -C "$REPOS/$repo.git" update-ref -d "refs/fleet/base/$id" 2>/dev/null || true
+    said=" and its branch"
   fi
   rm -rf "${LANES:?}/${id:?}"
-  echo "cleaned $id"
+  echo "cleaned $id$said"
 }
 
 # ---------- leak sweeper (the driver's `fleet gc` decides; these list and remove) ----------
@@ -829,5 +960,5 @@ case "$sub" in
   features) echo "$FEATURES" ;;
   docker-env) docker_lane_env ;;
   docker-check) cmd_docker_check "$@" ;;
-  *) sed -n '2,36p' "$0"; exit 2 ;;
+  *) sed -n '2,41p' "$0"; exit 2 ;;
 esac
