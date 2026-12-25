@@ -98,7 +98,7 @@ def test_behind_plugin_says_plugin_update_and_skips_rollout_without_a_terminal(e
     monkeypatch.setattr(update, "has_tty", lambda: False)
     assert update.run(args(), up=env.up_fn) == 0
     out = capsys.readouterr().out
-    assert "/plugin update fleet@mac-fleet" in out and "Skipped: update the plugin first" in out
+    assert "fleet doctor --fix" in out and "Skipped: update the plugin first" in out
     assert env.up == []
 
 

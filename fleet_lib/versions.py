@@ -18,7 +18,7 @@ from pathlib import Path
 from . import config, remote, update
 from . import worker_setup as ws
 
-FLEET_PLUGIN = update.PLUGIN_ID
+FLEET_PLUGIN = "fleet@mac-fleet"  # update.PLUGIN_ID; a literal because update imports this module
 SERIAL_PLUGIN = "serial-build@serial-build-harness"
 ITEMS = ("fleet", "lane-runner", "fleet-plugin", "serial-build", "claude-code")
 NAMES = {"fleet": "fleet", "lane-runner": "lane runner", "fleet-plugin": "fleet plugin",

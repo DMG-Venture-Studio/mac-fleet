@@ -1,0 +1,716 @@
+"""`fleet doctor --fix`, `--pin` and `--unpin`: the only parts of the doctor that change anything.
+
+Every change waits its turn: one fix at a time (the fix lock), no worker with a lane on it (its update
+lock, which placement reads), nothing under a running serial-build driver. One child process does all
+of a worker's steps and holds the worker's lock, so killing the fix never frees a worker mid-change.
+Each previous version is written to <state>/versions/history.jsonl before it is replaced.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from . import config, fairshare, lanes, local, mesh, probe, remote, update, versions, waitroom
+from .wait import parse_duration
+from .versions import NAMES, Row
+
+# The child that changes one worker; tests put a harness here.
+CHILD = [sys.executable, "-c", "import sys; from fleet_lib import fix; sys.exit(fix.child(sys.argv[1]))"]
+REEXEC = "FLEET_FIX_RESTARTED"  # set once, so a fix never restarts twice on new code
+PIN_NAMES = {"lane": "lane-runner", "lane-runner": "lane-runner", "claude-code": "claude-code",
+             "fleet-plugin": "fleet-plugin", "serial-build": "serial-build", "fleet": "fleet"}
+SHOWN = {"lane-runner": "lane"}  # the name `--pin` takes, where it differs from the row's
+NOAUTO = "env.DISABLE_AUTOUPDATER in ~/.claude/settings.json"
+
+# Headless `claude -p` processes and the folder each works in: how a running serial-build driver is seen.
+DRIVERS_PL = r"""
+use strict; use warnings;
+my @ps = qx(ps -axo pid=,args=);
+exit 3 if $? != 0;
+for (@ps) {
+  my ($pid, $args) = /^\s*(\d+)\s+(.*)$/ or next;
+  my ($exe) = split /\s+/, $args;
+  next unless $exe =~ m{(?:^|/)claude$} || $exe =~ m{/claude/versions/};
+  next unless $args =~ /\s(?:-p|--print)(?:\s|$)/;
+  my ($cwd) = map { /^n(.*)/ ? $1 : () } split /\n/, qx(lsof -a -d cwd -p $pid -Fn 2>/dev/null);
+  print "driver\t", (defined $cwd ? $cwd : ""), "\n";
+}
+"""
+
+# Edits one JSON file in place, keeping everything else: argv[0] is the file, then an operation.
+EDIT_PL = r"""
+use strict; use warnings; use JSON::PP;
+my ($file, $op, $name, $value) = @ARGV;
+my $j = {};
+if (open(my $f, "<", $file)) { local $/; $j = JSON::PP->new->utf8->decode(<$f>) }
+if ($op eq "noauto") { if ($value) { $j->{env}{DISABLE_AUTOUPDATER} = "1" } else { delete $j->{env}{DISABLE_AUTOUPDATER} } }
+elsif ($op eq "market") {
+  my $v = $value ? JSON::PP::true : JSON::PP::false;
+  if ($j->{extraKnownMarketplaces}) { $j->{extraKnownMarketplaces}{$name}{autoUpdate} = $v if $j->{extraKnownMarketplaces}{$name} }
+  elsif ($j->{$name}) { $j->{$name}{autoUpdate} = $v }
+}
+open(my $o, ">", "$file.fleet-tmp") or die "can't write $file: $!";
+print $o JSON::PP->new->utf8->pretty->canonical->encode($j) or die "can't write $file: $!";
+close $o or die "can't write $file: $!";
+chmod((stat($file))[2] & 07777, "$file.fleet-tmp") if -e $file;
+rename("$file.fleet-tmp", $file) or die "can't replace $file: $!";
+"""
+
+# Moves a marketplace's clone to the commit whose plugin.json has the wanted version, updates the plugin
+# from it, and puts the clone back on its branch whatever happened.
+PUT_BACK_SH = r"""
+set -e
+cd "$CLONE"
+git rev-parse --git-dir >/dev/null 2>&1 || { echo "this marketplace has no git history to take $WANT from" >&2; exit 1; }
+[ "$(git rev-parse --is-shallow-repository)" != true ] || git fetch -q --unshallow
+branch=$(git symbolic-ref --short HEAD)
+src=$(perl -MJSON::PP -e 'local $/; open F, "<", ".claude-plugin/marketplace.json" or die; my $m = decode_json(<F>);
+  print map { $_->{source} } grep { $_->{name} eq $ARGV[0] } @{$m->{plugins}}' "$NAME")
+file="${src#./}/.claude-plugin/plugin.json"; file="${file#/}"
+found=
+for c in $(git log --format=%H -- "$file"); do
+  if git show "$c:$file" 2>/dev/null | grep -Eq "\"version\"[[:space:]]*:[[:space:]]*\"$WANT_RE\""; then found=$c; break; fi
+done
+[ -n "$found" ] || { echo "no commit of this marketplace has version $WANT" >&2; exit 1; }
+git checkout -q "$found"
+trap 'git checkout -q "$branch"' EXIT
+cd "$PROJECT"
+claude plugin update "$ID" -s "$SCOPE" -y --json </dev/null
+"""
+
+
+class Failed(Exception):
+    pass
+
+
+def say(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def mac_name(mac: str) -> str:
+    return "this Mac" if mac == config.DRIVER else mac
+
+
+def label(row: Row) -> str:
+    where = f" in {row.project}" if row.project.startswith("/") else ""
+    return f"{NAMES[row.item]}{where} on {mac_name(row.mac)}"
+
+
+# ---------- running things on one Mac ----------
+
+def sh(mac: str, script: str, env: dict[str, str] | None = None, timeout: float = 600) -> subprocess.CompletedProcess:
+    """A sh script on this Mac or a worker, with claude on PATH."""
+    head = 'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"; export PATH\n'
+    head += "".join(f"{k}={shlex.quote(v)}; export {k}\n" for k, v in (env or {}).items())
+    if mac == config.DRIVER:
+        return subprocess.run(["sh", "-s"], input=(head + script).encode(), capture_output=True, timeout=timeout,
+                              cwd=Path.home())
+    return remote.run_script(mac, head + script, timeout=timeout)
+
+
+def check(mac: str, script: str, what: str, env: dict[str, str] | None = None, timeout: float = 600) -> str:
+    try:
+        res = sh(mac, script, env, timeout)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        raise Failed(f"{what}: {type(e).__name__}") from e
+    if res.returncode != 0:
+        tail = (res.stderr.decode(errors="replace").strip() or res.stdout.decode(errors="replace").strip()).splitlines()
+        raise Failed(f"{what}: {tail[-1][:200] if tail else f'exit {res.returncode}'}")
+    return res.stdout.decode(errors="replace")
+
+
+def drivers(mac: str) -> list[str] | None:
+    """Folders with a headless `claude -p` at work, or None when the processes couldn't be listed."""
+    try:
+        res = sh(mac, f"perl - <<'FLEET_PERL'\n{DRIVERS_PL}FLEET_PERL\n", timeout=60)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if res.returncode != 0:
+        return None
+    return [x.partition("\t")[2] for x in res.stdout.decode(errors="replace").splitlines() if x.startswith("driver\t")]
+
+
+def driver_in_the_way(row: Row) -> str | None:
+    """Why this item waits for a driver, or None. Only plugins and Claude Code do."""
+    if row.item not in ("fleet-plugin", "serial-build", "claude-code"):
+        return None
+    found = drivers(row.mac)
+    if found is None:
+        return "couldn't list the processes there to see whether a serial-build driver is running"
+    if row.scope in ("project", "local") and row.project:
+        root = os.path.realpath(row.project)
+        found = [d for d in found if not d or os.path.realpath(d) == root or os.path.realpath(d).startswith(root + os.sep)]
+    return f"a headless claude session (serial-build driver) is running in {found[0] or 'an unreadable folder'}" \
+        if found else None
+
+
+def fleet_in_use() -> str | None:
+    """Why fleet's own code on this Mac must not change now."""
+    for f in (config.STATE / "local-jobs").glob("*.json"):
+        r = local._read_run(f)
+        if r and local._pid_alive(r.get("pid")):
+            return "a fleet run is working on this Mac"
+    with lanes.lock():
+        if fairshare.records():
+            return "a `fleet test` run is live"
+    for f in (config.STATE / "detached").glob("*/placer.pid"):
+        try:
+            if local._pid_alive(int(f.read_text())):
+                return f"detached job {f.parent.name} is waiting"
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+# ---------- history and held ----------
+
+def record(entry: dict) -> None:
+    versions.state_dir().mkdir(parents=True, exist_ok=True)
+    with open(versions.state_dir() / "history.jsonl", "a") as f:
+        f.write(json.dumps({"ts": int(time.time()), **entry}) + "\n")
+
+
+def history() -> list[dict]:
+    try:
+        lines = (versions.state_dir() / "history.jsonl").read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def save_held(d: dict) -> None:
+    versions.state_dir().mkdir(parents=True, exist_ok=True)
+    tmp = versions.state_dir() / f".held.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(d, indent=2) + "\n")
+    tmp.replace(versions.state_dir() / "held.json")
+
+
+def set_held(row: Row, value: dict | None) -> None:
+    """Under the fix lock, which its child inherits the protection of: one writer at a time."""
+    d = versions.held()
+    key = versions.held_key(row.mac, row.item, row.project)
+    if value is None:
+        d.pop(key, None)
+    else:
+        d[key] = value
+    save_held(d)
+
+
+# ---------- one change ----------
+
+def lane_read(mac: str) -> bytes:
+    res = remote.run(mac, ["/bin/sh", "-c", "cat .fleet/bin/lane"], timeout=60)
+    if res.returncode != 0:
+        raise Failed("couldn't read the lane runner there to keep a copy")
+    return res.stdout
+
+
+def keep_lane(data: bytes) -> str:
+    sha = hashlib.sha256(data).hexdigest()
+    folder = versions.state_dir() / "lane"
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / f".{sha}.{os.getpid()}"
+    tmp.write_bytes(data)
+    tmp.replace(folder / sha)
+    return sha
+
+
+def lane_install(mac: str, data: bytes) -> None:
+    """Replace the lane runner there in one rename: a copy cut off leaves the old one."""
+    script = ('t=.fleet/bin/.lane.new; cat > "$t" && [ "$(wc -c < "$t" | tr -d " ")" = "$1" ] '
+              '&& chmod 755 "$t" && mv "$t" .fleet/bin/lane || { rm -f "$t"; exit 1; }')
+    try:
+        res = remote.run(mac, ["/bin/sh", "-c", script, "sh", str(len(data))], stdin=data, timeout=120)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        raise Failed(f"copying the lane runner: {type(e).__name__}") from e
+    if res.returncode != 0:
+        tail = res.stderr.decode(errors="replace").strip().splitlines()
+        raise Failed(f"copying the lane runner failed: {tail[-1][:200] if tail else f'exit {res.returncode}'}")
+
+
+def edit_json(mac: str, file: str, op: str, name: str, on: bool) -> None:
+    check(mac, f'perl - "{file}" {op} {shlex.quote(name)} {"1" if on else "0"} <<\'FLEET_PERL\'\n{EDIT_PL}FLEET_PERL\n',
+          f"editing {file}", timeout=60)
+
+
+def claude_install(mac: str, version: str) -> None:
+    check(mac, 'claude install "$V" </dev/null', f"claude install {version}", {"V": version})
+    if not check(mac, "claude --version </dev/null", "claude --version", timeout=60).startswith(version):
+        raise Failed(f"claude install ran, but `claude --version` there isn't {version}")
+
+
+def market_of(row: Row) -> dict | None:
+    mp = (versions.FLEET_PLUGIN if row.item == "fleet-plugin" else versions.SERIAL_PLUGIN).partition("@")[2]
+    return versions.read(row.mac).markets.get(mp)
+
+
+def plugin_id(row: Row) -> str:
+    return versions.FLEET_PLUGIN if row.item == "fleet-plugin" else versions.SERIAL_PLUGIN
+
+
+def plugin_env(row: Row) -> dict[str, str]:
+    return {"ID": plugin_id(row), "SCOPE": row.scope or "user", "PROJECT": row.project or "."}
+
+
+def plugin_update(row: Row) -> None:
+    mp = plugin_id(row).partition("@")[2]
+    check(row.mac, f'cd "$PROJECT" && claude plugin marketplace update {mp} </dev/null && '
+                   'claude plugin update "$ID" -s "$SCOPE" -y --json </dev/null',
+          "claude plugin update", plugin_env(row))
+
+
+def apply_fix(row: Row, up) -> None:
+    """Bring one item to the latest, keeping what was there first."""
+    entry = {"mac": row.mac, "item": row.item, "project": row.project, "scope": row.scope,
+             "from": row.version, "to": row.latest}
+    if row.item == "lane-runner":
+        entry["from"] = keep_lane(lane_read(row.mac))
+        record(entry)
+        if up(argparse.Namespace(only=row.mac, plan=False, dry=False)):
+            raise Failed("`fleet up` failed there; its output is above")
+        return
+    record(entry)
+    if row.item == "claude-code":
+        claude_install(row.mac, row.latest)
+    else:
+        plugin_update(row)
+
+
+def apply_pin(row: Row, want: str) -> dict:
+    """Put `want` back on one Mac; returns what `held.json` keeps, settings changes included."""
+    held: dict = {"version": want}
+    entry = {"mac": row.mac, "item": row.item, "project": row.project, "scope": row.scope,
+             "from": row.version, "to": want}
+    worker = row.mac != config.DRIVER
+    if row.item == "lane-runner":
+        kept = list((versions.state_dir() / "lane").glob(f"{want}*")) if len(want) >= 12 else []
+        if not worker or len(kept) != 1:
+            raise Failed(f"no lane runner {want[:12]} is kept under {versions.state_dir() / 'lane'}")
+        held["version"] = kept[0].name
+        entry.update({"from": keep_lane(lane_read(row.mac)), "to": kept[0].name})
+        record(entry)
+        lane_install(row.mac, kept[0].read_bytes())
+        return held
+    if row.item == "fleet":
+        commit = next((h["commit"] for h in reversed(history())
+                       if h.get("item") == "fleet" and h.get("from") == want and h.get("commit")), None)
+        if not commit:
+            raise Failed(f"fleet doctor --fix never replaced fleet {want} here, so it has no commit to go back to")
+        entry["commit"] = update._git(config.ROOT, "rev-parse", "HEAD").stdout.strip()
+        record(entry)
+        res = update._git(config.ROOT, "reset", "--keep", commit, timeout=60)
+        if res.returncode != 0:
+            raise Failed(f"git reset --keep: {res.stderr.strip()[:200]}")
+        return held
+    machine = versions.read(row.mac)
+    if row.item == "claude-code":
+        if not machine.noauto:
+            if not worker:
+                raise Failed(f"Claude Code would update itself back: set {NOAUTO} to \"1\" yourself first "
+                             "(pin-changes-claude-settings)")
+        if row.version != want:
+            record(entry)
+            claude_install(row.mac, want)
+        if not machine.noauto:
+            edit_json(row.mac, "$HOME/.claude/settings.json", "noauto", "-", True)
+            held["set_noauto"] = True
+            say(f"  turned automatic updates off on {row.mac}: {NOAUTO} = \"1\" (undo: `fleet doctor --unpin claude-code "
+                f"--only {row.mac}`)")
+        return held
+    mp = plugin_id(row).partition("@")[2]
+    market = machine.markets.get(mp)
+    if not market or market["source"] not in ("github", "git"):
+        raise Failed(f"marketplace {mp} there has no git history to take {want} from")
+    if market["auto"] and not worker:
+        raise Failed(f"marketplace {mp} updates itself and would undo this: turn its autoUpdate off yourself first "
+                     "(/plugin, Marketplaces; pin-changes-claude-settings)")
+    record(entry)
+    check(row.mac, PUT_BACK_SH, f"putting {plugin_id(row)} {want} back",
+          {**plugin_env(row), "CLONE": market["clone"], "NAME": plugin_id(row).partition("@")[0], "WANT": want,
+           "WANT_RE": want.replace(".", "\\.")})
+    if market["auto"]:
+        for file in ("$HOME/.claude/settings.json", "$HOME/.claude/plugins/known_marketplaces.json"):
+            edit_json(row.mac, file, "market", mp, False)
+        held["set_market"] = mp
+        say(f"  turned automatic updates off for marketplace {mp} on {row.mac} (undo: `fleet doctor --unpin "
+            f"{row.item} --only {row.mac}`)")
+    return held
+
+
+def apply_unpin(row: Row, entry: dict) -> None:
+    if entry.get("set_noauto"):
+        edit_json(row.mac, "$HOME/.claude/settings.json", "noauto", "-", False)
+        say(f"  turned Claude Code's automatic updates back on on {row.mac}")
+    if entry.get("set_market"):
+        for file in ("$HOME/.claude/settings.json", "$HOME/.claude/plugins/known_marketplaces.json"):
+            edit_json(row.mac, file, "market", entry["set_market"], True)
+        say(f"  turned automatic updates back on for marketplace {entry['set_market']} on {row.mac}")
+
+
+def run_step(step: dict, up) -> dict:
+    """One planned change, with its skips: {"row", "status": done|skipped|failed, "why"}."""
+    row = Row(**step["row"])
+    out = {"row": step["row"], "status": "done", "why": ""}
+    try:
+        why = driver_in_the_way(row) if step["do"] != "unpin" else None
+        if why:
+            return {**out, "status": "skipped", "why": why}
+        if step["do"] == "fix":
+            apply_fix(row, up)
+        elif step["do"] == "pin":
+            set_held(row, apply_pin(row, step["want"]))
+        else:
+            apply_unpin(row, step["held"])
+            set_held(row, None)
+    except Failed as e:
+        return {**out, "status": "failed", "why": str(e)}
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
+        return {**out, "status": "failed", "why": f"{type(e).__name__}: {e}"[:200]}
+    return out
+
+
+def child(path: str, up=None) -> int:
+    """One worker's steps, in the process that holds its update lock. Results go to the file as each ends."""
+    if up is None:
+        from . import cli
+        up = cli.cmd_up
+    job = json.loads(Path(path).read_text())
+    with open(job["results"], "a") as out:
+        for step in job["steps"]:
+            out.write(json.dumps(run_step(step, up)) + "\n")
+            out.flush()
+    return 0
+
+
+def run_child(host: str, fd: int, steps: list[dict]) -> list[dict]:
+    with tempfile.TemporaryDirectory(prefix="fleet-fix-") as tmp:
+        job, results = Path(tmp) / "job.json", Path(tmp) / "results.jsonl"
+        results.touch()
+        job.write_text(json.dumps({"steps": steps, "results": str(results)}))
+        env = {**os.environ, "FLEET_UPDATE_FD": str(fd),
+               "PYTHONPATH": os.pathsep.join(filter(None, [str(config.ROOT), os.environ.get("PYTHONPATH")]))}
+        rc = subprocess.run([*CHILD, str(job)], env=env, pass_fds=[fd]).returncode
+        done = [json.loads(x) for x in results.read_text().splitlines()]
+    for step in steps[len(done):]:
+        done.append({"row": step["row"], "status": "failed", "why": f"the updating process ended early (exit {rc})"})
+    return done
+
+
+# ---------- taking turns ----------
+
+def _lane_on(host: str) -> str | None:
+    for x in lanes.all_leases():
+        if x["host"] == host and x["state"] in lanes.ACTIVE:
+            return x["id"]
+    return None
+
+
+def lock_worker(cfg: config.Config, host: str, fresh: bool = False):
+    """("ok", fd) with the worker's update lock held and no lane on it, else ("wait" | "offline", why, False)."""
+    with lanes.lock():
+        lane = _lane_on(host)
+        fd = None if lane else lanes.hold_update(host)
+    if lane:
+        return "wait", f"{host} has lane {lane}", False
+    if fd is None:
+        return "wait", f"{host} is being updated already", False
+    # A lane marked lost, or a start still ending, has no active lease: ask the worker itself.
+    view = probe.probe_host(host, cfg)
+    view.pop("_listed", None)
+    if not view.get("reachable"):
+        os.close(fd)
+        return "offline", f"{host} is offline: {view.get('error', 'no answer')}", False
+    if view.get("lanes_running") or view.get("lane_ids_new") or not view.get("lane_ids_ok", True):
+        os.close(fd)
+        return "wait", f"{host} still has a lane running or starting", False
+    return "ok", fd
+
+
+class Turns:
+    """Runs planned steps in order: this Mac's first, then one worker at a time under its lock."""
+
+    def __init__(self, cfg: config.Config, up, wait_max: float):
+        self.cfg, self.up, self.left, self.waited_out = cfg, up, wait_max, False
+
+    def local(self, step: dict) -> dict:
+        row = step["row"]
+        if step["do"] != "unpin" and row["item"] in ("fleet", "fleet-plugin"):
+            why = fleet_in_use()
+            if why:
+                return {"row": row, "status": "skipped", "why": why}
+        return run_step(step, self.up)
+
+    def worker(self, host: str, steps: list[dict]) -> list[dict]:
+        def skipped(why: str) -> list[dict]:
+            return [{"row": s["row"], "status": "skipped", "why": why} for s in steps]
+
+        try:
+            res, waited = waitroom.until_room(lambda _f: lock_worker(self.cfg, host), self.left, 3.0, False,
+                                              lambda m: say(f"fleet: {m}"))
+        except waitroom.NoRoom as e:
+            self.waited_out = self.waited_out or e.waited > 0
+            self.left = max(0.0, self.left - e.waited)
+            return skipped(f"busy: {e.why}")
+        self.left = max(0.0, self.left - waited)
+        if res[0] != "ok":
+            return skipped(res[1])
+        fd = res[1]
+        try:
+            return run_child(host, fd, steps)
+        finally:
+            os.close(fd)
+
+    def run(self, steps: list[dict]) -> list[dict]:
+        results = [self.local(s) for s in steps if s["row"]["mac"] == config.DRIVER]
+        by_host: dict[str, list[dict]] = {}
+        for s in steps:
+            if s["row"]["mac"] != config.DRIVER:
+                by_host.setdefault(s["row"]["mac"], []).append(s)
+        for host, todo in by_host.items():
+            say(f"\n{host}: {', '.join(NAMES[s['row']['item']] for s in todo)}")
+            results += self.worker(host, todo)
+        return results
+
+
+def take_fix_lock() -> int | None:
+    """The fleet-wide fix lock. None, after naming its holder, when another fix has it."""
+    inherited = os.environ.get("FLEET_FIX_LOCK_FD")
+    if inherited:
+        return int(inherited)
+    fd = lanes.hold_update(".fix")
+    if fd is None:
+        try:
+            who = (lanes.updating_dir() / ".fix").read_text().strip()
+        except OSError:
+            who = ""
+        say(f"fleet: another fix is running ({who or 'its process is unknown'}); nothing changed")
+        return None
+    os.ftruncate(fd, 0)
+    os.write(fd, f"pid {os.getpid()}: fleet doctor {' '.join(sys.argv[2:])}\n".encode())
+    return fd
+
+
+# ---------- reading ----------
+
+def current_rows(cfg: config.Config, only: set[str]) -> list[Row]:
+    names = [n for n in sorted(mesh.load_known()) if not only or n in only]
+    views = {n: probe.probe_host(n, cfg) for n in names}
+    offline = {n: v.get("error", "no answer") for n, v in views.items() if not v.get("reachable")}
+    return [r for r in versions.gather(cfg, names, offline) if not only or r.mac in only]
+
+
+def parse_only(text: str | None) -> set[str]:
+    names = {x.strip() for x in (text or "").split(",") if x.strip()}
+    if "this-mac" in names:
+        names = names - {"this-mac"} | {config.DRIVER}
+    unknown = names - set(mesh.load_known()) - {config.DRIVER}
+    if unknown:
+        raise ValueError(f"--only: not in the fleet: {', '.join(sorted(unknown))}")
+    return names
+
+
+def confirmed(yes: bool) -> bool:
+    if yes:
+        return True
+    if not update.has_tty():
+        say("No terminal here and no --yes: nothing changed.")
+        return False
+    return update.ask("Make these changes?")
+
+
+def undo(row: Row, old: str) -> str:
+    return f"fleet doctor --pin {SHOWN.get(row.item, row.item)}={old} --only {'this-mac' if row.mac == config.DRIVER else row.mac}"
+
+
+# ---------- --fix ----------
+
+def pull_fleet(row: Row) -> dict:
+    """The main Mac's checkout: fast-forward only, and only when it is clean and on main."""
+    out = {"row": row.__dict__, "status": "skipped", "why": ""}
+    st = update.checkout_state(config.ROOT, fetch=False)
+    if st["dirty"]:
+        return {**out, "why": f"{config.ROOT} has uncommitted changes; left alone"}
+    if st["branch"] != "main":
+        return {**out, "why": f"{config.ROOT} is on {st['branch']}, not main; left alone"}
+    why = fleet_in_use()
+    if why:
+        return {**out, "why": why}
+    head = update._git(config.ROOT, "rev-parse", "HEAD").stdout.strip()
+    record({"mac": row.mac, "item": "fleet", "project": "", "from": row.version, "to": row.latest, "commit": head})
+    pull = update._git(config.ROOT, "pull", "--ff-only", "--quiet", timeout=120)
+    if pull.returncode != 0:
+        return {**out, "status": "failed", "why": f"git pull --ff-only: {pull.stderr.strip()[:200]}"}
+    return {**out, "status": "done"}
+
+
+def restart(exe: str, args: argparse.Namespace, fd: int, done: list[dict]) -> None:
+    """Carry on in the new code, still holding the fix lock, without asking again."""
+    argv = [exe, "doctor", "--fix", "--yes"] + (["--only", args.only] if args.only else []) \
+        + (["--wait-max", args.wait_max] if args.wait_max else [])
+    os.set_inheritable(fd, True)
+    os.environ.update({REEXEC: json.dumps(done), "FLEET_FIX_LOCK_FD": str(fd)})
+    sys.stdout.flush()
+    os.execv(exe, argv)
+
+
+def new_plugin_cli() -> str | None:
+    """fleet's own code after its plugin was updated, when that plugin copy is what is running."""
+    if (config.ROOT / ".git").exists():
+        return None
+    for p in versions.read(config.DRIVER).plugins:
+        exe = Path(p.path) / "cli" / "fleet"
+        if p.id == versions.FLEET_PLUGIN and p.scope == "user" and exe.is_file():
+            return str(exe) if exe.parent.resolve() != config.ROOT else None
+    return None
+
+
+def report(results: list[dict], after: list[Row]) -> int:
+    now = {(r.mac, r.item, r.project): r for r in after}
+    failed = updated = 0
+    say("\nResult:")
+    for res in results:
+        row = Row(**res["row"])
+        fresh = now.get((row.mac, row.item, row.project))
+        status, why = res["status"], res["why"]
+        if status == "done" and (fresh is None or fresh.state not in ("current", "ahead")):
+            status, why = "failed", f"it ran, but the check still reads {fresh.state if fresh else 'nothing'}" \
+                + (f" ({fresh.version})" if fresh and fresh.version else "")
+        if status == "done":
+            updated += 1
+            old = row.version
+            if row.item == "lane-runner":
+                old = next((h["from"] for h in reversed(history())
+                            if h["mac"] == row.mac and h["item"] == row.item), row.version)
+            say(f"  updated  {label(row)}: {row.version} → {fresh.version}   undo: {undo(row, old)}")
+        else:
+            failed += status == "failed"
+            say(f"  {status:<8} {label(row)}: {why}")
+    if any(r["status"] == "done" and r["row"]["item"] == "lane-runner" for r in results):
+        say("The undo covers that item only, not the settings `fleet up` applies again.")
+    return 1 if failed else 0 if updated else -1
+
+
+def fix(args: argparse.Namespace, up) -> int:
+    cfg = config.load()
+    only = parse_only(args.only)
+    wait_max = parse_duration(args.wait_max) if args.wait_max else 0.0
+    fd = take_fix_lock()
+    if fd is None:
+        return 1
+    try:
+        done = json.loads(os.environ.pop(REEXEC, "null") or "null")
+        restarted = done is not None
+        os.environ.pop("FLEET_FIX_LOCK_FD", None)
+        rows = current_rows(cfg, only)
+        plan = [r for r in rows if r.state == "behind" and not (restarted and r.mac == config.DRIVER and
+                                                                r.item in ("fleet", "fleet-plugin"))]
+        for r in rows:
+            if r.state == "pinned":
+                say(f"Left alone: {label(r)} is {r.reason} at {r.version}.")
+            elif r.state == "unknown":
+                say(f"Left alone: {label(r)}: {r.reason}")
+        if not plan and not done:
+            say("Nothing is behind that fleet can tell; nothing to change.")
+            return 0
+        if plan and not restarted:
+            say("Plan:")
+            for r in plan:
+                say(f"  {label(r)}: {r.version} → {r.latest}")
+            if not confirmed(args.yes):
+                return 0
+        results = list(done or [])
+        # fleet first: everything after it runs on the new code.
+        mine = [r for r in plan if r.mac == config.DRIVER and r.item in ("fleet", "fleet-plugin")]
+        mine.sort(key=lambda r: r.item != "fleet")
+        turns = Turns(cfg, up, wait_max)
+        for r in mine:
+            res = pull_fleet(r) if r.item == "fleet" else turns.local({"do": "fix", "row": r.__dict__})
+            results.append(res)
+            if res["status"] == "done" and not restarted:
+                exe = str(config.ROOT / "fleet") if r.item == "fleet" else new_plugin_cli()
+                if exe:
+                    say("fleet itself changed; restarting on the new code.")
+                    restart(exe, args, fd, results)
+        results += turns.run([{"do": "fix", "row": r.__dict__} for r in plan if r not in mine])
+        rc = report(results, current_rows(cfg, only))
+        if rc < 0:
+            return 120 if turns.waited_out else 0
+        return rc
+    finally:
+        os.close(fd)
+
+
+# ---------- --pin and --unpin ----------
+
+def pin(args: argparse.Namespace, up) -> int:
+    cfg = config.load()
+    only = parse_only(args.only)
+    name, sep, want = (args.pin or args.unpin or "").partition("=")
+    if name not in PIN_NAMES or (args.pin and not (sep and want)) or (args.unpin and sep):
+        raise ValueError(f"--pin takes <item>=<version> and --unpin <item>, with item one of "
+                         f"{', '.join(k for k in PIN_NAMES if k != 'lane-runner')}")
+    if args.pin and PIN_NAMES[name] != "lane-runner" and not all(c.isalnum() or c in ".-" for c in want):
+        raise ValueError(f"bad version {want!r}")
+    item = PIN_NAMES[name]
+    fd = take_fix_lock()
+    if fd is None:
+        return 1
+    try:
+        rows = [r for r in current_rows(cfg, only) if r.item == item and r.project != "(deleted)"]
+        held = versions.held()
+        if args.unpin:
+            steps = []
+            for key, entry in held.items():
+                mac, held_item, project = key.split("|", 2)
+                if held_item == item and (not only or mac in only):
+                    row = next((r for r in rows if (r.mac, r.project) == (mac, project)),
+                               Row(mac, item, project, "", "", "pinned"))
+                    steps.append({"do": "unpin", "row": row.__dict__, "held": entry})
+            if not steps:
+                say(f"Nothing of {name} is pinned there.")
+                return 0
+        else:
+            if not rows:
+                say(f"No Mac here has {name}; nothing changed.")
+                return 1
+            steps = [{"do": "pin", "row": r.__dict__, "want": want} for r in rows]
+            say("Plan:")
+            for r in rows:
+                say(f"  {label(r)}: {r.version or '?'} → {want}, and held there")
+            if not confirmed(args.yes):
+                return 0
+        turns = Turns(cfg, up, parse_duration(args.wait_max) if args.wait_max else 0.0)
+        results = turns.run(steps)
+        say("\nResult:")
+        for res in results:
+            row = Row(**res["row"])
+            verb = ("unpinned" if args.unpin else "pinned") if res["status"] == "done" else res["status"]
+            say(f"  {verb:<8} {label(row)}" + (f": {res['why']}" if res["why"] else ""))
+        if any(r["status"] == "failed" for r in results):
+            return 1
+        if all(r["status"] == "skipped" for r in results):
+            return 120 if turns.waited_out else 0
+        return 0
+    finally:
+        os.close(fd)
+
+
+def run(args: argparse.Namespace, up) -> int:
+    """`fleet doctor --fix | --pin | --unpin`. `up` is `fleet up` (cli.cmd_up), so the lane runner's rollout is
+    that exact code path."""
+    return pin(args, up) if args.pin or args.unpin else fix(args, up)

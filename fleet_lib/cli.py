@@ -1003,6 +1003,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    if args.fix or args.pin or args.unpin:
+        if args.json:
+            raise ValueError("--json isn't for --fix, --pin or --unpin")
+        from . import fix
+        return fix.run(args, up=cmd_up)
+    if args.only or args.wait_max or args.yes:
+        raise ValueError("--only, --wait-max and --yes only apply with --fix, --pin or --unpin")
     cfg = config.load()
     collected = doctor.collect_workers() if args.collect else None
     jobs = []
@@ -1545,6 +1552,15 @@ def main(argv: list[str] | None = None) -> int:
     ins = add("insights", cmd_insights, "where parallelism is being lost, from the logs", True)
     ins.add_argument("--hours", type=float, default=24 * 7)
     dr = add("doctor", cmd_doctor, "check the driver, workers, lanes and logs; say what to fix", True)
+    change = dr.add_mutually_exclusive_group()
+    change.add_argument("--fix", action="store_true", help="update what is behind on every Mac, without disturbing running "
+                        "work: shows the plan and asks")
+    change.add_argument("--pin", metavar="ITEM=VERSION", help="put an older version back and hold it: lane=<sha>, "
+                        "claude-code=, fleet-plugin=, serial-build=, fleet=")
+    change.add_argument("--unpin", metavar="ITEM", help="stop holding it (undoes any setting --pin changed)")
+    dr.add_argument("--only", metavar="MAC,...", help="with --fix/--pin: only these Macs (this-mac is the main one)")
+    dr.add_argument("--wait-max", help="with --fix/--pin: wait up to this long for a worker's lanes to end")
+    dr.add_argument("--yes", action="store_true", help="with --fix/--pin: don't ask")
     dr.add_argument("--collect", action="store_true", help="pull a snapshot from each worker into state/logs/workers")
     dr.add_argument("--bundle", action="store_true", help="write a shareable tarball of logs and state (no keys)")
     dr.add_argument("--hours", type=float, default=24 * 7, help="history window (default 168)")

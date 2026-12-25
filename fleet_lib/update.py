@@ -1,7 +1,7 @@
 """fleet update: bring the whole fleet current after any change, then clear the hands-on steps doctor lists.
 
 1. Version: the fleet running here against the latest release on main (its plugin.json on GitHub).
-   fleet can't update the Claude Code plugin itself, so it says to run /plugin update. From a
+   `fleet doctor --fix` updates the Claude Code plugin, so it points there. From a
    contributor checkout it offers `git pull --ff-only` when the checkout is clean.
 2. Roll out: `fleet up` (the same code path, called, not copied) to every online worker.
 3. Hands-on steps, driven by doctor findings that carry a `step`, per worker, each asked y/N first
@@ -27,7 +27,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-from . import config, discover, doctor, remote
+from . import config, discover, doctor, remote, versions
 
 PLUGIN_ID = "fleet@mac-fleet"
 DEFAULT_SLUG = "DMG-Venture-Studio/mac-fleet"
@@ -446,10 +446,13 @@ def run(args: argparse.Namespace, up: Callable[[argparse.Namespace], int]) -> in
     else:
         print(f"fleet {running} here; couldn't read the latest release ({rep['latest_error'][:160]}). Carrying on.")
     roll_out = True
+    pinned = [k for k in versions.held() if k.startswith(f"{config.DRIVER}|fleet")]
+    if pinned:
+        print(f"fleet is pinned here ({versions.PINNED}); left alone.")
     if rep["install"] == "plugin":
-        if rep["behind"]:
-            print(f"The plugin is behind. In Claude Code run `/plugin update {PLUGIN_ID}` (fleet can't run that itself) "
-                  "and then run `fleet update` again.")
+        if rep["behind"] and not pinned:
+            print(f"The plugin is behind. Run `fleet doctor --fix --only this-mac` (it updates {PLUGIN_ID}), "
+                  "then `fleet update` again.")
             if args.check:
                 pass
             elif tty or args.yes:
@@ -475,7 +478,7 @@ def run(args: argparse.Namespace, up: Callable[[argparse.Namespace], int]) -> in
             print(f"Running from the {where}; couldn't tell how far behind {co['upstream']} it is.")
         else:
             print(f"Running from the {where}; {co['behind']} commit(s) behind {co['upstream']}.")
-            if not (args.check or args.no_pull) and (args.yes or (tty and ask(f"Pull them now (git pull --ff-only in {co['path']})?"))):
+            if not (args.check or args.no_pull or pinned) and (args.yes or (tty and ask(f"Pull them now (git pull --ff-only in {co['path']})?"))):
                 before = _git(config.ROOT, "rev-parse", "HEAD").stdout.strip()
                 pull = _git(config.ROOT, "pull", "--ff-only", "--quiet", timeout=120)
                 after = _git(config.ROOT, "rev-parse", "HEAD").stdout.strip()
@@ -487,7 +490,7 @@ def run(args: argparse.Namespace, up: Callable[[argparse.Namespace], int]) -> in
                     argv = ["update", "--no-pull"] + (["--only", args.only] if args.only else []) + (["--yes"] if args.yes else [])
                     _reexec(argv)
                     return 0  # only reached when _reexec is stubbed
-            elif not (args.check or args.no_pull):
+            elif not (args.check or args.no_pull or pinned):
                 print("Not pulling; the rollout uses the code as it is.")
 
     # 2. Roll out
