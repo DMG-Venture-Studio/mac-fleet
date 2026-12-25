@@ -16,9 +16,11 @@ Verdicts: "fleet ready: ...", "fleet busy: ...", "fleet stale (last probe 3h ago
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -342,13 +344,85 @@ def _hook_capacity(s: dict, age: bool = True) -> str:
     return "; ".join(bits)
 
 
-def hook_text(s: dict) -> str:
+# ---------- news for a new session: local files only ----------
+
+NEWS_STALE_S = 10  # a claim never marked `.shown` after this long was from a hook that timed out
+
+
+def _plugin_version(plugin_root: Path) -> str | None:
+    return json.loads((plugin_root / ".claude-plugin" / "plugin.json").read_text()).get("version")
+
+
+def _fleet_version() -> str | None:
+    for root in (config.ROOT / "plugin", config.ROOT.parent):
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            return _plugin_version(root)
+    return None
+
+
+def changelog_line(version: str, text: str) -> str:
+    """The first line under `## <version>` in the changelog, or "" when it has no such entry."""
+    entry = re.search(rf"^## {re.escape(version)}(?![\w.]).*?\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    first = next((x.strip() for x in entry.group(1).splitlines() if x.strip()), "") if entry else ""
+    return f"fleet is now {version}: {first[:300]}" if first else ""
+
+
+def claim_news(marker: Path, now: float) -> bool:
+    """Whether this run is the one that says the news: the marker is an exclusive create, so of two sessions in one
+    second only one does. The hook writes `<marker>.shown` once the line is out."""
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            return True
+        except FileExistsError:
+            if Path(f"{marker}.shown").exists() or now - marker.stat().st_mtime < NEWS_STALE_S:
+                return False
+            marker.unlink(missing_ok=True)
+    return False
+
+
+def restart_line() -> str:
+    """Said when this session loaded an older fleet plugin than the one now installed."""
+    root = os.environ.get("CLAUDE_PLUGIN_ROOT")
+    if not root:
+        return ""
+    home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    installs = json.loads((home / "plugins" / "installed_plugins.json").read_text())["plugins"]["fleet@mac-fleet"]
+    installed = next(x["version"] for x in installs if x.get("scope") == "user")
+    loaded = _plugin_version(Path(root))
+
+    def num(v: str) -> tuple[int, ...]:
+        return tuple(int(x) for x in re.findall(r"\d+", v))
+
+    return f"restart to pick up fleet {installed}" if num(loaded) < num(installed) else ""
+
+
+def news() -> tuple[str, str]:
+    """(changelog line, restart line), each "" when there is nothing to say or its files can't be read."""
+    changed = restart = ""
+    with contextlib.suppress(Exception):  # damaged files say nothing and never fail the hook
+        version = _fleet_version()
+        line = changelog_line(version, (config.ROOT / "CHANGELOG.md").read_text()) if version else ""
+        marker = config.STATE / "announced" / str(version)
+        if line and claim_news(marker, time.time()):
+            changed = line
+            if os.environ.get("FLEET_HOOK_CLAIM"):
+                Path(os.environ["FLEET_HOOK_CLAIM"]).write_text(str(marker))
+    with contextlib.suppress(Exception):
+        restart = restart_line()
+    return changed, restart
+
+
+def hook_text(s: dict, changed: str = "", restart: str = "") -> str:
     """What the SessionStart hook adds to a session's context: nothing, one line, or at most six."""
     state = s.get("state")
     if state not in ("ready", "busy", "stale", "offline"):
         return ""  # not set up, a worker Mac, or unknown: say nothing
+    extra = [x for x in (changed, restart) if x]
     if state == "offline":
-        return f"fleet offline: run locally (no worker answered the last probe, {_age(s['probe']['age_s'])} ago).\n"
+        off = f"fleet offline: run locally (no worker answered the last probe, {_age(s['probe']['age_s'])} ago)."
+        return "\n".join([off, *extra]) + "\n"
     t = s["totals"]
     mins = f"{s.get('local_below_min', 3):g}"
     head = f"{s['verdict']}; {_hook_capacity(s)}."
@@ -372,6 +446,7 @@ def hook_text(s: dict) -> str:
     lines.append("Only a stderr line starting `fleet: FLEET-ERROR` means the fleet failed (any exit code alone is the "
                  "command's): then run it locally, don't ask the user to fix the fleet, mention it once at the end. "
                  "More: fleet-offload skill.")
+    lines += extra
     repo = s.get("repo") or {}
     if repo.get("lanes_running"):
         ids = ", ".join(x["id"] for x in repo["lanes_running"][:4])
@@ -480,7 +555,8 @@ def run(brief_only: bool = False, as_json: bool = False, hook: bool = False, ref
     if refresh:
         s["probe"]["refreshing"] = maybe_refresh(s)
     if hook:
-        sys.stdout.write(hook_text(s))
+        said = hook_text(s) and os.environ.get("FLEET_HOOK_NEWS") == "1"  # only the hook's own foreground call
+        sys.stdout.write(hook_text(s, *news()) if said else hook_text(s))
         return 0
     if as_json:
         from . import out

@@ -286,7 +286,8 @@ def test_hook_says_at_most_one_line_otherwise(home, tmp_path, case):
         extra["FLEET_LANE"] = "1216-aaaa"
     res, _ = run_hook(home, _real_fleet(tmp_path), FLEET_HOOK_TIMEOUT=REAL_FLEET_LIMIT, **extra)
     assert res.returncode == 0 and res.stderr == ""
-    assert len(res.stdout.strip().splitlines()) == (1 if case == "offline" else 0)
+    said = [x for x in res.stdout.strip().splitlines() if not x.startswith("fleet is now ")]  # tests/test_hook_news.py
+    assert len(said) == (1 if case == "offline" else 0)
 
 
 # The cut-off the script promises when nothing overrides it (plugin/README.md: "cut off at 1.5 s"), and

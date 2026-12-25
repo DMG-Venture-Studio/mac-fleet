@@ -9,6 +9,7 @@
 # single-flight, so the next session gets an answer in time. FLEET_HOOK_REFRESH=0 turns that off,
 # and the background probe `fleet status` would start when the last probe is old.
 exec 2>/dev/null
+unset FLEET_HOOK_NEWS FLEET_HOOK_CLAIM  # only the foreground call below may claim a news line
 [ "${FLEET_HOOK:-1}" = 0 ] && exit 0
 [ -n "${FLEET_LANE:-}" ] && exit 0
 
@@ -27,7 +28,7 @@ case "$lower" in "$prefix"*) exit 0 ;; esac
 
 limit="${FLEET_HOOK_TIMEOUT:-1.5}"
 out="$(mktemp "${TMPDIR:-/tmp}/fleet-hook.XXXXXX")" || exit 0
-trap 'rm -f "$out" "$out.late"' EXIT
+trap 'rm -f "$out" "$out.late" "$out.claim"' EXIT
 
 # Too slow this time: finish the setup in the background for next time. One at a time; a lock
 # left by a warm-up that died is ignored after 10 minutes.
@@ -45,7 +46,7 @@ warm_up() {
 }
 
 set -m  # each job gets its own process group, so a timeout stops all of it (bin/fleet, uv, python)
-"$fleet" status --hook </dev/null >"$out" 2>/dev/null &
+FLEET_HOOK_NEWS=1 FLEET_HOOK_CLAIM="$out.claim" "$fleet" status --hook </dev/null >"$out" 2>/dev/null &
 pid=$!
 ( sleep "$limit"; : >"$out.late"; kill -9 -- "-$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
 dog=$!
@@ -59,4 +60,6 @@ if [ "$rc" != 0 ]; then
 fi
 # At most six lines, each kept short enough to read.
 head -n 6 "$out" | cut -c1-400
+# The news line is out: without this mark its claim lapses and a later session says it.
+[ -s "$out.claim" ] && : >"$(cat "$out.claim").shown"
 exit 0
