@@ -16,8 +16,8 @@ LIMIT = 5.0
 @pytest.mark.parametrize("entry", ["exec", "run"])
 def test_the_wait_for_this_mac_gets_only_what_is_left(provisioned, tmp_path, monkeypatch, entry, lane_wait):  # noqa: F811
     monkeypatch.chdir(provisioned)
-    t0, given = time.monotonic(), []
-    monkeypatch.setattr(cli, "_decide", lambda *a, **k: FULL if time.monotonic() - t0 < lane_wait else GONE)
+    full_until, given = time.monotonic() + lane_wait, []
+    monkeypatch.setattr(cli, "_decide", lambda *a, **k: FULL if time.monotonic() < full_until else GONE)
 
     def admit(cpus, wait_max_s, *a):
         given.append(wait_max_s)
