@@ -369,64 +369,95 @@ def apply_fix(row: Row, up) -> None:
         return
 
 
-def apply_pin(row: Row, want: str) -> dict:
-    """Put `want` back on one Mac; returns what `held.json` keeps, settings changes included."""
-    held: dict = {"version": want}
-    entry = {"mac": row.mac, "item": row.item, "project": row.project, "scope": row.scope,
-             "from": row.version, "to": want}
-    worker = row.mac != config.DRIVER
+def apply_pin(row: Row, want: str) -> None:
+    """Put `want` back on one Mac and hold it. Whatever refuses it refuses first; then `held.json` says what is held and
+    which settings go off for it, before either is touched, so a pin killed midway can be repeated or undone."""
+    turned: dict = {}
     if row.item == "lane-runner":
-        kept = list((versions.state_dir() / "lane").glob(f"{want}*")) if len(want) >= 12 else []
-        if not worker or len(kept) != 1:
-            raise Failed(f"no lane runner {want[:12]} is kept under {versions.state_dir() / 'lane'}")
-        held["version"] = kept[0].name
-        entry.update({"from": keep_lane(lane_read(row.mac)), "to": kept[0].name})
-        record(entry)
+        want, put = lane_pin(row, want)
+    elif row.item == "fleet":
+        put = fleet_pin(row, want)
+    else:
+        machine = look(row)
+        if row.item != "claude-code":
+            turned = plugin_pin_settings(row, want, machine)
+        elif not machine.noauto:
+            if row.mac == config.DRIVER:
+                raise Failed(f"Claude Code would update itself back: set {NOAUTO} to \"1\" yourself first "
+                             "(pin-changes-claude-settings)")
+            turned = {"set_noauto": True}
+
+        def put() -> None:
+            put_back(row, want, machine)
+
+    before = versions.held().get(versions.held_key(row.mac, row.item, row.project))
+    earlier = {k: v for k, v in (before or {}).items() if k.startswith("set_")}  # what an earlier pin turned off
+    set_held(row, {**earlier, **turned, "version": want})
+    try:
+        automatic(row, turned, False)  # first, so no update can land between putting the version back and holding it
+        put()
+    except Exception as e:
+        try:
+            automatic(row, turned, True)
+        except Exception:  # the Mac is gone: the record stays, so `--unpin` can still turn them back on
+            raise e from None
+        set_held(row, before)
+        raise
+
+
+def pin_record(row: Row, now: str, to: str, **more) -> None:
+    record({"mac": row.mac, "item": row.item, "project": row.project, "scope": row.scope, "from": now, "to": to, **more})
+
+
+def lane_pin(row: Row, want: str):
+    kept = list((versions.state_dir() / "lane").glob(f"{want}*")) if len(want) >= 12 else []
+    if row.mac == config.DRIVER or len(kept) != 1:
+        raise Failed(f"no lane runner {want[:12]} is kept under {versions.state_dir() / 'lane'}")
+
+    def put() -> None:
+        pin_record(row, keep_lane(lane_read(row.mac)), kept[0].name)
         lane_install(row.mac, kept[0].read_bytes())
-        return held
-    if row.item == "fleet":
-        commit = next((h["commit"] for h in reversed(history())
-                       if h.get("item") == "fleet" and h.get("from") == want and h.get("commit")), None)
-        if not commit:
-            raise Failed(f"fleet doctor --fix never replaced fleet {want} here, so it has no commit to go back to")
-        why = checkout_in_the_way()
-        if why:
-            raise Failed(why)
-        own = update._git(config.ROOT, "rev-list", "--count", "@{u}..HEAD")
-        if own.returncode != 0 or own.stdout.strip() != "0":
-            raise Failed(f"main in {config.ROOT} has commits its upstream doesn't, or no upstream; putting it back would "
-                         "take them off the branch, so it is left alone")
-        entry["commit"] = update._git(config.ROOT, "rev-parse", "HEAD").stdout.strip()
-        record(entry)
+
+    return kept[0].name, put
+
+
+def fleet_pin(row: Row, want: str):
+    commit = next((h["commit"] for h in reversed(history())
+                   if h.get("item") == "fleet" and h.get("from") == want and h.get("commit")), None)
+    if not commit:
+        raise Failed(f"fleet doctor --fix never replaced fleet {want} here, so it has no commit to go back to")
+    why = checkout_in_the_way()
+    if why:
+        raise Failed(why)
+    own = update._git(config.ROOT, "rev-list", "--count", "@{u}..HEAD")
+    if own.returncode != 0 or own.stdout.strip() != "0":
+        raise Failed(f"main in {config.ROOT} has commits its upstream doesn't, or no upstream; putting it back would "
+                     "take them off the branch, so it is left alone")
+
+    def put() -> None:
+        pin_record(row, row.version, want, commit=update._git(config.ROOT, "rev-parse", "HEAD").stdout.strip())
         res = update._git(config.ROOT, "reset", "--keep", commit, timeout=60)
         if res.returncode != 0:
             raise Failed(f"git reset --keep: {res.stderr.strip()[:200]}")
-        return held
-    machine = look(row)
-    if row.item == "claude-code":
-        if not machine.noauto and not worker:
-            raise Failed(f"Claude Code would update itself back: set {NOAUTO} to \"1\" yourself first "
-                         "(pin-changes-claude-settings)")
-        turned = {} if machine.noauto else {"set_noauto": True}
-    else:
-        turned = plugin_pin_settings(row, want, machine)
-    # Automatic updates go off first, so none can land between putting the version back and holding it.
-    automatic(row, turned, False)
-    try:
-        now = installed(row, look(row))
-        if now != want:
-            record({**entry, "from": now})
-            if row.item == "claude-code":
-                claude_install(row.mac, want, now)
-            else:
-                on_clone(row, "put", machine.markets[plugin_id(row).partition("@")[2]], want)
+
+    return put
+
+
+def put_back(row: Row, want: str, machine: versions.Machine) -> None:
+    """Install Claude Code or a plugin at `want`, and see that it is there."""
+    market = machine.markets.get(plugin_id(row).partition("@")[2])
+    now = installed(row, look(row))
+    if now != want:
+        pin_record(row, now, want)
+        if row.item == "claude-code":
+            claude_install(row.mac, want, now)
+        else:
+            on_clone(row, "put", market, want)
         now = installed(row, look(row))
         if now != want:
             raise Failed(f"{want} was put back, but {now or 'nothing'} is there")
-    except Exception:
-        automatic(row, turned, True)
-        raise
-    return {**held, **turned}
+    elif row.item != "claude-code":
+        on_clone(row, "restore", market)  # an earlier put-back may have been cut off after installing it
 
 
 def plugin_pin_settings(row: Row, want: str, machine: versions.Machine) -> dict:
@@ -442,7 +473,8 @@ def plugin_pin_settings(row: Row, want: str, machine: versions.Machine) -> dict:
 
 
 def automatic(row: Row, settings: dict, on: bool) -> None:
-    """Turn the automatic updates a pin's `settings` name off, or back on."""
+    """Turn the automatic updates a pin's `settings` name off, or back on. `held.json` names them the whole time they are
+    off: written before they go off, cleared after they are back on."""
     word, tail = ("back on", "") if on else ("off", f" (undo: `fleet doctor --unpin {row.item} --only {row.mac}`)")
     if settings.get("set_noauto"):
         edit_json(row.mac, "$HOME/.claude/settings.json", "noauto", "-", not on)
@@ -484,9 +516,7 @@ def run_step(step: dict, up) -> dict:
             apply_fix(row, up)
             out["row"] = row.__dict__  # with the version it really had
         elif step["do"] == "pin":
-            before = versions.held().get(versions.held_key(row.mac, row.item, row.project), {})
-            undo_later = {k: v for k, v in before.items() if k.startswith("set_")}  # settings an earlier pin changed
-            set_held(row, {**undo_later, **apply_pin(row, step["want"])})
+            apply_pin(row, step["want"])
         else:
             apply_unpin(row, step["held"])
             set_held(row, None)

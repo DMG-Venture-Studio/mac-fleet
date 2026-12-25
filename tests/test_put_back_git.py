@@ -100,7 +100,7 @@ def in_place(m):
 HOME = ("main", "", "topic", False)
 
 
-@pytest.mark.parametrize("how", ["before", "during", "after"])
+@pytest.mark.parametrize("how", ["during", "after"])  # after one call is before the next
 @pytest.mark.parametrize("again", ["put", "restore"])
 def test_a_put_back_cut_off_at_any_call_is_repaired_by_the_next(plugin, how, again):
     res, calls = script(plugin, "put")
