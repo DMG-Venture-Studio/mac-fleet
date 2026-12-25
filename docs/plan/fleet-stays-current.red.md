@@ -40,3 +40,26 @@ Attempts that found nothing:
 - [T4] A pin surviving `fleet update`: ran `tests/test_fix.py`; a pinned fleet plugin was left alone and reported.
 - [T4] An ended driver holding an update back: a `claude/versions/... --print` process was seen while listed and gone once it ended.
 - A driver missed because `ps` shortens long command lines without a terminal: measured on this Mac; it does not (longest line 4,873 characters with and without `-ww`).
+
+Red run: 2026-12-25, 18 attempts, 3 findings. Source: `red-fleet-stays-current-2026-12-25-2`. Delta run. Cut from `0f3adde`. Cost: 14m 8s, 250,492 tokens.
+
+- red-folder-marketplace-edits-lost: When a plugin's marketplace is a folder on this Mac, `--fix` now runs the clone script in that folder, which is the user's own checkout. If a merge there has a conflict, the script leaves its put-back mark behind. The next `--fix` then runs `git checkout -f` and permanently discards the user's uncommitted work, although both runs report the plugin as "left alone". Kind: `the put-back's repair runs in the user's own folder and discards work`. Test: `tests/test_red_fsc2_folder_marketplace_edits_lost.py@db9bfbc6ce1c4572735b6004198b250efb735612`. Reproduce: `uv run --group dev pytest tests/test_red_fsc2_folder_marketplace_edits_lost.py -q -p no:cacheprovider`.
+- red-undo-account-wide-moves-projects: The undo printed for an account-wide serial-build is `--pin serial-build=<old> --only <mac>`, with nothing to say it means the account's install. Running it also downgrades and pins a project's own serial-build on that Mac, which the fix never touched. Kind: `the printed undo does not put back just that item`. Test: `tests/test_red_fsc2_undo_account_wide_moves_projects.py@cc00511979907522e9e3851044fc478caf61e9a4`. Reproduce: `uv run --group dev pytest tests/test_red_fsc2_undo_account_wide_moves_projects.py -q -p no:cacheprovider`.
+- red-two-scopes-in-one-project: When one project holds serial-build twice (the committed `project` install and a person's own `local` one), both now share one key. `--fix` drops the second from the plan without a word, leaves it behind, and reports the first, which it did update, as failed. Kind: `a planned item is dropped without a word`. Test: `tests/test_red_fsc2_two_scopes_in_one_project.py@4a7c0e9a8835711c1519d0c990ebe49603692a30`. Reproduce: `uv run --group dev pytest tests/test_red_fsc2_two_scopes_in_one_project.py -q -p no:cacheprovider`.
+
+Attempts that found nothing:
+- The 18 earlier findings: ran every `tests/test_red_fsc_*.py` with the gate's `test_fix`, `test_versions`, `test_hook_news`, `test_put_back_git`, `test_pin_cut_off`, `test_pin_holds`, `test_undo_just_that` and `test_deploy_cut_off`; 246 passed.
+- A worker that goes offline between the check and the fix: ran `tests/test_fix.py` and read the new per-worker error handling; the worker is reported and the next one still gets its turn.
+- A lane that starts as its worker is being updated: ran `tests/test_fix.py`; every placer refused.
+- Two fixes at once: 20 threads asked for the fix lock while it was held; none got it.
+- An update killed halfway: ran `tests/test_put_back_git.py` and `tests/test_pin_cut_off.py`, which cut at every call; all repaired for a marketplace Claude Code cloned itself. The folder marketplace case is a finding above.
+- A worker with a full disk: ran `tests/test_deploy_cut_off.py`; every file stayed whole, old or new.
+- A version newer than the latest, or one that cannot be read: ran `tests/test_versions.py` and read the new comparison; ahead and unknown are both left alone.
+- A marketplace that is private or gone: ran `tests/test_versions.py` and `tests/test_undo_just_that.py`; it reads unknown or is left alone.
+- A project folder that was deleted but is still listed: ran `tests/test_versions.py`; it reads unknown.
+- Claude Code updating itself during the fix or a pin: ran `tests/test_fix.py`, with the self-update landing before each of nine calls; never downgraded, and the pin held.
+- A changelog with no entry, or a very long one: ran `tests/test_hook_news.py`; nothing said, or one short line.
+- Two sessions starting in the same second after an update: six processes raced for one lapsed claim, 15 rounds; exactly one won each time.
+- A secret in a worker's environment appearing in the report: ran the planted-secret tests in `tests/test_fix.py` and `tests/test_versions.py`; it never appeared.
+- Pins sharing one marketplace's automatic updates: 12 random sequences of eight pins, failing pins and unpins over an account-wide install and two project installs. Updates were off exactly while something was held, and the record always said so.
+- A marketplace clone whose branch has a slash in its name: put a version back; the clone returned to `feature/x`.
