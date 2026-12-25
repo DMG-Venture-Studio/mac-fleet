@@ -226,7 +226,7 @@ def save_held(d: dict) -> None:
 def set_held(row: Row, value: dict | None) -> None:
     """Under the fix lock, which its child inherits the protection of: one writer at a time."""
     d = versions.held()
-    key = versions.held_key(row.mac, row.item, row.project)
+    key = versions.row_key(row)
     if value is None:
         d.pop(key, None)
     else:
@@ -292,8 +292,8 @@ def look(row: Row) -> versions.Machine:
 def installed(row: Row, m: versions.Machine) -> str:
     if row.item == "claude-code":
         return m.claude
-    return next((p.version for p in m.plugins if p.id == plugin_id(row) and p.project == row.project
-                 and (not row.scope or p.scope == row.scope)), "")
+    return next((p.version for p in m.plugins if p.id == plugin_id(row) and (not row.scope or p.scope == row.scope)
+                 and (row.scope in versions.PER_MAC or p.project == row.project)), "")
 
 
 class Moved(Failed):
@@ -390,7 +390,7 @@ def apply_pin(row: Row, want: str) -> None:
         def put() -> None:
             put_back(row, want, machine)
 
-    before = versions.held().get(versions.held_key(row.mac, row.item, row.project))
+    before = versions.held().get(versions.row_key(row))
     earlier = {k: v for k, v in (before or {}).items() if k.startswith("set_")}  # what an earlier pin turned off
     set_held(row, {**earlier, **turned, "version": want})
     try:
@@ -466,6 +466,10 @@ def plugin_pin_settings(row: Row, want: str, machine: versions.Machine) -> dict:
     market = machine.markets.get(mp)
     if not market or market["source"] not in ("github", "git"):
         raise Failed(f"marketplace {mp} there has no git history to take {want} from")
+    files = machine.updates.get(mp)
+    if files:
+        raise Failed(f"{', '.join(files)} sets autoUpdate for marketplace {mp}, which would undo this, and fleet never "
+                     "changes a project's settings: turn it off there first (pin-changes-claude-settings)")
     if market["auto"] and row.mac == config.DRIVER:
         raise Failed(f"marketplace {mp} updates itself and would undo this: turn its autoUpdate off yourself first "
                      "(/plugin, Marketplaces; pin-changes-claude-settings)")
@@ -485,10 +489,21 @@ def automatic(row: Row, settings: dict, on: bool) -> None:
         say(f"  turned automatic updates {word} for marketplace {settings['set_market']} on {row.mac}{tail}")
 
 
-def apply_unpin(row: Row, entry: dict) -> None:
+def apply_unpin(row: Row) -> None:
+    d, key = versions.held(), versions.row_key(row)
+    entry = d.get(key, {})
     if row.item in ("fleet-plugin", "serial-build"):
         on_clone(row, "restore", market_of(row))  # the pin may have been cut off
+    # Pins of the same plugin in other projects need its marketplace's updates off too: the last one turns them on.
+    others = [k for k in d if k != key and k.startswith(versions.held_key(row.mac, row.item))]
+    if entry.get("set_market") and others:
+        d[others[0]]["set_market"] = entry["set_market"]
+        d.pop(key)
+        save_held(d)
+        say(f"  automatic updates stay off on {row.mac} while {row.item} is pinned in another project")
+        return
     automatic(row, entry, True)
+    set_held(row, None)
 
 
 def attempt(row: dict, change) -> dict:
@@ -518,8 +533,7 @@ def run_step(step: dict, up) -> dict:
         elif step["do"] == "pin":
             apply_pin(row, step["want"])
         else:
-            apply_unpin(row, step["held"])
-            set_held(row, None)
+            apply_unpin(row)
         return out
 
     return attempt(step["row"], change)
@@ -720,17 +734,18 @@ def new_plugin_cli() -> str | None:
     return None
 
 
-def place_of(row: Row) -> tuple[str, str, str]:
-    return row.mac, row.item, row.project
+def one_each(rows: list[Row]) -> list[Row]:
+    """One row per install: an account-wide plugin has a row in each project that enables it."""
+    return list({versions.row_key(r): r for r in reversed(rows)}.values())[::-1]
 
 
 def report(results: list[dict], after: list[Row]) -> int:
-    now = {place_of(r): r for r in after}
+    now = {versions.row_key(r): r for r in after}
     failed = updated = 0
     say("\nResult:")
     for res in results:
         row = Row(**res["row"])
-        fresh = now.get(place_of(row))
+        fresh = now.get(versions.row_key(row))
         status, why = res["status"], res["why"]
         # A newer latest may be out by now: what counts is that the planned one, or a later one, is there.
         there = fresh and (fresh.state in ("current", "ahead") or
@@ -766,11 +781,11 @@ def fix(args: argparse.Namespace, up) -> int:
         done, planned = (before["done"], [Row(**r) for r in before["planned"]]) if restarted else ([], [])
         os.environ.pop("FLEET_FIX_LOCK_FD", None)
         rows = current_rows(cfg, only)
-        finished = {place_of(Row(**d["row"])) for d in done}
-        plan = [r for r in rows if r.state == "behind" and place_of(r) not in finished]
+        finished = {versions.row_key(Row(**d["row"])) for d in done}
+        plan = one_each([r for r in rows if r.state == "behind" and versions.row_key(r) not in finished])
         for r in rows:
             if r.state == "pinned":
-                say(f"Left alone: {label(r)} is {r.reason} at {r.version}.")
+                say(f"Left alone: {label(r)} is {r.reason}" + (f" at {r.version}." if r.reason == versions.PINNED else "."))
             elif r.state == "unknown":
                 say(f"Left alone: {label(r)}: {r.reason}")
         if not plan and not done:
@@ -784,11 +799,11 @@ def fix(args: argparse.Namespace, up) -> int:
                 return 0
         results = list(done)
         # What the plan listed before the restart gets a result too, when there is nothing left to do for it.
-        left = {place_of(r) for r in plan} | finished
-        now = {place_of(r): r for r in rows}
+        left = {versions.row_key(r) for r in plan} | finished
+        now = {versions.row_key(r): r for r in rows}
         for r in planned:
-            if place_of(r) not in left:
-                fresh = now.get(place_of(r))
+            if versions.row_key(r) not in left:
+                fresh = now.get(versions.row_key(r))
                 results.append({"row": r.__dict__, "status": "skipped", "why":
                                 f"after the restart it reads {fresh.state} {fresh.version}".strip()
                                 + (f" ({fresh.reason})" if fresh.reason else "") if fresh else
@@ -830,16 +845,16 @@ def pin(args: argparse.Namespace, up) -> int:
     if fd is None:
         return 1
     try:
-        rows = [r for r in current_rows(cfg, only) if r.item == item and r.project != "(deleted)"]
+        rows = one_each([r for r in current_rows(cfg, only) if r.item == item and r.project != "(deleted)"])
         held = versions.held()
         if args.unpin:
             steps = []
-            for key, entry in held.items():
+            for key in held:
                 mac, held_item, project = key.split("|", 2)
                 if held_item == item and (not only or mac in only):
-                    row = next((r for r in rows if (r.mac, r.project) == (mac, project)),
+                    row = next((r for r in rows if versions.row_key(r) == key),
                                Row(mac, item, project, "", "", "pinned"))
-                    steps.append({"do": "unpin", "row": row.__dict__, "held": entry})
+                    steps.append({"do": "unpin", "row": row.__dict__})
             if not steps:
                 say(f"Nothing of {name} is pinned there.")
                 return 0

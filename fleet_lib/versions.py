@@ -52,6 +52,21 @@ my $settings = slurp("$home/.claude/settings.json") || {};
 out("channel", $settings->{autoUpdatesChannel} || "latest");
 out("noauto", 1) if (($settings->{env} || {})->{DISABLE_AUTOUPDATER} || "") =~ /^(?:1|true|yes|on)$/i;
 
+# Settings files of a project that turn a marketplace's own updates on: `--pin` never changes those.
+sub overrides {
+  my ($d) = @_;
+  return if Cwd::realpath($d) eq Cwd::realpath($home);
+  for my $name ("mac-fleet", "serial-build-harness") {
+    for my $f ("$d/.claude/settings.local.json", "$d/.claude/settings.json") {
+      my $j = slurp($f); my $e = ref $j eq "HASH" ? $j->{extraKnownMarketplaces} : undef;
+      my $m = ref $e eq "HASH" ? $e->{$name} : undef;
+      next unless ref $m eq "HASH" && exists $m->{autoUpdate};
+      out("updates", $name, $f) if $m->{autoUpdate};
+      last;  # the first file that says decides
+    }
+  }
+}
+
 sub plugins { my $t = claude("plugin list --json"); return undef unless defined $t; my $j = json($t); return ref $j eq "ARRAY" ? $j : undef }
 sub row { my ($p) = @_; out("plugin", $p->{id}, $p->{version}, $p->{scope}, $p->{projectPath}, $p->{installPath}) }
 my $all = plugins();
@@ -68,11 +83,12 @@ else {
   for my $dir (grep { -d $_ } @ARGV) { $dirs{$dir} ||= {} }
   for my $dir (sort keys %dirs) {
     next unless chdir $dir;
+    my $top = qx(git rev-parse --show-toplevel 2>/dev/null); chomp $top;
+    overrides($_) for $dir, ($top && Cwd::realpath($top) ne Cwd::realpath($dir) ? $top : ());
     my $here = plugins();
     if (!$here) { out("error", "serial-build", "`claude plugin list --json` failed in $dir"); next }
     # Claude Code resolves a folder inside a repository to its root: a record here that the root's shadows is
     # one no session loads and no update reaches, so it is left out.
-    my $top = qx(git rev-parse --show-toplevel 2>/dev/null); chomp $top;
     my %shadowed;
     if ($top && Cwd::realpath($top) ne Cwd::realpath($dir)) {
       for (@$here) { $shadowed{$_->{id}} = 1 if $_->{projectPath} && Cwd::realpath($_->{projectPath}) eq Cwd::realpath($top) }
@@ -126,12 +142,13 @@ class Machine:
     plugins: list[Plugin] = None
     gone: list[str] = None
     markets: dict = None
+    updates: dict = None  # {marketplace: [project settings files that turn its updates on]}
     errors: dict = None
     unreachable: str = ""
 
     def __post_init__(self):
         self.plugins, self.gone = self.plugins or [], self.gone or []
-        self.markets, self.errors = self.markets or {}, self.errors or {}
+        self.markets, self.errors, self.updates = self.markets or {}, self.errors or {}, self.updates or {}
 
 
 def parse(name: str, text: str) -> Machine:
@@ -154,6 +171,9 @@ def parse(name: str, text: str) -> Machine:
             m.gone.append(f[2])
         elif f[0] == "market" and len(f) > 5:
             m.markets[f[1]] = {"source": f[2], "where": f[3], "auto": f[4] == "1", "clone": f[5]}
+        elif f[0] == "updates" and len(f) > 2:
+            if f[2] not in m.updates.setdefault(f[1], []):
+                m.updates[f[1]].append(f[2])
         elif f[0] == "error" and len(f) > 2:
             m.errors[f[1]] = f[2]
     return m
@@ -258,6 +278,29 @@ def held_key(mac: str, item: str, project: str = "") -> str:
     return f"{mac}|{item}|{project}"
 
 
+PER_MAC = ("user", "managed")  # one install for the whole account, whichever projects show it
+
+
+def row_key(row: Row) -> str:
+    """What a pin, a plan and a result are about: one install. Projects sharing an account-wide one share its key."""
+    return held_key(row.mac, row.item, "" if row.scope in PER_MAC else row.project)
+
+
+def show_pins(rows: list[Row], held: dict) -> list[Row]:
+    """Mark the pinned rows, and say so when a pinned item has since moved to another version."""
+    for r in rows:
+        pin = held.get(row_key(r))
+        if pin is None:
+            continue
+        want = str(pin.get("version") or "")
+        if r.item == "lane-runner":
+            want = want[:12]
+        holds = bool(r.version) and (want == r.version or semver.compare(want, r.version) == 0)
+        r.state, r.reason = "pinned", PINNED if holds else \
+            f"{PINNED} at {want}, but {r.version or 'no readable version'} is there: --pin it again, or --unpin it"
+    return rows
+
+
 def machine_rows(m: Machine, latest_claude, latest_plugin, lane_latest: str, held: dict) -> list[Row]:
     """One row per item on this Mac. `latest_claude(channel)` and `latest_plugin(id, market)` give (version, why)."""
     worker = m.name != config.DRIVER
@@ -285,10 +328,7 @@ def machine_rows(m: Machine, latest_claude, latest_plugin, lane_latest: str, hel
     v, why = latest_claude(m.channel)
     rows.append(Row(m.name, "claude-code", "", m.claude, v or "",
                     *judge(m.claude, v or "", m.errors.get("claude-code") if not m.claude else why)))
-    for r in rows:
-        if held_key(r.mac, r.item, r.project) in held:
-            r.state, r.reason = "pinned", PINNED
-    return rows
+    return show_pins(rows, held)
 
 
 def _some(paths: list[str], n: int = 3) -> str:
@@ -346,9 +386,7 @@ def checkout_row() -> Row | None:
     v = update.running_version() or ""
     lv, why = fleet_latest()
     r = Row(config.DRIVER, "fleet", "", v, lv or "", *judge(v, lv or "", "" if lv else why[:160]))
-    if held_key(r.mac, r.item) in held():
-        r.state, r.reason = "pinned", PINNED
-    return r
+    return show_pins([r], held())[0]
 
 
 def project_dirs(cfg: config.Config) -> list[str]:

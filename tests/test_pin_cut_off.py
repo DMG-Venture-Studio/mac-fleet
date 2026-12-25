@@ -40,8 +40,7 @@ sys.exit(fix.run_step(step, None)["status"] != "done")
 
 def step(m, do, row, cut=-1):
     want = {"claude-code": "1.0.0", "serial-build": "1.0.0"}.get(row.item, "")
-    job = json.dumps({"do": do, "row": row.__dict__, "want": want, "held": versions.held().get(
-        versions.held_key(row.mac, row.item, row.project), {})})
+    job = json.dumps({"do": do, "row": row.__dict__, "want": want})
     res = subprocess.run([sys.executable, "-c", CHILD, job, str(cut), str(m.root / "calls")], capture_output=True,
                          text=True, env={**os.environ, "PYTHONPATH": str(config.ROOT)})
     return res, int((m.root / "calls").read_text())
