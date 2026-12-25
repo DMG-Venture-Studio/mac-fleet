@@ -140,7 +140,6 @@ def start_waiting(handle: str, job: dict, keep: bool, wait_max_s: float, fresh: 
 
     From its start on the record is the placer's, so its pid goes in a file of its own. The placer starts with the
     stop signals blocked and takes them once it can act on them: a stop that comes sooner waits, it is not lost."""
-    lanes.check_id(handle)  # it may become a lane
     _claim(handle)
     d = _dir(handle)
     shutil.rmtree(d, ignore_errors=True)

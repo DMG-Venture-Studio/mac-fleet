@@ -32,9 +32,9 @@ case " $("$L" features 2>/dev/null </dev/null) " in *" docker-check "*) "$L" doc
 B=$(sysctl -n kern.boottime 2>/dev/null </dev/null | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p'); [ -n "$B" ] || B=$(awk '/^btime/ {print $2}' /proc/stat 2>/dev/null </dev/null); echo "boot_ts=$B"
 D="$HOME/.fleet/lanes"; IDS=; OK=1; N=0
 if [ -d "$D" ]; then IDS=$(ls -1 "$D" 2>/dev/null </dev/null) || OK=0; fi
-TS=$(tmux list-sessions -F '#{session_name}' 2>/dev/null </dev/null); NOW=$(date +%s)
+TS=$(tmux list-sessions -F '#{session_name}' 2>/dev/null </dev/null | tr + .); NOW=$(date +%s)
 # A lane counts while its session is alive, whatever its state, and one `starting` for under 600 s without
-# one: the lane runner's `lane_active`. No process per folder: a worker holds hundreds of finished ones.
+# one: the lane runner's `lane_active`, which names a session with `+` for each dot in the id. No process per folder: a worker holds hundreds of finished ones.
 SL="
 $TS
 "
