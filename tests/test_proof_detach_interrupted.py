@@ -61,10 +61,12 @@ def _interrupt(tmp_path, script, fake, sig, group, **env):
     (tmp_path / "fleet").write_text(fake.replace("HOLD\n", reap.hold(tmp_path / "go", 0.1) + "\n"))
     (tmp_path / "fleet").chmod(0o755)
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    temp = tmp_path.with_name(tmp_path.name + "-tmp")  # outside the checkout: the proofs refuse a temp folder inside it,
+    temp.mkdir()  # and Linux's mktemp follows TMPDIR where macOS's does not
     with open(tmp_path / "out", "w") as out:
         proc = subprocess.Popen(["sh", str(tmp_path / "tests" / script)], stdout=out, stderr=out, start_new_session=True,
                                 preexec_fn=_default_signals,
-                                env={**os.environ, "TMPDIR": str(tmp_path), **env})
+                                env={**os.environ, "TMPDIR": str(temp), **env})
     try:
         end = time.time() + 60
         while not (tmp_path / "starting").exists():
