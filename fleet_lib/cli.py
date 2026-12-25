@@ -471,7 +471,6 @@ def _blocking_admitted(args: argparse.Namespace, make_job, prepare, after, admit
         """Wait for this Mac to be free of load before a run starts here; None when it may go."""
         if getattr(args, "here", False):
             return None
-        wait_max = wait.parse_duration(getattr(args, "wait_max", None) or "30m")
         if getattr(args, "detach", False):
             load = localmac.read_load()
             if load and localmac.load_verdict(*load, cfg_.load_max_per_core, localmac.recent_local_threads())["safe"] is False:
@@ -479,13 +478,17 @@ def _blocking_admitted(args: argparse.Namespace, make_job, prepare, after, admit
                 if queued is not None:
                     return queued
         try:
-            admitted.append(loadguard.admit(lanes.lease_cpus(job), wait_max, note, getattr(args, "interval", 3.0), cfg_))
+            admitted.append(loadguard.admit(lanes.lease_cpus(job), wait_left(), note, getattr(args, "interval", 3.0), cfg_))
         except loadguard.MainMacBusy as e:
             return done({"dispatched": False, "state": "main_mac_busy", "exit": wait.NOTHING_FITS, "why": str(e)})
         return None
 
     def wait_max_s() -> float:
         return wait.parse_duration(getattr(args, "wait_max", None) or "30m")
+
+    def wait_left() -> float:
+        """What is left of --wait-max: one limit for the whole call, the wait for a lane and for this Mac together."""
+        return max(0.0, wait_max_s() - waited)
 
     def queue_detached(job: dict) -> int | None:
         """A detached job that must wait (full fleet, busy Mac): a placer waits for it, and the handle is
@@ -496,7 +499,7 @@ def _blocking_admitted(args: argparse.Namespace, make_job, prepare, after, admit
         try:
             if prepare:
                 prepare(job)
-            detach.start_waiting(lid, job, args.keep, wait_max_s(), args.fresh, getattr(args, "interval", 3.0), remote_only)
+            detach.start_waiting(lid, job, args.keep, wait_left(), args.fresh, getattr(args, "interval", 3.0), remote_only)
         except (lanes.LaneError, OSError, subprocess.SubprocessError) as e:
             note(f"dispatch failed: {e}")
             return done({"dispatched": False, "state": "dispatch_error", "exit": wait.DISPATCH_ERROR, "error": str(e)})
@@ -556,6 +559,7 @@ def _blocking_admitted(args: argparse.Namespace, make_job, prepare, after, admit
 
     lid = None
     cfg_ = None
+    waited = 0.0  # seconds of --wait-max already spent
     try:
         timeout = wait.parse_duration(args.timeout) if args.timeout else None
         cfg = cfg_ = config.load()
@@ -590,7 +594,7 @@ def _blocking_admitted(args: argparse.Namespace, make_job, prepare, after, admit
                 if first and first[0] == "wait" and wait_max_s() > 0:
                     lanes.release(lid)
                     return queue_detached(job)
-                res, _ = (first, 0) if first and first[0] != "wait" else waitroom.until_room(
+                res, waited = (first, 0.0) if first and first[0] != "wait" else waitroom.until_room(
                     lambda fresh: waiting(attempt(fresh)), wait_max_s(), getattr(args, "interval", 3.0), args.fresh, note)
             except waitroom.NoRoom as e:
                 return done({"dispatched": False, "state": "nothing_fits", "exit": wait.NOTHING_FITS,
