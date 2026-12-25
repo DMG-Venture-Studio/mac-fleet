@@ -12,6 +12,13 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import config
+
+
+# The lane runner's steps that must end once begun: each gets a session of its own, so a Ctrl-C or a closed
+# terminal, which signals every process of the command, does not cut the call off halfway.
+_TO_THE_END = {"start", "stop", "clean"}
+
 
 def _local() -> bool:
     return os.environ.get("FLEET_TRANSPORT") == "local"
@@ -25,16 +32,17 @@ def fake_home(host: str) -> Path:
 
 def run(host: str, argv: list[str], stdin: bytes | None = None, timeout: float = 30) -> subprocess.CompletedProcess:
     """Run argv on the host. argv[0] may be a path relative to the worker's home."""
+    apart = argv[0] == config.LANE_BIN and argv[1:2] != [] and argv[1] in _TO_THE_END
     if _local():
         home = fake_home(host)
         exe = str(home / argv[0]) if not argv[0].startswith("/") else argv[0]
         return subprocess.run(
-            [exe, *argv[1:]], input=stdin, capture_output=True, timeout=timeout,
+            [exe, *argv[1:]], input=stdin, capture_output=True, timeout=timeout, start_new_session=apart,
             cwd=home, env={**os.environ, "HOME": str(home)},
         )
     return subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", host, shlex.join(argv)],
-        input=stdin, capture_output=True, timeout=timeout,
+        input=stdin, capture_output=True, timeout=timeout, start_new_session=apart,
     )
 
 

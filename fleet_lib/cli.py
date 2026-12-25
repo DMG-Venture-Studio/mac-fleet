@@ -620,13 +620,31 @@ def _blocking_admitted(args: argparse.Namespace, make_job, prepare, after, admit
         note(f"dispatch failed: {e}")
         return done({"dispatched": False, "state": "dispatch_error", "exit": wait.DISPATCH_ERROR, "error": str(e)})
 
+    recorded: list = []  # the error, or None, of writing a detached job's record
+
+    def started(lease: dict) -> None:
+        """Still inside the start: an interrupt until this has returned ends the job, and leaves no record of it."""
+        if job.get("exec"):
+            lease["exec"] = job["exec"]
+            lanes.save(lease)
+        if getattr(args, "detach", False):
+            from . import detach
+            try:
+                detach.record_lane(lid, job, host, args.keep)
+                recorded.append(None)
+            except (lanes.LaneError, OSError) as e:
+                recorded.append(e)
+
     try:
         if prepare:
             prepare(job)
-        lease = lanes.dispatch(cfg, job, host, reason, lid)
+        lease = lanes.dispatch(cfg, job, host, reason, lid, started=started)
     except KeyboardInterrupt:
         lanes.release(lid)
-        note("interrupted before the lane started")
+        if recorded == [None]:
+            from . import detach
+            detach.forget(lid)
+        note("interrupted while the lane was starting")
         return done({"dispatched": False, "state": "interrupted", "exit": wait.INTERRUPTED})
     except lanes.HandoffError as e:
         lanes.release(lid)
@@ -643,16 +661,11 @@ def _blocking_admitted(args: argparse.Namespace, make_job, prepare, after, admit
         note(f"dispatch failed: {e}")
         return done({"dispatched": False, "state": "dispatch_error", "exit": wait.DISPATCH_ERROR, "error": str(e)})
 
-    if job.get("exec"):
-        lease["exec"] = job["exec"]
-        lanes.save(lease)
     lanes.ensure_watcher()  # keeps lane events flowing if this process dies
     lid = lease["id"]
     if getattr(args, "detach", False):
-        from . import detach
-        try:
-            detach.record_lane(lid, job, host, args.keep)
-        except (lanes.LaneError, OSError) as e:
+        e = recorded[0]
+        if e:
             note(f"lane {lid} started on {host} but its handle could not be written: {e}. `fleet stop {lid}` ends it")
             return done({"dispatched": True, "state": "dispatch_error", "exit": wait.DISPATCH_ERROR, "error": str(e)})
         out.info(f"lane {lid} → {host} ({reason}); detached: fleet wait {lid}")

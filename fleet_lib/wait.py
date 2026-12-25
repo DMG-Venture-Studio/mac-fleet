@@ -12,7 +12,6 @@ import codecs
 import os
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import time
@@ -201,14 +200,12 @@ def follow(cfg: config.Config, lane_id: str, sink=None, note=None, timeout: floa
     except KeyboardInterrupt:
         note(f"interrupted; stopping lane {lane_id} on {lanes.get(lane_id)['host']}")
         # A second Ctrl-C while stopping shouldn't leave the lane running unseen.
-        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
-            lease = lanes.stop(cfg, lane_id)
-        except (lanes.LaneError, subprocess.TimeoutExpired) as e:
-            note(f"could not stop lane {lane_id}: {e}. Run `fleet stop {lane_id}`.")
-            lease = lanes.get(lane_id)
-        finally:
-            signal.signal(signal.SIGINT, old)
+        with lanes.hold_interrupts(drop=True):
+            try:
+                lease = lanes.stop(cfg, lane_id)
+            except (lanes.LaneError, subprocess.TimeoutExpired) as e:
+                note(f"could not stop lane {lane_id}: {e}. Run `fleet stop {lane_id}`.")
+                lease = lanes.get(lane_id)
         _hand_over_rest(lease, stream, note)
         return {"state": "interrupted", "exit": INTERRUPTED, "lane": lease, "log": _log_path(lease)}
 

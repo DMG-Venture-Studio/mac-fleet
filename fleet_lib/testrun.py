@@ -1108,8 +1108,9 @@ class Run:
 
         # First lane per worker carries the hand-off (in parallel across workers); the rest just start.
         firsts = [v[0] for h, v in by_host.items() if h not in self.base_refs]
-        remote.parallel(go, firsts)
-        remote.parallel(go, [s for v in by_host.values() for s in v if s not in firsts])
+        with lanes.hold_interrupts():  # each start finishes, and dispatch ends the job of one that was interrupted
+            remote.parallel(go, firsts)
+            remote.parallel(go, [s for v in by_host.values() for s in v if s not in firsts])
         lanes.ensure_watcher()
         local = [s for s in shards if s.host == "local" and s.state == "reserved"]
         if self.remote_only:
@@ -1536,11 +1537,8 @@ def _run(run: Run, args: argparse.Namespace) -> int:
                       wait.DISPATCH_ERROR, "dispatch_error", str(e))
     except KeyboardInterrupt:
         note("interrupted; stopping the shards")
-        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
+        with lanes.hold_interrupts(drop=True):
             run.stop_all()
-        finally:
-            signal.signal(signal.SIGINT, old)
         for s in run.shards:
             if s.lane and s.state == "reserved":
                 lanes.release(s.lane)

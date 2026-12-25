@@ -173,6 +173,29 @@ def test_the_probe_and_the_lane_runner_count_the_same_folders(tmp_path):
     assert _script(tmp_path, sessions=live)["lanes_running"] == len(active)
 
 
+@pytest.mark.parametrize("state", ["", "starting", "stopped"])
+@pytest.mark.parametrize("at_work", [True, False], ids=["at work", "its process id is another's"])
+def test_a_lane_whose_start_is_at_work_is_held_whatever_its_state(tmp_path, state, at_work):
+    """A stop during the start writes `stopped`, and the start works on in the lane's slot until it ends."""
+    import os
+    import shutil
+    from pathlib import Path
+    _folder(tmp_path, "busy", f"state={state}\n")
+    proc = subprocess.Popen(["sh", "-c", "sleep 60; :", "lane", "start", "busy" if at_work else "other", "repo"], start_new_session=True)
+    try:
+        (tmp_path / ".fleet" / "lanes" / "busy" / "start.pid").write_text(f"{proc.pid}\n")
+        runner = tmp_path / ".fleet" / "bin" / "lane"
+        runner.parent.mkdir(parents=True)
+        shutil.copy(Path(__file__).parent.parent / "worker" / "lane", runner)
+        env = {**os.environ, "HOME": str(tmp_path), "PATH": f"{_stand_in_tmux(tmp_path, '')}:{os.environ['PATH']}"}
+        active = subprocess.run(["bash", "-c", '. "$0" features >/dev/null; lane_active busy', str(runner)], env=env, timeout=30)
+        assert (active.returncode == 0) is at_work
+        assert _script(tmp_path)["lanes_running"] == int(at_work)
+    finally:
+        os.killpg(proc.pid, 9)
+        proc.wait()
+
+
 @pytest.mark.real_boot_line
 def test_the_probe_reads_the_boot_time_from_sysctl_output(tmp_path):
     (tmp_path / "bin").mkdir()

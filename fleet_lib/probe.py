@@ -46,6 +46,12 @@ for f in $(grep -lx state=starting "$D"/*/status 2>/dev/null </dev/null); do
   c=$(sed -n 's/^created_epoch=//p' "$f" 2>/dev/null </dev/null | head -n 1)
   case "$c" in ''|*[!0-9]*) ;; *) [ $((NOW - c)) -ge 600 ] || YOUNG="$YOUNG$i " ;; esac
 done
+# A `lane start` still at work holds its lane whatever the state: named by its process id, and its command line in case the id was reused.
+for f in "$D"/*/start.pid; do
+  [ -f "$f" ] || continue
+  i=${f%/start.pid}; i=${i##*/}
+  case "$(ps -ww -o command= -p "$(cat "$f" 2>/dev/null </dev/null)" 2>/dev/null </dev/null)" in *" start $i "*) YOUNG="$YOUNG$i " ;; esac
+done
 SL="
 $(tmux list-sessions -F '#{session_name}' 2>/dev/null </dev/null | tr + .)
 "

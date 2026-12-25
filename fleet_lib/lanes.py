@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import shlex
+import signal
 import subprocess
 import sys
 import tarfile
@@ -35,6 +36,9 @@ from .place import AGENT_FLAG_KEYS, BYPASS_RE, Agent
 # It counts against the host like a running lane, so parallel `fleet exec`s spread out.
 ACTIVE = {"reserved", "dispatched", "starting", "running"}
 TERMINAL = {"done", "failed", "stopped", "lost"}
+# How long `lane start` may take: a first checkout of a big repo. A worker that goes silent ends the call sooner (SSH's
+# ServerAlive settings, fleet_lib/mesh.py).
+START_MAX_S = 300
 RESERVE_MAX_S = 1800  # a reservation older than this is a leftover, whatever its process
 
 
@@ -46,9 +50,10 @@ class HandoffError(LaneError):
     """Dispatch failed. `started` says whether the command may be running on the worker:
     False (it certainly isn't: safe to run it elsewhere) or None (unknown: never run it twice)."""
 
-    def __init__(self, msg: str, started: bool | None = False):
+    def __init__(self, msg: str, started: bool | None = False, token: str | None = None):
         super().__init__(msg)
         self.started = started
+        self.token = token  # the start's, when one was sent: it may still arrive, and only a stop naming it refuses it
 
 
 # ---------- job spec ----------
@@ -216,6 +221,12 @@ def new_id() -> str:
             return lane_id
 
 
+def new_token() -> str:
+    """Names one start of a lane on its worker, and never another: an id can be given again. A stop names the start
+    it ends, so it never answers for, or refuses, a later job with the same id."""
+    return secrets.token_hex(8)
+
+
 def _path(lane_id: str) -> Path:
     return config.LANES / f"{lane_id}.json"
 
@@ -372,6 +383,7 @@ def reserve(job: dict, host: str, reason: str, lane_id: str) -> dict:
         "repo_path": job.get("repo"), "repo_name": None, "base_sha": None, "branch": job.get("branch") or f"lane/{lane_id}",
         "command": job["command"], "brief": bool(job.get("brief")), "agent": job.get("agent"),
         "needs": job.get("needs", {}), "placement": reason, "dirty_at_dispatch": False,
+        "start_token": new_token(),
         "touches": job.get("touches") or [], "proposal_id": job.get("proposal_id"),
         **({"test": job["test"]} if job.get("test") else {}),
     }
@@ -526,20 +538,23 @@ def lane_command(job: dict, secret_names: list[str] | None = None) -> str:
 
 
 def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id: str | None = None,
-             base_ref: str | None = None) -> dict:
+             base_ref: str | None = None, started=None) -> dict:
     """Hand the job's commit to `host` and start it there.
 
     With `base_ref`, the commit is already on the worker under that ref (an earlier lane of the same
-    `fleet test` run handed it off), so this only starts the lane: one hand-off per worker, not per lane."""
+    `fleet test` run handed it off), so this only starts the lane: one hand-off per worker, not per lane.
+
+    Interrupted while the lane starts (hold_interrupts), it lets the start finish, ends the job as `fleet stop`
+    does and raises KeyboardInterrupt. `started(lease)` is called once the lease is saved, still inside that."""
     if os.environ.get("FLEET_LANE"):
         raise LaneError("this is already a lane; lanes don't start lanes (hand the work back to the driver instead)")
     lane_id = lane_id or job.get("id") or new_id()
     if not re.fullmatch(r"[A-Za-z0-9._-]+", lane_id):
         raise LaneError(f"bad lane id {lane_id!r}")
-    asked_ts = time.time()
+    token = new_token()
     if _path(lane_id).exists():
         mine = get(lane_id)
-        asked_ts = mine.get("created_ts") or asked_ts  # a stop may have come since the reservation
+        token = mine.get("start_token") or token  # a `fleet stop` since the reservation has named this one
         if not (mine.get("state") == "reserved" and mine.get("pid") == os.getpid()):
             raise LaneError(f"lane {lane_id} already exists")
     repo, name = repo_info(job.get("repo"))
@@ -575,62 +590,167 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
             raise HandoffError(str(e) if not isinstance(e, subprocess.TimeoutExpired) else f"{host}: no answer",
                                started=False) from e
     started_ts = time.time()
-    try:
+    with hold_interrupts() as held:
+        if held.asked:
+            raise KeyboardInterrupt  # it came during the hand-off, before anything was started
+        error, there = None, True
         try:
-            _check(remote.run(host, [config.LANE_BIN, "start", lane_id, name, base_ref, branch, _micros(asked_ts)],
-                              stdin=payload), f"{host}: start lane")
-            start_error = None
+            _check(remote.run(host, [config.LANE_BIN, "start", lane_id, name, base_ref, branch, token], stdin=payload,
+                              timeout=START_MAX_S), f"{host}: start lane")
+        except KeyboardInterrupt:
+            held.asked.append(signal.SIGINT)
+            error = f"{host}: start lane: interrupted"
         except (LaneError, subprocess.TimeoutExpired, OSError) as e:
-            start_error = str(e) if not isinstance(e, subprocess.TimeoutExpired) else f"{host}: start lane: no answer"
-        if start_error and not _not_started(host, lane_id):
-            # The start may have reached the worker. Track it as a lane (reconcile finds it or marks it lost)
-            # and never run the command anywhere else.
-            _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirty, started_ts)
-            raise HandoffError(f"{start_error}; lane {lane_id} may have started on {host}", started=None)
-        if start_error:
-            raise HandoffError(start_error, started=False)
-        return _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirty, started_ts, emit=True)
-    except KeyboardInterrupt:
-        end_start(host, lane_id)
-        raise
+            error = str(e) if not isinstance(e, subprocess.TimeoutExpired) else f"{host}: start lane: no answer"
+        landed = not error
+        if error and not held.asked:
+            there = not _not_started(host, lane_id, token)
+
+        def saved() -> dict:
+            return _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirty, started_ts, token)
+
+        # A start with no clear answer is tracked as a lane too (reconcile finds it or marks it lost), and the
+        # command never runs anywhere else.
+        lease = saved() if there or held.asked else None
+        if lease and not error and started and not held.asked:
+            started(lease)
+        if held.over():
+            _end_interrupted(lease or saved(), landed)
+            raise KeyboardInterrupt
+        if error and there:
+            raise HandoffError(f"{error}; lane {lane_id} may have started on {host}", started=None, token=token)
+        if error:
+            raise HandoffError(error, started=False, token=token)
+    events.emit(cfg, "lane.dispatched", lease, f"lane {lane_id} → {host}: {lease['title']}")
+    return lease
 
 
-def _micros(ts: float) -> str:
-    """A time for the lane runner to compare; bash has only whole numbers."""
-    return str(int(ts * 1e6))
+# ---------- an interrupt while a lane starts ----------
+
+_INTERRUPTS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+_holding: _Held | None = None  # the process's one hold: a start on another thread shares it
 
 
-def end_start(host: str, lane_id: str) -> None:
-    """End a start this Mac has no lease for: the call may be gone from here and still at work on the worker, so
-    whatever is there is stopped and removed, and a start that has not got to its folder yet is refused."""
-    for argv in (["stop", lane_id, _micros(time.time())], ["clean", lane_id]):
-        try:
-            remote.run(host, [config.LANE_BIN, *argv], timeout=15)
-        except (subprocess.TimeoutExpired, OSError):
-            return
+class _Held:
+    """What came while interrupts are held: see hold_interrupts."""
+
+    def __init__(self, asked: list[int] | None = None):
+        self.asked: list[int] = [] if asked is None else asked
+        self._before: dict = {}
+
+    def _take(self) -> None:
+        now = {s: signal.getsignal(s) for s in _INTERRUPTS}
+        if any(h not in (signal.SIG_DFL, signal.SIG_IGN, signal.default_int_handler) for h in now.values()):
+            return  # the process has an ending of its own (a queued job's placer) and lets starts finish itself
+        for s, h in now.items():
+            if h != signal.SIG_IGN:  # `nohup` and background shells ignore some: they stay ignored
+                self._before[s] = signal.signal(s, self._came)
+
+    def _came(self, sig, _frame) -> None:
+        if not self.asked:
+            with contextlib.suppress(OSError):  # the terminal may be what went away
+                os.write(2, b"fleet: interrupted; ending what has started, which can take a few minutes\n")
+        self.asked.append(sig)
+
+    def _give_back(self) -> None:
+        for s in list(self._before):
+            signal.signal(s, self._before.pop(s))
+
+    def over(self) -> bool:
+        """The last look: True when an interrupt came, and they stay held while it is acted on. Else they have
+        their usual effect again before this returns, so none is lost in between."""
+        if not self.asked and self._before:
+            self._give_back()
+            if self.asked:
+                self._take()
+        return bool(self.asked)
 
 
-def _not_started(host: str, lane_id: str) -> bool:
-    """True only if the worker answers and says the lane isn't there (or never got a session)."""
+@contextlib.contextmanager
+def hold_interrupts(drop: bool = False):
+    """Ctrl-C, a closed terminal and a terminate signal only leave a note in `asked` while this is open, so what is
+    under way finishes; one that nobody acted on is raised as KeyboardInterrupt at the end, or dropped with `drop`."""
+    global _holding
+    if _holding is not None or threading.current_thread() is not threading.main_thread():
+        yield _Held(_holding.asked if _holding is not None else None)
+        return
+    held = _holding = _Held()
+    try:
+        held._take()
+        yield held
+    finally:
+        _holding = None
+        held._give_back()
+    if held.asked and not drop:
+        raise KeyboardInterrupt
+
+
+def _named(token: str | None) -> list[str]:
+    return [token] if token else []
+
+
+def _stop_on_worker(host: str, lane_id: str, token: str | None) -> subprocess.CompletedProcess:
+    # Up to ~2 min: the runner waits for the repo's .fleet/lane-post.sh teardown before giving up on it.
+    return remote.run(host, [config.LANE_BIN, "stop", lane_id, *_named(token)], timeout=150)
+
+
+def end_start(host: str, lane_id: str, token: str | None = None, made: tuple[str, str] | None = None) -> str | None:
+    """End a job nobody is waiting for: stopped as `fleet stop` stops it, then its folder, checkout and branch
+    removed. A start still at work on the worker does the removing when it ends; one that has yet to arrive is refused.
+
+    `made`: (repo, branch) of a start that is known to have finished; a runner from before tokens leaves the branch.
+    Returns why the job may still be there, None when it is not."""
+    try:
+        res = _stop_on_worker(host, lane_id, token)
+        if res.returncode != 0 and not _not_started(host, lane_id, token):
+            _check(res, f"{host}: stop")
+        res = _drop_on_worker(host, lane_id, token)
+        _check(res, f"{host}: clean")
+        if made and made[1].startswith("lane/") and b" and its branch" not in res.stdout:
+            remote.run(host, [config.LANE_BIN, "gc-branch", *made], timeout=60)
+    except (LaneError, OSError) as e:
+        return str(e)
+    except subprocess.TimeoutExpired:
+        return f"{host}: no answer"
+    return None
+
+
+def _drop_on_worker(host: str, lane_id: str, token: str | None) -> subprocess.CompletedProcess:
+    """Remove a lane whose work nobody wants: no output saved, and its branch goes too."""
+    return remote.run(host, [config.LANE_BIN, "clean", lane_id, token or "", "branch"], timeout=60)
+
+
+def _end_interrupted(lease: dict, landed: bool) -> None:
+    """The lease goes last: while the job may be on its worker, `fleet lanes` lists it and `fleet stop` ends it."""
+    why = end_start(lease["host"], lease["id"], lease.get("start_token"),
+                    (lease["repo_name"], lease["branch"]) if landed else None)
+    if why is None:
+        with lock():
+            _path(lease["id"]).unlink(missing_ok=True)
+        return
+    with contextlib.suppress(OSError):
+        print(f"fleet: could not end lane {lease['id']} ({why}). Run `fleet stop {lease['id']}`.", file=sys.stderr, flush=True)
+
+
+def _not_started(host: str, lane_id: str, token: str | None) -> bool:
+    """True only if the worker answers and says this start made no lane there (or one that never got a session)."""
     try:
         res = remote.run(host, [config.LANE_BIN, "status", lane_id], timeout=15)
     except (subprocess.TimeoutExpired, OSError):
         return False
     if res.returncode != 0:
         return False
-    row = _parse_status(res.stdout.decode(errors="replace")).get(lane_id)
+    row = _row_of(_parse_status(res.stdout.decode(errors="replace")), lane_id, token)
     if row is None:
         return True
     if row["state"] == "dead" and not row["started"]:  # no session ever ran it
-        try:
-            remote.run(host, [config.LANE_BIN, "clean", lane_id], timeout=15)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            _drop_on_worker(host, lane_id, token)
         return True
     return False
 
 
-def _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirty, now, emit=False) -> dict:
+def _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirty, now, token) -> dict:
     lease = {
         "id": lane_id,
         "title": job.get("title") or job["command"][:60],
@@ -651,23 +771,33 @@ def _save_started(cfg, job, lane_id, host, reason, repo, name, sha, branch, dirt
         "dirty_at_dispatch": dirty,
         "touches": job.get("touches") or [],
         "proposal_id": job.get("proposal_id"),
+        "start_token": token,
         **({"test": job["test"]} if job.get("test") else {}),
     }
     save(lease)
-    if emit:
-        events.emit(cfg, "lane.dispatched", lease, f"lane {lane_id} → {host}: {lease['title']}")
     return lease
 
 
-def _parse_status(text: str) -> dict[str, dict]:
+def _parse_status(text: str) -> dict:
+    """`lane status` rows, by id and by (id, start token)."""
     rows = {}
     for line in text.splitlines():
         parts = line.split("\t")
         if len(parts) >= 2:
-            parts += [""] * (8 - len(parts))
-            rows[parts[0]] = {"state": parts[1], "rc": parts[2], "started": parts[3], "ended": parts[4], "branch": parts[5],
-                              "slot": parts[6], "ended_at": parts[7]}
+            parts += [""] * (9 - len(parts))
+            row = {"state": parts[1], "rc": parts[2], "started": parts[3], "ended": parts[4], "branch": parts[5],
+                   "slot": parts[6], "ended_at": parts[7], "token": parts[8]}
+            rows[parts[0]] = rows[parts[0], row["token"]] = row
     return rows
+
+
+def _row_of(rows: dict, lane_id: str, token: str | None) -> dict | None:
+    """The row of the lane this start made, never one an earlier start with the same id left. A row or a lease
+    without a token is from before tokens: there the id decides."""
+    row = rows.get(lane_id)
+    if token and row and row["token"]:
+        return rows.get((lane_id, token))
+    return row
 
 
 def _set_state(lease: dict, state: str, note: str = "") -> str:
@@ -730,7 +860,7 @@ def apply_status(cfg: config.Config, host: str, leases: list[dict], status: str 
         if rows is None:
             new, note, update = ("lost", f"{host} unreachable past the lease", {}) if now > lease["lease_until"] else (None, "", {})
         else:
-            row = rows.get(lease["id"])
+            row = _row_of(rows, lease["id"], lease.get("start_token"))
             if not row:
                 new, note, update = "lost", "lane missing on host", {}
             else:
@@ -968,7 +1098,8 @@ def require_log(lease: dict) -> None:
 def clean_on_worker(lease: dict, timeout: float = 60) -> None:
     """The one way an ended lane is removed from its worker: never before its output is safe."""
     require_log(lease)
-    _check(remote.run(lease["host"], [config.LANE_BIN, "clean", lease["id"]], timeout=timeout), f"{lease['host']}: clean")
+    _check(remote.run(lease["host"], [config.LANE_BIN, "clean", lease["id"], *_named(lease.get("start_token"))], timeout=timeout),
+           f"{lease['host']}: clean")
 
 
 def collect(cfg: config.Config, lane_id: str, clean: bool = False) -> dict:
@@ -998,8 +1129,7 @@ def collect(cfg: config.Config, lane_id: str, clean: bool = False) -> dict:
 
 def stop(cfg: config.Config, lane_id: str) -> dict:
     lease = get(lane_id)
-    # Up to ~2 min: the runner waits for the repo's .fleet/lane-post.sh teardown before giving up on it.
-    res = remote.run(lease["host"], [config.LANE_BIN, "stop", lane_id, _micros(time.time())], timeout=150)
+    res = _stop_on_worker(lease["host"], lane_id, lease.get("start_token"))
     reconcile(cfg)
     # A waiter can see the lane end, and clean it, before the runner's stop has returned: that lane is stopped.
     if res.returncode != 0 and get(lane_id)["state"] in ACTIVE | {"lost"}:

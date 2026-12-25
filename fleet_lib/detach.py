@@ -82,6 +82,11 @@ def record_lane(handle: str, job: dict, host: str, keep: bool, held: bool = Fals
                            "created": events.now_iso()})
 
 
+def forget(handle: str) -> None:
+    """The record of a start that was interrupted, whose job has been ended."""
+    shutil.rmtree(_dir(handle), ignore_errors=True)
+
+
 # ---------- the job that runs here ----------
 
 def _checkout(repo: str, sha: str, tree: Path, scratch: Path) -> None:
@@ -219,9 +224,10 @@ def _end_waiting(d: Path, code: int, state: str, text: str) -> None:
     tmp.replace(d / "rc")
 
 
-def _stop_handed_off(cfg, handle: str, job: dict, host: str, keep: bool, never_started) -> None:
+def _stop_handed_off(cfg, handle: str, job: dict, host: str, keep: bool, never_started, token: str | None) -> None:
     """A stop that came during the hand-off to a worker, however it ended. A lane that is there, or may be
-    (a start with no clear answer), is stopped; with none, `never_started` says the job is stopped."""
+    (a start with no clear answer), is stopped; with none, `never_started` says the job is stopped.
+    `token` names a start that was sent and that the worker did not know of."""
     try:
         lease = lanes.get(handle)
     except lanes.LaneError:
@@ -229,7 +235,8 @@ def _stop_handed_off(cfg, handle: str, job: dict, host: str, keep: bool, never_s
     if not lease or lease["state"] == "reserved" or lease["state"] not in lanes.ACTIVE:
         lanes.release(handle)
         never_started()
-        lanes.end_start(host, handle)  # the worker said it has no lane, but the start may still be on its way
+        if token:
+            lanes.end_start(host, handle, token)  # it may still be on its way
         return
     lease["exec"] = job["exec"]
     lanes.save(lease)
@@ -311,7 +318,8 @@ def placer(dir_: str, fd: int) -> None:
         except (lanes.LaneError, OSError, subprocess.SubprocessError) as e:
             error = e
         if stop_asked():
-            _stop_handed_off(cfg, handle, job, dec.host, keep, lambda: end_stopped("stopped during the hand-off"))
+            _stop_handed_off(cfg, handle, job, dec.host, keep, lambda: end_stopped("stopped during the hand-off"),
+                             getattr(error, "token", None))
             return
         if not error:
             return
