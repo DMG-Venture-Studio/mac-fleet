@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.0 (2026-12-25)
+
+Release v0.4.0 of the serial-build ledger: the lane-env-hygiene gate, and the detach-and-fast-tests and driver-load-guard regressions restored. The lane runner changed: run `fleet up`.
+
+- **Docker works in a lane without setup.** A lane gets `DOCKER_HOST` (and its TLS settings) from the worker's active Docker context, but only when an engine answers there; otherwise its log says why (`lane: no Docker engine here (...)`). A background write check decides whether a worker's Docker is up: `fleet status` shows `down (<reason>)`, `fleet doctor` warns, and jobs that need Docker aren't placed there. A suite that needs Docker should say so with `--docker` or `test_needs = {docker = true}`.
+- **Each lane owns 100 ports.** `FLEET_PORT_BASE` and `FLEET_PORT_COUNT` name a block no other lane on that worker has. When they are not set (a run on this Mac, or every block taken), pick your own ports.
+- **Test times belong to the repository, not the folder name**, so clones and worktrees share them. The `fleet test` summary says how many were known and how many guessed.
+- **A job's output is no longer lost.** A late, empty or partly fetched log never replaces the saved one or passes for the whole output, and a lane whose output could not be fetched is kept so `fleet wait` can try again.
+- **Stops and interrupts hold.** `fleet stop` during a queued job's hand-off, or Ctrl-C while a lane starts, ends the job instead of leaving it running untracked. `lane stop` on a worker refuses an id it doesn't have.
+- **Waiting and counting are right under load.** Two waits in one command share one `--wait-max`; a queued detached job whose hand-off fails runs here after the load check; a lane still tearing down, or started while a probe was out, counts as taken.
+- Fixes: dotted lane ids work with tmux (new ids hold no dot); the lane lock holds on systems where `mkdir` is not exclusive.
+
 ## 0.11.0 (2026-12-23)
 
 Release v0.3.0 of the serial-build ledger: the driver-load-guard gate.
