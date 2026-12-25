@@ -369,17 +369,20 @@ def changelog_line(version: str, text: str) -> str:
 
 def claim_news(marker: Path, now: float) -> bool:
     """Whether this run is the one that says the news: the marker is an exclusive create, so of two sessions in one
-    second only one does. The hook writes `<marker>.shown` once the line is out."""
+    second only one does. The hook writes `<marker>.shown` once the line is out. A lapsed claim is taken over by
+    renewing its time under a lock on the marker, never by removing it: whoever looks next sees a fresh claim."""
     marker.parent.mkdir(parents=True, exist_ok=True)
-    for _ in range(2):
-        try:
-            os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            return True
-        except FileExistsError:
-            if Path(f"{marker}.shown").exists() or now - marker.stat().st_mtime < NEWS_STALE_S:
-                return False
-            marker.unlink(missing_ok=True)
-    return False
+    try:
+        os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        return True
+    except FileExistsError:
+        pass
+    with open(marker, "r+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        if Path(f"{marker}.shown").exists() or now - os.fstat(f.fileno()).st_mtime < NEWS_STALE_S:
+            return False
+        os.utime(marker, (now, now))
+        return True
 
 
 def restart_line() -> str:

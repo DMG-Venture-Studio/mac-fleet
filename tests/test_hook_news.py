@@ -130,3 +130,29 @@ def test_among_six_lines_restart_and_the_error_line_stay_and_lanes_go_first(read
     assert len(text) == 6
     assert any("FLEET-ERROR" in x for x in text) and text[-1] == "restart to pick up fleet 9"
     assert not any("lane(s) running" in x for x in text)
+
+
+@pytest.mark.parametrize("step", ["open", "flock", "fstat", "utime"])
+def test_a_lapsed_claim_is_taken_over_once_wherever_a_second_session_cuts_in(tmp_path, monkeypatch, step):
+    """The second session runs start to end just before each step of the first's take-over."""
+    mark = tmp_path / "announced" / "9.9.9"
+    mark.parent.mkdir()
+    mark.touch()
+    os.utime(mark, (time.time() - 60,) * 2)
+    code = ("import sys, time; from pathlib import Path; from fleet_lib import status; "
+            "print(status.claim_news(Path(sys.argv[1]), time.time()), flush=True)")
+    others = []
+
+    def cut_in():
+        if not others:
+            others.append(subprocess.Popen([sys.executable, "-c", code, str(mark)], cwd=ROOT, stdout=subprocess.PIPE,
+                                           text=True))
+            if step in ("open", "flock"):
+                others[0].wait(30)  # later steps hold the lock the second session waits for
+
+    module = status.fcntl if step == "flock" else os
+    real = getattr(module, step)
+    monkeypatch.setattr(module, step, lambda *a, **kw: (cut_in(), real(*a, **kw))[1])
+    mine = status.claim_news(mark, time.time())
+    monkeypatch.undo()
+    assert [mine, others[0].communicate(timeout=30)[0].strip() == "True"].count(True) == 1
