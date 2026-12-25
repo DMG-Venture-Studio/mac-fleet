@@ -68,24 +68,40 @@ chmod((stat($file))[2] & 07777, "$file.fleet-tmp") if -e $file;
 rename("$file.fleet-tmp", $file) or die "can't replace $file: $!";
 """
 
-# Moves a marketplace's clone to the commit whose plugin.json has the wanted version, updates the plugin
-# from it, and puts the clone back on its branch whatever happened.
-PUT_BACK_SH = r"""
+# Works on a marketplace's clone, which Claude Code keeps on its branch and installs from. MODE:
+#   put      check out the commit whose plugin.json has version $WANT, install the plugin from it, go back
+#   restore  only put the clone back where it was, when an earlier run was cut off
+# Where the clone was is written into its .git folder before anything moves, and every run starts by going back there,
+# so a run cut off at any point (a restart, a lost connection) is repaired by the next. Git only ever runs in $CLONE.
+CLONE_SH = r"""
 set -e
-cd "$CLONE"
-git rev-parse --git-dir >/dev/null 2>&1 || { echo "this marketplace has no git history to take $WANT from" >&2; exit 1; }
-[ "$(git rev-parse --is-shallow-repository)" != true ] || git fetch -q --unshallow
-branch=$(git symbolic-ref --short HEAD)
-src=$(perl -MJSON::PP -e 'local $/; open F, "<", ".claude-plugin/marketplace.json" or die; my $m = decode_json(<F>);
-  print map { $_->{source} } grep { $_->{name} eq $ARGV[0] } @{$m->{plugins}}' "$NAME")
-file="${src#./}/.claude-plugin/plugin.json"; file="${file#/}"
+[ -e "$CLONE/.git" ] || { [ "$MODE" = restore ] && exit 0; echo "this marketplace has no git history to take $WANT from" >&2; exit 1; }
+g() { git -C "$CLONE" "$@"; }
+dir=$(g rev-parse --absolute-git-dir)
+mark="$dir/fleet-put-back"
+if [ -s "$mark" ]; then
+  rm -f "$dir/index.lock" "$dir/HEAD.lock" "$dir/shallow.lock"
+  g checkout -q -f "$(cat "$mark")" --
+  rm -f "$mark"
+fi
+[ "$MODE" != restore ] || exit 0
+{ g symbolic-ref -q --short HEAD || g rev-parse HEAD; } >"$mark.new"
+mv "$mark.new" "$mark"
+back() { rc=$?; trap - EXIT; g checkout -q "$(cat "$mark")" -- && rm -f "$mark" || rc=1; exit "$rc"; }
+trap back EXIT
+trap 'exit 1' HUP INT TERM
+[ "$(g rev-parse --is-shallow-repository)" != true ] || g fetch -q --unshallow
+src=$(perl -MJSON::PP -e 'local $/; open F, "<", "$ARGV[0]/.claude-plugin/marketplace.json" or die "no marketplace.json\n";
+  my ($p) = grep { $_->{name} eq $ARGV[1] } @{decode_json(<F>)->{plugins}}; die "this marketplace no longer lists $ARGV[1]\n" unless $p;
+  my $s = $p->{source}; die "its source is not a folder\n" if ref $s; utf8::encode($s); print $s' "$CLONE" "$NAME")
+file="${src#./}"; file="${file%/}/.claude-plugin/plugin.json"; file="${file#/}"
 found=
-for c in $(git log --format=%H -- "$file"); do
-  if git show "$c:$file" 2>/dev/null | grep -Eq "\"version\"[[:space:]]*:[[:space:]]*\"$WANT_RE\""; then found=$c; break; fi
+for c in $(g log --format=%H -- "$file"); do
+  if g show "$c:$file" 2>/dev/null | perl -MJSON::PP -e 'local $/; my $j = eval { decode_json(<STDIN>) };
+    exit(($j && ($j->{version} || "") eq $ENV{WANT}) ? 0 : 1)'; then found=$c; break; fi
 done
 [ -n "$found" ] || { echo "no commit of this marketplace has version $WANT" >&2; exit 1; }
-git checkout -q "$found"
-trap 'git checkout -q "$branch"' EXIT
+g checkout -q "$found" --
 cd "$PROJECT"
 claude plugin update "$ID" -s "$SCOPE" -y --json </dev/null
 """
@@ -216,6 +232,16 @@ def set_held(row: Row, value: dict | None) -> None:
 
 # ---------- one change ----------
 
+def checkout_in_the_way() -> str | None:
+    """Why fleet's checkout is left where it is: only a clean `main` is ever moved, forward or back."""
+    st = update.checkout_state(config.ROOT, fetch=False)
+    if st["dirty"]:
+        return f"{config.ROOT} has uncommitted changes; left alone"
+    if st["branch"] != "main":
+        return f"{config.ROOT} is on {st['branch']}, not main; left alone"
+    return None
+
+
 def lane_read(mac: str) -> bytes:
     res = remote.run(mac, ["/bin/sh", "-c", "cat .fleet/bin/lane"], timeout=60)
     if res.returncode != 0:
@@ -270,8 +296,16 @@ def plugin_env(row: Row) -> dict[str, str]:
     return {"ID": plugin_id(row), "SCOPE": row.scope or "user", "PROJECT": row.project or "."}
 
 
+def on_clone(row: Row, mode: str, market: dict | None, want: str = "") -> None:
+    """CLONE_SH on the clone this plugin is installed from. Nothing to do when the marketplace isn't there."""
+    if market:
+        check(row.mac, CLONE_SH, f"putting {plugin_id(row)} {want} back" if mode == "put" else "its marketplace's clone",
+              {**plugin_env(row), "MODE": mode, "CLONE": market["clone"], "NAME": plugin_id(row).partition("@")[0], "WANT": want})
+
+
 def plugin_update(row: Row) -> None:
     mp = plugin_id(row).partition("@")[2]
+    on_clone(row, "restore", market_of(row))
     check(row.mac, f'cd "$PROJECT" && claude plugin marketplace update {mp} </dev/null && '
                    'claude plugin update "$ID" -s "$SCOPE" -y --json </dev/null',
           "claude plugin update", plugin_env(row))
@@ -314,6 +348,13 @@ def apply_pin(row: Row, want: str) -> dict:
                        if h.get("item") == "fleet" and h.get("from") == want and h.get("commit")), None)
         if not commit:
             raise Failed(f"fleet doctor --fix never replaced fleet {want} here, so it has no commit to go back to")
+        why = checkout_in_the_way()
+        if why:
+            raise Failed(why)
+        own = update._git(config.ROOT, "rev-list", "--count", "@{u}..HEAD")
+        if own.returncode != 0 or own.stdout.strip() != "0":
+            raise Failed(f"main in {config.ROOT} has commits its upstream doesn't, or no upstream; putting it back would "
+                         "take them off the branch, so it is left alone")
         entry["commit"] = update._git(config.ROOT, "rev-parse", "HEAD").stdout.strip()
         record(entry)
         res = update._git(config.ROOT, "reset", "--keep", commit, timeout=60)
@@ -343,9 +384,7 @@ def apply_pin(row: Row, want: str) -> dict:
         raise Failed(f"marketplace {mp} updates itself and would undo this: turn its autoUpdate off yourself first "
                      "(/plugin, Marketplaces; pin-changes-claude-settings)")
     record(entry)
-    check(row.mac, PUT_BACK_SH, f"putting {plugin_id(row)} {want} back",
-          {**plugin_env(row), "CLONE": market["clone"], "NAME": plugin_id(row).partition("@")[0], "WANT": want,
-           "WANT_RE": want.replace(".", "\\.")})
+    on_clone(row, "put", market, want)
     if market["auto"]:
         for file in ("$HOME/.claude/settings.json", "$HOME/.claude/plugins/known_marketplaces.json"):
             edit_json(row.mac, file, "market", mp, False)
@@ -356,6 +395,8 @@ def apply_pin(row: Row, want: str) -> dict:
 
 
 def apply_unpin(row: Row, entry: dict) -> None:
+    if row.item in ("fleet-plugin", "serial-build"):
+        on_clone(row, "restore", market_of(row))  # the pin may have been cut off
     if entry.get("set_noauto"):
         edit_json(row.mac, "$HOME/.claude/settings.json", "noauto", "-", False)
         say(f"  turned Claude Code's automatic updates back on on {row.mac}")
@@ -562,12 +603,7 @@ def undo(row: Row, old: str) -> str:
 def pull_fleet(row: Row) -> dict:
     """The main Mac's checkout: fast-forward only, and only when it is clean and on main."""
     out = {"row": row.__dict__, "status": "skipped", "why": ""}
-    st = update.checkout_state(config.ROOT, fetch=False)
-    if st["dirty"]:
-        return {**out, "why": f"{config.ROOT} has uncommitted changes; left alone"}
-    if st["branch"] != "main":
-        return {**out, "why": f"{config.ROOT} is on {st['branch']}, not main; left alone"}
-    why = fleet_in_use()
+    why = checkout_in_the_way() or fleet_in_use()
     if why:
         return {**out, "why": why}
     head = update._git(config.ROOT, "rev-parse", "HEAD").stdout.strip()
