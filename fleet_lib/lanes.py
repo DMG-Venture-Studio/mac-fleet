@@ -869,6 +869,11 @@ def mark_collected(cfg: config.Config, lane_id: str, note: str, **keys) -> dict:
     return lease
 
 
+# `lane status` takes a while per finished lane folder: 338 of them on a loaded worker took 15 s, and an
+# answer cut off there leaves every ended lane looking unfinished.
+STATUS_TIMEOUT_S = 60
+
+
 def reconcile(cfg: config.Config) -> list[dict]:
     """Ask each host about its active lanes, renew leases, emit an event per state change."""
     active = [lease for lease in all_leases() if lease["state"] in ACTIVE and lease["state"] != "reserved"]
@@ -878,7 +883,7 @@ def reconcile(cfg: config.Config) -> list[dict]:
 
     def ask(host: str):
         try:
-            return host, remote.run(host, [config.LANE_BIN, "status"], timeout=15)
+            return host, remote.run(host, [config.LANE_BIN, "status"], timeout=STATUS_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             return host, None
 

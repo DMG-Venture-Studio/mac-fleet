@@ -1169,7 +1169,7 @@ class Run:
 
             def ask(host: str):
                 try:
-                    return host, remote.run(host, [config.LANE_BIN, "status"], timeout=15)
+                    return host, remote.run(host, [config.LANE_BIN, "status"], timeout=lanes.STATUS_TIMEOUT_S)
                 except (subprocess.TimeoutExpired, OSError):
                     return host, None
 
