@@ -465,3 +465,46 @@ def test_one_workers_trouble_does_not_stop_the_next(macs, monkeypatch, error):
     monkeypatch.setattr(fix, "lock_worker", lock)
     assert doctor_fix() == 1
     assert claude_version(macs.w1) == "1.0.0" and claude_version(macs.w1.parent / "w2") == "2.0.0"
+
+
+@pytest.mark.parametrize("changed,item", [("fleet", "fleet-plugin"), ("fleet", "claude-code"), ("fleet", "lane-runner"),
+                                          ("fleet-plugin", "claude-code"), ("fleet-plugin", "lane-runner")])
+@pytest.mark.parametrize("then", ["behind", "current", "unknown", "gone"])
+def test_everything_planned_before_the_restart_has_a_result(macs, monkeypatch, capsys, changed, item, then):
+    """`changed` is what restarts the fix; `item` was planned with it and reads `then` in the new process."""
+    mac = "w1" if item == "lane-runner" else ME
+    rows = {i: versions.Row(m, i, "", "1.0.0", "2.0.0", "behind") for i, m in ((changed, ME), (item, mac))}
+    monkeypatch.setattr(fix, "current_rows", lambda cfg, only: list(rows.values()))
+    changes = []
+
+    def change(row):
+        changes.append(row["item"])
+        rows[row["item"]] = versions.Row(row["mac"], row["item"], "", "2.0.0", "2.0.0", "current")
+        return {"row": row, "status": "done", "why": ""}
+
+    monkeypatch.setattr(fix, "pull_fleet", lambda r: change(dict(r.__dict__)))
+    monkeypatch.setattr(fix, "run_step", lambda step, up: change(step["row"]))
+    monkeypatch.setattr(fix, "run_child", lambda host, fd, steps: [change(s["row"]) for s in steps])
+    monkeypatch.setattr(fix, "new_plugin_cli", lambda: "/new/fleet")
+
+    class Restarted(Exception):
+        pass
+
+    def execv(exe, argv):
+        raise Restarted
+
+    monkeypatch.setattr(fix.os, "execv", execv)
+    monkeypatch.setenv("FLEET_FIX_LOCK_FD", "")
+    monkeypatch.setenv(fix.REEXEC, "")
+    with pytest.raises(Restarted):
+        doctor_fix()
+    planned = [x.strip().partition(":")[0] for x in capsys.readouterr().out.splitlines() if "1.0.0 → 2.0.0" in x]
+    if then == "gone":
+        del rows[item]
+    elif then != "behind":
+        rows[item] = versions.Row(mac, item, "", "2.0.0", "", then, "why" if then == "unknown" else "")
+    os.environ.pop("FLEET_FIX_LOCK_FD", None)
+    doctor_fix()
+    result = capsys.readouterr().out.partition("Result:")[2]
+    assert len(planned) == 2 and all(label in result for label in planned), result
+    assert changes == ([changed, item] if then == "behind" else [changed])

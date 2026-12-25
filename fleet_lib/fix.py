@@ -576,12 +576,13 @@ def pull_fleet(row: Row) -> dict:
     return {**out, "status": "failed" if why else "done", "why": why}
 
 
-def restart(exe: str, args: argparse.Namespace, fd: int, done: list[dict]) -> None:
+def restart(exe: str, args: argparse.Namespace, fd: int, done: list[dict], planned: list[Row]) -> None:
     """Carry on in the new code, still holding the fix lock, without asking again."""
     argv = [exe, "doctor", "--fix", "--yes"] + (["--only", args.only] if args.only else []) \
         + (["--wait-max", args.wait_max] if args.wait_max else [])
     os.set_inheritable(fd, True)
-    os.environ.update({REEXEC: json.dumps(done), "FLEET_FIX_LOCK_FD": str(fd)})
+    os.environ.update({REEXEC: json.dumps({"done": done, "planned": [r.__dict__ for r in planned]}),
+                       "FLEET_FIX_LOCK_FD": str(fd)})
     sys.stdout.flush()
     os.execv(exe, argv)
 
@@ -597,13 +598,17 @@ def new_plugin_cli() -> str | None:
     return None
 
 
+def place_of(row: Row) -> tuple[str, str, str]:
+    return row.mac, row.item, row.project
+
+
 def report(results: list[dict], after: list[Row]) -> int:
-    now = {(r.mac, r.item, r.project): r for r in after}
+    now = {place_of(r): r for r in after}
     failed = updated = 0
     say("\nResult:")
     for res in results:
         row = Row(**res["row"])
-        fresh = now.get((row.mac, row.item, row.project))
+        fresh = now.get(place_of(row))
         status, why = res["status"], res["why"]
         if status == "done" and (fresh is None or fresh.state not in ("current", "ahead")):
             status, why = "failed", f"it ran, but the check still reads {fresh.state if fresh else 'nothing'}" \
@@ -631,12 +636,13 @@ def fix(args: argparse.Namespace, up) -> int:
     if fd is None:
         return 1
     try:
-        done = json.loads(os.environ.pop(REEXEC, "null") or "null")
-        restarted = done is not None
+        before = json.loads(os.environ.pop(REEXEC, "null") or "null")
+        restarted = before is not None
+        done, planned = (before["done"], [Row(**r) for r in before["planned"]]) if restarted else ([], [])
         os.environ.pop("FLEET_FIX_LOCK_FD", None)
         rows = current_rows(cfg, only)
-        plan = [r for r in rows if r.state == "behind" and not (restarted and r.mac == config.DRIVER and
-                                                                r.item in ("fleet", "fleet-plugin"))]
+        finished = {place_of(Row(**d["row"])) for d in done}
+        plan = [r for r in rows if r.state == "behind" and place_of(r) not in finished]
         for r in rows:
             if r.state == "pinned":
                 say(f"Left alone: {label(r)} is {r.reason} at {r.version}.")
@@ -651,7 +657,17 @@ def fix(args: argparse.Namespace, up) -> int:
                 say(f"  {label(r)}: {r.version} → {r.latest}")
             if not confirmed(args.yes):
                 return 0
-        results = list(done or [])
+        results = list(done)
+        # What the plan listed before the restart gets a result too, when there is nothing left to do for it.
+        left = {place_of(r) for r in plan} | finished
+        now = {place_of(r): r for r in rows}
+        for r in planned:
+            if place_of(r) not in left:
+                fresh = now.get(place_of(r))
+                results.append({"row": r.__dict__, "status": "skipped", "why":
+                                f"after the restart it reads {fresh.state} {fresh.version}".strip()
+                                + (f" ({fresh.reason})" if fresh.reason else "") if fresh else
+                                "after the restart it is no longer there"})
         # fleet first: everything after it runs on the new code.
         mine = [r for r in plan if r.mac == config.DRIVER and r.item in ("fleet", "fleet-plugin")]
         mine.sort(key=lambda r: r.item != "fleet")
@@ -663,7 +679,7 @@ def fix(args: argparse.Namespace, up) -> int:
                 exe = str(config.ROOT / "fleet") if r.item == "fleet" else new_plugin_cli()
                 if exe:
                     say("fleet itself changed; restarting on the new code.")
-                    restart(exe, args, fd, results)
+                    restart(exe, args, fd, results, plan)
         results += turns.run([{"do": "fix", "row": r.__dict__} for r in plan if r not in mine])
         rc = report(results, current_rows(cfg, only))
         if rc < 0:
