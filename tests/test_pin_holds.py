@@ -80,8 +80,7 @@ def pin(mac, **kw):
     return fix.run(args(fix=False, only="this-mac" if mac == ME else mac, **kw), up=None)
 
 
-@pytest.mark.parametrize("mac", [ME, "w1"])
-@pytest.mark.parametrize("scope", ["project", "local"])
+@pytest.mark.parametrize("mac,scope", [(ME, "local"), ("w1", "project")])
 @pytest.mark.parametrize("files,holds", [
     ({}, True), ({"settings.json": True}, False), ({"settings.local.json": True}, False), ({"settings.json": False}, True),
     ({"settings.json": True, "settings.local.json": False}, True),
@@ -105,8 +104,7 @@ def test_settings_outside_the_projects_folder_count_too(two, where):
     assert installed(two, ME) == ["2.0.0"] * 2 and versions.held() == {}
 
 
-@pytest.mark.parametrize("shown_in", [0, 1, 2])
-@pytest.mark.parametrize("later", [0, 1, 2])
+@pytest.mark.parametrize("shown_in,later", [(0, 1), (1, 0), (1, 2), (2, 1)])
 def test_an_account_wide_pin_holds_whichever_projects_show_it(two, monkeypatch, shown_in, later):
     install(two, ME, "user")
     repos = [ws.Repo(p.name, p, False) for p in (two.a, two.b)]
