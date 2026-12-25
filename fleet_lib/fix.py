@@ -326,9 +326,15 @@ def plugin_env(row: Row) -> dict[str, str]:
     return {"ID": plugin_id(row), "SCOPE": row.scope or "user", "PROJECT": row.project or "."}
 
 
+def cloned(market: dict | None) -> bool:
+    """Whether Claude Code made this marketplace's folder itself, by cloning it. Any other source may be a folder the
+    user works in, and fleet runs no git there."""
+    return bool(market) and market["source"] in ("github", "git")
+
+
 def on_clone(row: Row, mode: str, market: dict | None, want: str = "") -> None:
-    """CLONE_SH on the clone this plugin is installed from. Nothing to do when the marketplace isn't there."""
-    if market:
+    """CLONE_SH on the clone this plugin is installed from. Nothing to do when Claude Code keeps no clone of it."""
+    if cloned(market):
         check(row.mac, CLONE_SH, f"putting {plugin_id(row)} {want} back" if mode == "put" else "its marketplace's clone",
               {**plugin_env(row), "MODE": mode, "CLONE": market["clone"], "NAME": plugin_id(row).partition("@")[0], "WANT": want})
 
@@ -480,7 +486,7 @@ def never_back(row: Row, machine: versions.Machine) -> str:
         return ""
     mp = plugin_id(row).partition("@")[2]
     market = machine.markets.get(mp)
-    if not market or market["source"] not in ("github", "git"):
+    if not cloned(market):
         return f"marketplace {mp} there has no git history to take an older version from"
     return ""
 
