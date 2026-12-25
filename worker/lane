@@ -82,7 +82,20 @@ put() { # put <id> key=value ...   (atomic rewrite, keeps other keys)
   mv "$tmp" "$f"
 }
 
-session_alive() { tmux has-session -t "lane-$1" 2>/dev/null; }
+session_alive() { # by its exact name: `-t` also takes the start of another session's name
+  local names
+  tmux has-session -t "lane-$1" 2>/dev/null || return 1
+  names="$(tmux list-sessions -F '#{session_name}' 2>/dev/null)" || names=""
+  # No list: it could not be read, and has-session's word stands. `=` in the commands below means exactly this name.
+  case "
+$names
+" in "
+
+" | *"
+lane-$1
+"*) return 0 ;; esac
+  return 1
+}
 
 conf() { # conf <id> <key>: first value from the payload's lane.conf
   sed -n "s/^$2=//p" "$LANES/$1/payload/lane.conf" 2>/dev/null | head -n 1
@@ -447,6 +460,8 @@ cmd_receive() { # the hand-off: a bundle, not a push, so the sending repo's push
 cmd_start() {
   local id="$1" repo="$2" base="$3" branch="$4"
   valid_id "$id"; valid_id "$repo"
+  # tmux renames a session with a dot in its name, so such a lane could never be found again.
+  case "$id" in *.*) die "bad id: $id" ;; esac
   local dir="$LANES/$id" wt="$WORK/$id" bare="$REPOS/$repo.git"
   [ -d "$bare" ] || die "repo $repo not prepared"
   [ ! -e "$dir" ] || die "lane $id already exists"
@@ -658,13 +673,13 @@ cmd_stop() {
   local id="$1"; valid_id "$id"
   put "$id" "state=stopped"
   if session_alive "$id"; then
-    tmux send-keys -t "lane-$id" C-c
+    tmux send-keys -t "=lane-$id:" C-c || true   # the session may end by itself just now
     local i=0
     while session_alive "$id" && [ "$i" -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
     # The repo's .fleet/lane-post.sh (a stack's teardown, say) gets up to two minutes.
     i=0
     while session_alive "$id" && [ "$(get "$id" phase)" = post ] && [ "$i" -lt 120 ]; do sleep 1; i=$((i + 1)); done
-    if session_alive "$id"; then tmux kill-session -t "lane-$id"; fi
+    if session_alive "$id"; then tmux kill-session -t "=lane-$id" || true; fi
   fi
   # State again: a runner still starting up may have written `running` over the first one before it died.
   put "$id" "state=stopped" "ended=$(now)" "ended_at=$(stamp)"
@@ -675,7 +690,7 @@ cmd_log() { valid_id "$1"; tail -n "${2:-200}" "$LANES/$1/log" 2>/dev/null || tr
 
 cmd_attach() {
   valid_id "$1"
-  if session_alive "$1"; then exec tmux attach -t "lane-$1"; fi
+  if session_alive "$1"; then exec tmux attach -t "=lane-$1"; fi
   echo "lane $1 is $(get "$1" state) (rc=$(get "$1" rc)). Last output:"
   cmd_log "$1" 200
 }

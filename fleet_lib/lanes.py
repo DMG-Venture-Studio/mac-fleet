@@ -207,6 +207,16 @@ def scoped(job: dict) -> bool:
 
 # ---------- leases ----------
 
+ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def check_id(lane_id: str) -> None:
+    """The rule for every new lane's id. No dot: the worker's tmux renames a session that holds one, so the lane
+    runner could never find the lane again. Ids already in use are still read, stopped and collected."""
+    if not ID_RE.fullmatch(lane_id):
+        raise LaneError(f"bad lane id {lane_id!r}: use only letters, digits, - and _")
+
+
 def new_id() -> str:
     """A lane id no lease or detached job here uses: a day's leases pile up, so a bare 4-digit draw repeats."""
     while True:
@@ -337,8 +347,7 @@ def cpus_by_host() -> dict[str, int]:
 
 def reserve(job: dict, host: str, reason: str, lane_id: str) -> dict:
     """Hold a slot on `host` for this process's coming hand-off. Call under lock(), right after place()."""
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", lane_id):
-        raise LaneError(f"bad lane id {lane_id!r}")
+    check_id(lane_id)
     if _path(lane_id).exists():
         raise LaneError(f"lane {lane_id} already exists")
     now = time.time()
@@ -510,8 +519,7 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
     if os.environ.get("FLEET_LANE"):
         raise LaneError("this is already a lane; lanes don't start lanes (hand the work back to the driver instead)")
     lane_id = lane_id or job.get("id") or new_id()
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", lane_id):
-        raise LaneError(f"bad lane id {lane_id!r}")
+    check_id(lane_id)
     if _path(lane_id).exists():
         mine = get(lane_id)
         if not (mine.get("state") == "reserved" and mine.get("pid") == os.getpid()):

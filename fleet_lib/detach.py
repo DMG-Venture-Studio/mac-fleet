@@ -131,6 +131,7 @@ def start_waiting(handle: str, job: dict, keep: bool, wait_max_s: float, fresh: 
                   remote_only: bool = False) -> None:
     """Write a `waiting` record and start the placer, which waits for a lane (or this Mac's load) in the
     background and then turns the record into a `lane` or `local` one. Returns at once."""
+    lanes.check_id(handle)  # it may become a lane
     _claim(handle)
     d = _dir(handle)
     shutil.rmtree(d, ignore_errors=True)
