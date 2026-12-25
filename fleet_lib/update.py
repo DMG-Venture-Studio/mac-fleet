@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import config, discover, doctor, remote, versions
+from .semver import compare
 
 PLUGIN_ID = "fleet@mac-fleet"
 DEFAULT_SLUG = "DMG-Venture-Studio/mac-fleet"
@@ -99,21 +100,6 @@ def running_version(root: Path = config.ROOT) -> str | None:
 def repo_slug(root: Path = config.ROOT) -> str:
     m = re.search(r"github\.com[/:]([^/]+/[^/.]+)", _manifest(root).get("repository") or "")
     return m.group(1) if m else DEFAULT_SLUG
-
-
-def parse_version(v: str | None) -> tuple[int, ...] | None:
-    m = re.match(r"v?(\d+(?:\.\d+)*)", (v or "").strip())
-    return tuple(int(x) for x in m.group(1).split(".")) if m else None
-
-
-def compare(a: str | None, b: str | None) -> int | None:
-    """-1, 0 or 1 for a < b, a == b, a > b; None if either can't be read."""
-    pa, pb = parse_version(a), parse_version(b)
-    if pa is None or pb is None:
-        return None
-    n = max(len(pa), len(pb))
-    pa, pb = pa + (0,) * (n - len(pa)), pb + (0,) * (n - len(pb))
-    return (pa > pb) - (pa < pb)
 
 
 def latest_version(slug: str, timeout: float = 8) -> tuple[str | None, str]:

@@ -41,7 +41,8 @@ for (@ps) {
   my ($exe) = split /\s+/, $args;
   next unless $exe =~ m{(?:^|/)claude$} || $exe =~ m{/claude/versions/};
   next unless $args =~ /\s(?:-p|--print)(?:\s|$)/;
-  my ($cwd) = map { /^n(.*)/ ? $1 : () } split /\n/, qx(lsof -a -d cwd -p $pid -Fn 2>/dev/null);
+  my ($cwd) = map { /^n(.*)/ ? $1 : () } split /\n/, qx(LC_ALL=en_US.UTF-8 lsof -a -d cwd -p $pid -Fn 2>/dev/null);
+  $cwd =~ s/\\x([0-9a-f]{2})/chr hex $1/ge if defined $cwd;  # how lsof writes an accent without that locale
   print "driver\t", (defined $cwd ? $cwd : ""), "\n";
 }
 """

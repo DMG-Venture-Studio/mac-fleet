@@ -14,8 +14,9 @@ import subprocess
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from urllib.parse import unquote
 
-from . import config, remote, update
+from . import config, remote, semver, update
 from . import worker_setup as ws
 
 FLEET_PLUGIN = "fleet@mac-fleet"  # update.PLUGIN_ID; a literal because update imports this module
@@ -31,19 +32,28 @@ PINNED = "pinned by fleet doctor --pin"
 READ_PL = r"""
 use strict; use warnings; use JSON::PP; use Cwd ();
 my $home = $ENV{HOME};
-sub out { print join("\t", map { my $x = defined $_ ? $_ : ""; $x =~ s/[\t\r\n]+/ /g; $x } @_), "\n" }
-sub slurp { open(my $f, "<", $_[0]) or return undef; local $/; my $t = <$f>; my $j = eval { decode_json($t) }; return $j }
+# One value never reads as another: text stays the bytes the file system uses, and what would split a line is escaped.
+sub out { print join("\t", map { my $x = defined $_ ? $_ : ""; $x =~ s/([%\t\r\n])/sprintf("%%%02X", ord $1)/ge; $x } @_), "\n" }
+sub enc {
+  my ($x) = @_;
+  return [map { enc($_) } @$x] if ref $x eq "ARRAY";
+  if (ref $x eq "HASH") { my %h; for my $k (keys %$x) { my $n = $k; utf8::encode($n); $h{$n} = enc($x->{$k}) } return \%h }
+  utf8::encode($x) if defined $x && !ref $x;
+  return $x;
+}
+sub json { my ($t) = @_; my $j = eval { decode_json($t) }; return enc($j) }
+sub slurp { open(my $f, "<", $_[0]) or return undef; local $/; return json(scalar <$f>) }
 sub claude { my $t = qx(claude @_ 2>/dev/null </dev/null); return $? == 0 ? $t : undef }
 my $want = qr/^(?:fleet\@mac-fleet|serial-build\@serial-build-harness)$/;
 
 my $v = claude("--version");
-if (defined $v && $v =~ /^(\d+(?:\.\d+)+)/) { out("claude", $1) }
+if (defined $v && $v =~ /^(\d+(?:\.\d+)+\S*)/) { out("claude", $1) }
 else { out("error", "claude-code", "`claude --version` gave no version") }
 my $settings = slurp("$home/.claude/settings.json") || {};
 out("channel", $settings->{autoUpdatesChannel} || "latest");
-out("noauto", 1) if ($settings->{env} || {})->{DISABLE_AUTOUPDATER};
+out("noauto", 1) if (($settings->{env} || {})->{DISABLE_AUTOUPDATER} || "") =~ /^(?:1|true|yes|on)$/i;
 
-sub plugins { my $t = claude("plugin list --json"); return undef unless defined $t; my $j = eval { decode_json($t) }; return ref $j eq "ARRAY" ? $j : undef }
+sub plugins { my $t = claude("plugin list --json"); return undef unless defined $t; my $j = json($t); return ref $j eq "ARRAY" ? $j : undef }
 sub row { my ($p) = @_; out("plugin", $p->{id}, $p->{version}, $p->{scope}, $p->{projectPath}, $p->{installPath}) }
 my $all = plugins();
 if (!$all) { out("error", "plugins", "`claude plugin list --json` gave no list") }
@@ -127,8 +137,8 @@ class Machine:
 
 def parse(name: str, text: str) -> Machine:
     m = Machine(name)
-    for line in text.splitlines():
-        f = line.split("\t")
+    for line in text.split("\n"):
+        f = [unquote(x) for x in line.split("\t")]
         if f[0] == "claude" and len(f) > 1:
             m.claude = f[1]
         elif f[0] == "channel" and len(f) > 1:
@@ -242,7 +252,7 @@ def judge(version: str, latest: str, why_no_latest: str = "") -> tuple[str, str]
         return "unknown", "its version couldn't be read"
     if not latest:
         return "unknown", why_no_latest or "the latest version couldn't be read"
-    c = update.compare(version, latest)
+    c = semver.compare(version, latest)
     if c is None:
         return "unknown", f"can't compare {version!r} with {latest!r}"
     return ("behind" if c < 0 else "ahead" if c > 0 else "current"), ""

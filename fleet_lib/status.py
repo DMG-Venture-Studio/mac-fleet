@@ -28,7 +28,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from . import config
+from . import config, semver
 
 ACTIVE = {"dispatched", "starting", "running"}  # lane states that hold a lane (same as lanes.ACTIVE)
 REFRESH_AFTER_MIN = 10.0  # probe older than this: refresh in the background
@@ -391,11 +391,7 @@ def restart_line() -> str:
     installs = json.loads((home / "plugins" / "installed_plugins.json").read_text())["plugins"]["fleet@mac-fleet"]
     installed = next(x["version"] for x in installs if x.get("scope") == "user")
     loaded = _plugin_version(Path(root))
-
-    def num(v: str) -> tuple[int, ...]:
-        return tuple(int(x) for x in re.findall(r"\d+", v))
-
-    return f"restart to pick up fleet {installed}" if num(loaded) < num(installed) else ""
+    return f"restart to pick up fleet {installed}" if semver.compare(loaded, installed) == -1 else ""
 
 
 def news() -> tuple[str, str]:

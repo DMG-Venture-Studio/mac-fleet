@@ -94,7 +94,8 @@ def plugin_install(home, loaded, installed):
 
 
 @pytest.mark.parametrize("loaded,installed,said", [("0.9.0", "0.10.0", True), ("0.10.0", "0.10.0", False),
-                                                    ("0.11.0", "0.10.0", False)])
+                                                    ("0.11.0", "0.10.0", False),
+                                                    ("0.10.0-rc.1", "0.10.0", True)])
 def test_restart_is_said_only_when_the_session_is_older(home, monkeypatch, loaded, installed, said):  # noqa: F811
     for k, v in plugin_install(home, loaded, installed).items():
         monkeypatch.setenv(k, v)

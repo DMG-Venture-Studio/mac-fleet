@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from fleet_lib import config, doctor, mesh, remote, versions
+from fleet_lib import config, doctor, fix, mesh, remote, versions
 
 SERIAL = versions.SERIAL_PLUGIN
 FLEET = versions.FLEET_PLUGIN
@@ -197,3 +197,57 @@ def test_plain_doctor_changes_nothing(standin, monkeypatch):
     assert any(r["mac"] == "w1" for r in report["versions"])
     assert "Versions:" in "\n".join(doctor.render(report))
     assert not [f for f in report["findings"] if f["area"] == "versions" and f["severity"] == "error"]
+
+
+FOLDERS = ["caf\u00e9", "cafe\u0301", "\u65e5\u672c\u8a9e", "a b", "tab\there", "line\nbreak", "sep\u2028x", "100%41", "it's \"$HOME\"", "back\\slash"]
+
+
+@pytest.mark.parametrize("name", FOLDERS)
+def test_every_folder_name_is_read_as_it_is(standin, monkeypatch, name):
+    project = standin / name
+    project.mkdir()
+    m = market(standin / "mp", "serial-build-harness", "serial-build", "1.1.0")
+    for home in (standin / "main", standin / "workers" / "w1"):
+        mac(home, [plugin(SERIAL, scope="project", project=project)], markets=m)
+    monkeypatch.setattr(versions.ws, "configured", lambda cfg: [versions.ws.Repo("p", project, False)])
+    for name_, home in ((config.DRIVER, "main"), ("w1", "workers/w1")):
+        got = versions.read(name_, [str(project)] if name_ == config.DRIVER else ())
+        assert [p.project for p in got.plugins] == [str(project)]
+        assert got.markets["serial-build-harness"]["clone"] == str(standin / "mp")
+    assert rows(standin)["w1", "serial-build", str(project)].state == "behind"
+
+
+@pytest.mark.parametrize("name", ["caf\u00e9", "\u65e5\u672c\u8a9e", "a b"])
+def test_a_drivers_folder_is_read_as_it_is(standin, name):
+    (standin / name).mkdir()
+    (standin / "bin" / "ps").write_text("#!/bin/sh\necho \" 7 claude -p x\"\n")
+    escaped = "".join(chr(b) if b < 128 else f"\\x{b:02x}" for b in str(standin / name).encode())
+    for text in (str(standin / name), escaped):  # lsof escapes an accent when it has no UTF-8 locale
+        (standin / "bin" / "lsof").write_text(f"#!/bin/sh\ncat <<'X'\nn{text}\nX\n")
+        for exe in ("ps", "lsof"):
+            (standin / "bin" / exe).chmod(0o755)
+        assert fix.drivers("w1") == [str(standin / name)]
+
+
+@pytest.mark.parametrize("have,latest,state", [
+    ("1.1.0-rc.1", "1.1.0", "behind"), ("1.1.0", "1.1.0-rc.1", "ahead"), ("1.1.0-rc.2", "1.1.0-rc.10", "behind"),
+    ("1.1.0-alpha", "1.1.0-alpha.1", "behind"), ("1.1.0-1", "1.1.0-alpha", "behind"), ("1.1.0-rc.1", "1.1.0-rc.1", "current"),
+    ("1.1.0+build.5", "1.1.0", "current"), ("v1.1.0", "1.1.0", "current"), ("1.1", "1.1.0", "current"),
+    ("1.1.0rc1", "1.1.0", "unknown"), ("1.1.0 beta", "1.1.0", "unknown"), ("1.1.x", "1.1.0", "unknown"),
+    ("\u0661.1.0", "1.1.0", "unknown"), ("", "1.1.0", "unknown"), ("1.1.0", "", "unknown")])
+def test_every_shape_of_version_is_compared_or_unknown(standin, have, latest, state):
+    assert versions.judge(have, latest)[0] == state
+    m = market(standin / "mp", "mac-fleet", "fleet", latest)
+    mac(standin / "workers" / "w1", [plugin(version=have)], markets=m)
+    assert rows(standin)["w1", "fleet-plugin", ""].state == state
+
+
+def test_claude_codes_own_pre_release_is_not_current(standin):
+    mac(standin / "workers" / "w1", version="2.0.0-rc.1")
+    assert rows(standin)["w1", "claude-code", ""].state == "behind"
+
+
+@pytest.mark.parametrize("value,off", [("1", True), ("true", True), ("0", False), ("false", False), ("", False)])
+def test_automatic_updates_read_as_off_only_when_they_are(standin, value, off):
+    mac(standin / "workers" / "w1", settings={"env": {"DISABLE_AUTOUPDATER": value}})
+    assert versions.read("w1").noauto is off
