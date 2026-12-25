@@ -206,6 +206,11 @@ def cmd_up(args: argparse.Namespace) -> int:
 
     targets = [{"name": p.name, "hostname": p.hostname, "ip": p.ip, "user": known[p.name]["user"]} for p in online]
     TARGETS.write_text(json.dumps(targets, indent=2) + "\n")
+    from . import versions
+    for t in targets:
+        pin = versions.held().get(versions.held_key(t["name"], "lane-runner"))
+        if pin:
+            print(f"  note: {t['name']}'s lane runner is {versions.PINNED} at {pin['version'][:12]}; that one is installed")
     _setup_plan(cfg)
     if args.plan:
         print(f"\nPlan: provision {', '.join(t['name'] for t in targets)}. Wrote {TARGETS}.")

@@ -48,8 +48,10 @@ for (@ps) {
 
 # Edits one JSON file in place, keeping everything else: argv[0] is the file, then an operation.
 EDIT_PL = r"""
-use strict; use warnings; use JSON::PP;
+use strict; use warnings; use JSON::PP; use File::Basename; use File::Path qw(make_path);
 my ($file, $op, $name, $value) = @ARGV;
+exit 0 if $op eq "market" && !-e $file;
+make_path(dirname($file));
 my $j = {};
 if (open(my $f, "<", $file)) { local $/; $j = JSON::PP->new->utf8->decode(<$f>) }
 if ($op eq "noauto") { if ($value) { $j->{env}{DISABLE_AUTOUPDATER} = "1" } else { delete $j->{env}{DISABLE_AUTOUPDATER} } }
@@ -373,7 +375,9 @@ def run_step(step: dict, up) -> dict:
         if step["do"] == "fix":
             apply_fix(row, up)
         elif step["do"] == "pin":
-            set_held(row, apply_pin(row, step["want"]))
+            before = versions.held().get(versions.held_key(row.mac, row.item, row.project), {})
+            undo_later = {k: v for k, v in before.items() if k.startswith("set_")}  # settings an earlier pin changed
+            set_held(row, {**undo_later, **apply_pin(row, step["want"])})
         else:
             apply_unpin(row, step["held"])
             set_held(row, None)
