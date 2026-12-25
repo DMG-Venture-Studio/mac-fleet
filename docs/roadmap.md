@@ -24,15 +24,11 @@ ships, Fili runs one demo of the whole stage. Rationale lives in the decision re
 Goal: Sessions launch work on the fleet without waiting on it, and the main test and data workloads run several times faster than on one machine.
 
 Later:
-- detach-and-fast-tests: `fleet exec --detach`, which returns a handle at once, and `fleet wait --any`, which returns as soon as the first of several handles finishes; and a `fleet test` whose fixed start-up cost is cut by caching the collected test list.
-- fair-test-placement: two test runs at once share the workers fairly, and a busy fleet makes a run wait rather than run a whole suite on the main Mac.
-- driver-load-guard: callers can read how many lanes they may take and whether the main Mac can take more work, and fleet never runs work on a busy main Mac.
 - fleet-stays-current: `fleet doctor` lists what is out of date on every Mac (fleet, the lane runner, the two plugins, Claude Code), `fleet doctor --fix` updates it without touching anything mid-run, and a session is told what changed.
 - consumer-ready: a session in any project uses the fleet right the first time: a run blocked by the sandbox says so instead of landing on the main Mac, slow local commands get a nudge, and a repository is set up for the fleet by one skill.
 - worker-stays-reachable: `fleet doctor` names the power, network or sign-in setting that makes a worker drop or fail its Claude lanes, and a worker plugged in at its charge limit is no longer skipped as on battery.
 - lane-sizing-by-use: lanes that are booked but use no CPU stop blocking new work: a worker's free lanes come from its measured free CPU threads and memory.
 - build-lanes-on-workers: a project's build lanes (a clone plus a headless Claude session) run on workers, and a project's lane script sizes itself by the fleet's free room, not the main Mac's memory.
-- lane-env-hygiene: test lanes see the worker's working Docker, get their own port range per shard, and reuse past test times across checkouts of one repository.
 - pg-template: every test lane gets a fresh, migrated PostGIS database in under a second.
 - speed-aware-sharding: the test planner knows each Mac's speed and gives the main Mac the shards it is fast at.
 - affected-tests: a test run reports which tests it could have skipped, then skips them once that is proven safe.
