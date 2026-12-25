@@ -351,10 +351,15 @@ def checkout_row() -> Row | None:
     return r
 
 
+def project_dirs(cfg: config.Config) -> list[str]:
+    """The main Mac's project folders, whose plugins `read` must be told to look for."""
+    return [str(r.path) for r in ws.configured(cfg) if r.path and r.path.is_dir()]
+
+
 def gather(cfg: config.Config, names: list[str], offline: dict[str, str] | None = None) -> list[Row]:
     """Rows for the main Mac and every named worker. `offline` names workers not worth asking, with why."""
     offline = offline or {}
-    dirs = [str(r.path) for r in ws.configured(cfg) if r.path and r.path.is_dir()]
+    dirs = project_dirs(cfg)
 
     def one(n: str) -> Machine:
         if n in offline:

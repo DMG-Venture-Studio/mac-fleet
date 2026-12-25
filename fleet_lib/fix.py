@@ -19,7 +19,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import config, fairshare, lanes, local, mesh, probe, remote, update, versions, waitroom
+from . import config, fairshare, lanes, local, mesh, probe, remote, semver, update, versions, waitroom
 from .wait import parse_duration
 from .versions import NAMES, Row
 
@@ -109,6 +109,10 @@ claude plugin update "$ID" -s "$SCOPE" -y --json </dev/null
 
 class Failed(Exception):
     pass
+
+
+class Skipped(Exception):
+    """Nothing was changed, and nothing went wrong."""
 
 
 def say(msg: str) -> None:
@@ -277,10 +281,33 @@ def edit_json(mac: str, file: str, op: str, name: str, on: bool) -> None:
           f"editing {file}", timeout=60)
 
 
-def claude_install(mac: str, version: str) -> None:
-    check(mac, 'claude install "$V" </dev/null', f"claude install {version}", {"V": version})
-    if not check(mac, "claude --version </dev/null", "claude --version", timeout=60).startswith(version):
-        raise Failed(f"claude install ran, but `claude --version` there isn't {version}")
+def look(row: Row) -> versions.Machine:
+    """What is on this row's Mac at this moment: Claude Code and plugins update themselves, so a plan goes stale."""
+    m = versions.read(row.mac, versions.project_dirs(config.load()) if row.mac == config.DRIVER else ())
+    if m.unreachable:
+        raise Failed(f"couldn't read what is there: {m.unreachable}")
+    return m
+
+
+def installed(row: Row, m: versions.Machine) -> str:
+    if row.item == "claude-code":
+        return m.claude
+    return next((p.version for p in m.plugins if p.id == plugin_id(row) and p.project == row.project
+                 and (not row.scope or p.scope == row.scope)), "")
+
+
+class Moved(Failed):
+    """The item is no longer at the version it was just read at."""
+
+
+def claude_install(mac: str, version: str, now: str) -> str:
+    """Install `version` over `now`, unless it isn't `now` any more. Returns the version left there."""
+    word = "$(claude --version </dev/null | sed -n '1s/ .*//p')"
+    out = check(mac, f'[ "{word}" = "$NOW" ] || {{ echo fleet-moved; exit 0; }}\nclaude install "$V" </dev/null >&2 && '
+                     f'echo "{word}"', f"claude install {version}", {"V": version, "NOW": now}).split()
+    if out == ["fleet-moved"]:
+        raise Moved("Claude Code there keeps changing version")
+    return out[-1] if out else ""
 
 
 def market_of(row: Row) -> dict | None:
@@ -312,20 +339,34 @@ def plugin_update(row: Row) -> None:
 
 
 def apply_fix(row: Row, up) -> None:
-    """Bring one item to the latest, keeping what was there first."""
-    entry = {"mac": row.mac, "item": row.item, "project": row.project, "scope": row.scope,
-             "from": row.version, "to": row.latest}
+    """Bring one item to the latest, keeping what was there first. `row.version` becomes what was really there."""
+    entry = {"mac": row.mac, "item": row.item, "project": row.project, "scope": row.scope, "to": row.latest}
     if row.item == "lane-runner":
-        entry["from"] = keep_lane(lane_read(row.mac))
-        record(entry)
+        record({**entry, "from": keep_lane(lane_read(row.mac))})
         if up(argparse.Namespace(only=row.mac, plan=False, dry=False)):
             raise Failed("`fleet up` failed there; its output is above")
         return
-    record(entry)
-    if row.item == "claude-code":
-        claude_install(row.mac, row.latest)
-    else:
-        plugin_update(row)
+    for last in (False, False, True):
+        now = installed(row, look(row))
+        newer = semver.compare(now, row.latest)
+        if newer is None:
+            raise Failed(f"its version just before the change couldn't be read ({now or 'nothing'})")
+        if newer >= 0:
+            raise Skipped(f"it updated itself to {now} meanwhile")
+        row.version = now
+        record({**entry, "from": now})
+        if row.item != "claude-code":
+            plugin_update(row)
+            return
+        try:
+            left = claude_install(row.mac, row.latest, now)
+        except Moved:
+            if last:
+                raise
+            continue
+        if not semver.at_least(left, row.latest):
+            raise Failed(f"claude install ran, but `claude --version` there says {left or 'nothing'}")
+        return
 
 
 def apply_pin(row: Row, want: str) -> dict:
@@ -361,55 +402,69 @@ def apply_pin(row: Row, want: str) -> dict:
         if res.returncode != 0:
             raise Failed(f"git reset --keep: {res.stderr.strip()[:200]}")
         return held
-    machine = versions.read(row.mac)
+    machine = look(row)
     if row.item == "claude-code":
-        if not machine.noauto:
-            if not worker:
-                raise Failed(f"Claude Code would update itself back: set {NOAUTO} to \"1\" yourself first "
-                             "(pin-changes-claude-settings)")
-        if row.version != want:
-            record(entry)
-            claude_install(row.mac, want)
-        if not machine.noauto:
-            edit_json(row.mac, "$HOME/.claude/settings.json", "noauto", "-", True)
-            held["set_noauto"] = True
-            say(f"  turned automatic updates off on {row.mac}: {NOAUTO} = \"1\" (undo: `fleet doctor --unpin claude-code "
-                f"--only {row.mac}`)")
-        return held
+        if not machine.noauto and not worker:
+            raise Failed(f"Claude Code would update itself back: set {NOAUTO} to \"1\" yourself first "
+                         "(pin-changes-claude-settings)")
+        turned = {} if machine.noauto else {"set_noauto": True}
+    else:
+        turned = plugin_pin_settings(row, want, machine)
+    # Automatic updates go off first, so none can land between putting the version back and holding it.
+    automatic(row, turned, False)
+    try:
+        now = installed(row, look(row))
+        if now != want:
+            record({**entry, "from": now})
+            if row.item == "claude-code":
+                claude_install(row.mac, want, now)
+            else:
+                on_clone(row, "put", machine.markets[plugin_id(row).partition("@")[2]], want)
+        now = installed(row, look(row))
+        if now != want:
+            raise Failed(f"{want} was put back, but {now or 'nothing'} is there")
+    except Exception:
+        automatic(row, turned, True)
+        raise
+    return {**held, **turned}
+
+
+def plugin_pin_settings(row: Row, want: str, machine: versions.Machine) -> dict:
+    """The settings this pin has to turn off, as `held.json` keeps them; refuses a plugin that can't be put back."""
     mp = plugin_id(row).partition("@")[2]
     market = machine.markets.get(mp)
     if not market or market["source"] not in ("github", "git"):
         raise Failed(f"marketplace {mp} there has no git history to take {want} from")
-    if market["auto"] and not worker:
+    if market["auto"] and row.mac == config.DRIVER:
         raise Failed(f"marketplace {mp} updates itself and would undo this: turn its autoUpdate off yourself first "
                      "(/plugin, Marketplaces; pin-changes-claude-settings)")
-    record(entry)
-    on_clone(row, "put", market, want)
-    if market["auto"]:
+    return {"set_market": mp} if market["auto"] else {}
+
+
+def automatic(row: Row, settings: dict, on: bool) -> None:
+    """Turn the automatic updates a pin's `settings` name off, or back on."""
+    word, tail = ("back on", "") if on else ("off", f" (undo: `fleet doctor --unpin {row.item} --only {row.mac}`)")
+    if settings.get("set_noauto"):
+        edit_json(row.mac, "$HOME/.claude/settings.json", "noauto", "-", not on)
+        say(f"  turned Claude Code's automatic updates {word} on {row.mac}: {NOAUTO}{tail}")
+    if settings.get("set_market"):
         for file in ("$HOME/.claude/settings.json", "$HOME/.claude/plugins/known_marketplaces.json"):
-            edit_json(row.mac, file, "market", mp, False)
-        held["set_market"] = mp
-        say(f"  turned automatic updates off for marketplace {mp} on {row.mac} (undo: `fleet doctor --unpin "
-            f"{row.item} --only {row.mac}`)")
-    return held
+            edit_json(row.mac, file, "market", settings["set_market"], on)
+        say(f"  turned automatic updates {word} for marketplace {settings['set_market']} on {row.mac}{tail}")
 
 
 def apply_unpin(row: Row, entry: dict) -> None:
     if row.item in ("fleet-plugin", "serial-build"):
         on_clone(row, "restore", market_of(row))  # the pin may have been cut off
-    if entry.get("set_noauto"):
-        edit_json(row.mac, "$HOME/.claude/settings.json", "noauto", "-", False)
-        say(f"  turned Claude Code's automatic updates back on on {row.mac}")
-    if entry.get("set_market"):
-        for file in ("$HOME/.claude/settings.json", "$HOME/.claude/plugins/known_marketplaces.json"):
-            edit_json(row.mac, file, "market", entry["set_market"], True)
-        say(f"  turned automatic updates back on for marketplace {entry['set_market']} on {row.mac}")
+    automatic(row, entry, True)
 
 
 def attempt(row: dict, change) -> dict:
     """change()'s result; when it raises, a failed one, so one item's trouble never ends the rest."""
     try:
         return change()
+    except Skipped as e:
+        return {"row": row, "status": "skipped", "why": str(e)}
     except Failed as e:
         return {"row": row, "status": "failed", "why": str(e)}
     except (subprocess.SubprocessError, OSError, ValueError) as e:
@@ -427,6 +482,7 @@ def run_step(step: dict, up) -> dict:
             return {**out, "status": "skipped", "why": why}
         if step["do"] == "fix":
             apply_fix(row, up)
+            out["row"] = row.__dict__  # with the version it really had
         elif step["do"] == "pin":
             before = versions.held().get(versions.held_key(row.mac, row.item, row.project), {})
             undo_later = {k: v for k, v in before.items() if k.startswith("set_")}  # settings an earlier pin changed
@@ -646,7 +702,10 @@ def report(results: list[dict], after: list[Row]) -> int:
         row = Row(**res["row"])
         fresh = now.get(place_of(row))
         status, why = res["status"], res["why"]
-        if status == "done" and (fresh is None or fresh.state not in ("current", "ahead")):
+        # A newer latest may be out by now: what counts is that the planned one, or a later one, is there.
+        there = fresh and (fresh.state in ("current", "ahead") or
+                           (row.item != "lane-runner" and semver.at_least(fresh.version, row.latest)))
+        if status == "done" and not there:
             status, why = "failed", f"it ran, but the check still reads {fresh.state if fresh else 'nothing'}" \
                 + (f" ({fresh.version})" if fresh and fresh.version else "")
         if status == "done":

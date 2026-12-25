@@ -508,3 +508,45 @@ def test_everything_planned_before_the_restart_has_a_result(macs, monkeypatch, c
     result = capsys.readouterr().out.partition("Result:")[2]
     assert len(planned) == 2 and all(label in result for label in planned), result
     assert changes == ([changed, item] if then == "behind" else [changed])
+
+
+# The background updater moves Claude Code on just before call number `at` of `claude` is answered, unless it is off.
+SELF_UPDATE = r"""
+n = int(open(home + "/calls").read()) if os.path.exists(home + "/calls") else 0
+open(home + "/calls", "w").write(str(n + 1))
+try:
+    off = json.load(open(home + "/.claude/settings.json"))["env"]["DISABLE_AUTOUPDATER"]
+except (OSError, KeyError, ValueError):
+    off = ""
+if n >= <at> and not off and d["version"] < "<to>" and not os.path.exists(home + "/moved") and a[:1] != ["install"]:
+    d["version"] = "<to>"
+    save()
+    open(home + "/moved", "w").write("")
+if a[:1] == ["--version"]:
+    print(d["version"] + " (Claude Code)")
+    sys.exit(0)
+"""
+
+
+def self_updating(macs, at: int, to: str):
+    head, tail = CLAUDE.split('if a[:1] == ["--version"]:', 1)
+    text = head + SELF_UPDATE.replace("<at>", str(at)).replace("<to>", to) + 'if a[:1] == ["--version"]:' + tail
+    (macs.root / "bin" / "claude").write_text(text)
+
+
+@pytest.mark.parametrize("to", ["3.0.0", "1.5.0"])
+@pytest.mark.parametrize("at", range(9))
+def test_fix_never_puts_a_self_updated_claude_code_back(macs, at, to):
+    """Wherever the self-update lands, a newer version stays and an older one still gets the latest."""
+    self_updating(macs, at, to)
+    assert doctor_fix(only="w1") == 0
+    moved = (macs.w1 / "moved").exists()
+    assert claude_version(macs.w1) == ("3.0.0" if moved and to == "3.0.0" else "2.0.0")
+
+
+@pytest.mark.parametrize("at", range(9))
+def test_a_pin_holds_wherever_a_self_update_lands(macs, at):
+    make_mac(macs.w1, version="2.0.0")
+    self_updating(macs, at, "3.0.0")
+    assert fix.run(args(fix=False, pin="claude-code=1.0.0", only="w1"), up=None) == 0
+    assert claude_version(macs.w1) == "1.0.0"

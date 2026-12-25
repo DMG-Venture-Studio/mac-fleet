@@ -26,3 +26,8 @@ def compare(a: str | None, b: str | None) -> int | None:
     if pa is None or pb is None:
         return None
     return (pa > pb) - (pa < pb)
+
+
+def at_least(a: str | None, b: str | None) -> bool:
+    c = compare(a, b)
+    return c is not None and c >= 0
