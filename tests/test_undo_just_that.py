@@ -101,7 +101,7 @@ def test_every_undo_puts_back_its_own_item_only(old, capsys):
     # Letting one project go leaves the other's pin alone.
     held = versions.held()
     assert cli.main(["doctor", "--unpin", "serial-build", "--only", "w1", "--project", str(old.b)]) == 0
-    assert set(held) - set(versions.held()) == {f"w1|serial-build|{old.b}"}
+    assert set(held) - set(versions.held()) == {f"w1|serial-build|local:{old.b}"}
 
 
 @pytest.mark.parametrize("trouble", ["folder", "git url gone", "no git history", "version not in its history", "not listed"])

@@ -274,16 +274,29 @@ def judge(version: str, latest: str, why_no_latest: str = "") -> tuple[str, str]
     return ("behind" if c < 0 else "ahead" if c > 0 else "current"), ""
 
 
-def held_key(mac: str, item: str, project: str = "") -> str:
-    return f"{mac}|{item}|{project}"
-
-
 PER_MAC = ("user", "managed")  # one install for the whole account, whichever projects show it
 
 
+def held_key(mac: str, item: str, project: str = "", scope: str = "") -> str:
+    """One install's name in held.json. A scope is written out unless it is the usual one there: the account's `user`, a
+    project's `project`."""
+    folder = "" if scope in PER_MAC else project
+    return f"{mac}|{item}|" + (folder if scope in ("", "project" if folder else "user") else f"{scope}:{folder}")
+
+
+def key_parts(key: str) -> tuple[str, str, str, str]:
+    """(mac, item, project, scope) of a held_key."""
+    mac, item, rest = key.split("|", 2)
+    if rest.startswith("/") or not rest:
+        return mac, item, rest, "" if item not in PLUGIN_ITEMS.values() else "project" if rest else "user"
+    scope, _, folder = rest.partition(":")
+    return mac, item, folder, scope
+
+
 def row_key(row: Row) -> str:
-    """What a pin, a plan and a result are about: one install. Projects sharing an account-wide one share its key."""
-    return held_key(row.mac, row.item, "" if row.scope in PER_MAC else row.project)
+    """What a pin, a plan and a result are about: one install. Projects sharing an account-wide one share its key, and two
+    installs in one project (the committed one and a person's own) have one each."""
+    return held_key(row.mac, row.item, row.project, row.scope)
 
 
 def show_pins(rows: list[Row], held: dict) -> list[Row]:
@@ -342,7 +355,7 @@ def state_dir() -> Path:
 
 
 def held() -> dict:
-    """{mac|item|project: {"version": ..}} from `fleet doctor --pin`."""
+    """{held_key: {"version": ..}} from `fleet doctor --pin`."""
     try:
         d = json.loads((state_dir() / "held.json").read_text())
         return d if isinstance(d, dict) else {}

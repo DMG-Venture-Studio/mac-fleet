@@ -127,8 +127,10 @@ def mac_name(mac: str) -> str:
 
 
 def label(row: Row) -> str:
-    where = f" in {row.project}" if row.project.startswith("/") else ""
-    return f"{NAMES[row.item]}{where} on {mac_name(row.mac)}"
+    folder = f" in {row.project}" if row.project.startswith("/") and row.scope not in versions.PER_MAC else ""
+    # Which install, where one plugin can have several.
+    which = f" ({row.scope} scope)" if row.item == "serial-build" and row.scope not in ("", "project") else ""
+    return f"{NAMES[row.item]}{folder}{which} on {mac_name(row.mac)}"
 
 
 # ---------- running things on one Mac ----------
@@ -526,13 +528,13 @@ def apply_unpin(row: Row) -> None:
     entry = d.get(key, {})
     if row.item in ("fleet-plugin", "serial-build"):
         on_clone(row, "restore", market_of(row))  # the pin may have been cut off
-    # Pins of the same plugin in other projects need its marketplace's updates off too: the last one turns them on.
+    # Pins of the same plugin's other installs need its marketplace's updates off too: the last one turns them on.
     others = [k for k in d if k != key and k.startswith(versions.held_key(row.mac, row.item))]
     if entry.get("set_market") and others:
         d[others[0]]["set_market"] = entry["set_market"]
         d.pop(key)
         save_held(d)
-        say(f"  automatic updates stay off on {row.mac} while {row.item} is pinned in another project")
+        say(f"  automatic updates stay off on {row.mac} while another install of {row.item} is pinned")
         return
     automatic(row, entry, True)
     set_held(row, None)
@@ -892,10 +894,10 @@ def pin(args: argparse.Namespace, up) -> int:
         if args.unpin:
             steps = []
             for key in held:
-                mac, held_item, folder = key.split("|", 2)
+                mac, held_item, folder, scope = versions.key_parts(key)
                 if held_item == item and (not only or mac in only) and project in (None, folder):
                     row = next((r for r in rows if versions.row_key(r) == key),
-                               Row(mac, item, folder, "", "", "pinned"))
+                               Row(mac, item, folder, "", "", "pinned", scope=scope))
                     steps.append({"do": "unpin", "row": row.__dict__})
             if not steps:
                 say(f"Nothing of {name} is pinned there.")
