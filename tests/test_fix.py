@@ -423,3 +423,45 @@ def test_a_secret_is_never_in_the_fix_output(macs, capsys):
     (macs.w1 / ".fleet" / "secrets.env").write_text(f"export T={secret}\n")
     assert doctor_fix() == 0
     assert secret not in capsys.readouterr().out + (versions.state_dir() / "history.jsonl").read_text()
+
+
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("git", 1), OSError("no git")])
+def test_a_pull_that_never_answers_is_one_failed_item(macs, monkeypatch, capsys, error):
+    """Both commands that pull fleet's checkout carry on: `doctor --fix` with the workers, `fleet update` with its rollout."""
+    monkeypatch.setattr(versions, "checkout_row", lambda: versions.Row(ME, "fleet", "", "1.0.0", "2.0.0", "behind"))
+    monkeypatch.setattr(update, "checkout_state", lambda root, fetch=True: {
+        "dirty": False, "branch": "main", "path": str(root), "upstream": "origin/main", "behind": 1, "fetched": True})
+    real = update._git
+
+    def git(root, *a, **kw):
+        if a[0] == "pull":
+            raise error
+        return real(root, *a, **kw)
+
+    monkeypatch.setattr(update, "_git", git)
+    assert doctor_fix() == 1
+    assert claude_version(macs.w1) == "2.0.0" and "failed   fleet on this Mac" in capsys.readouterr().out
+    monkeypatch.setattr(update, "version_report", lambda root=config.ROOT, fetch=True: {
+        "running": "1", "latest": "2", "latest_via": "test", "install": "checkout", "behind": True,
+        "checkout": update.checkout_state(root)})
+    monkeypatch.setattr(doctor, "run", lambda cfg, **kw: {"counts": {s: 0 for s in doctor.SEVERITY}, "hosts": [],
+                                                         "findings": []})
+    ups = []
+    update.run(argparse.Namespace(check=False, only=None, yes=True, no_pull=False), up=lambda a: ups.append(a) or 0)
+    assert len(ups) == 1
+
+
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("ssh", 1), OSError("no route"), ValueError("garbled")])
+def test_one_workers_trouble_does_not_stop_the_next(macs, monkeypatch, error):
+    make_mac(macs.w1.parent / "w2")
+    monkeypatch.setattr(mesh, "load_known", lambda: {n: {"hostname": n, "ip": None, "user": "x"} for n in ("w1", "w2")})
+    real = fix.lock_worker
+
+    def lock(cfg, host, fresh=False):
+        if host == "w1":
+            raise error
+        return real(cfg, host)
+
+    monkeypatch.setattr(fix, "lock_worker", lock)
+    assert doctor_fix() == 1
+    assert claude_version(macs.w1) == "1.0.0" and claude_version(macs.w1.parent / "w2") == "2.0.0"

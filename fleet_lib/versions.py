@@ -11,7 +11,6 @@ import json
 import shlex
 import shutil
 import subprocess
-import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import unquote
@@ -182,12 +181,11 @@ def read(name: str, extra_dirs: list[str] = (), timeout: float = 90) -> Machine:
 
 def claude_latest(channel: str, timeout: float = 8) -> tuple[str | None, str]:
     try:
-        with urllib.request.urlopen(DIST_TAGS, timeout=timeout) as r:  # noqa: S310 (fixed https URL)
-            tags = json.loads(r.read().decode())
+        tags = update.get_json(DIST_TAGS, timeout)
     except (OSError, ValueError) as e:
         return None, f"couldn't read npm's dist-tags ({e})"
     v = tags.get(channel)
-    return (v, "") if v else (None, f"npm has no {channel!r} tag for Claude Code")
+    return (v, "") if v and isinstance(v, str) else (None, f"npm has no {channel!r} tag for Claude Code")
 
 
 def _gh_file(repo: str, path: str, timeout: float) -> dict:
@@ -201,9 +199,7 @@ def _gh_file(repo: str, path: str, timeout: float) -> dict:
                 return json.loads(res.stdout)
         except (subprocess.SubprocessError, ValueError):
             pass
-    url = f"https://raw.githubusercontent.com/{repo}/HEAD/{path}"
-    with urllib.request.urlopen(url, timeout=timeout) as r:  # noqa: S310 (fixed https host)
-        return json.loads(r.read().decode())
+    return update.get_json(f"https://raw.githubusercontent.com/{repo}/HEAD/{path}", timeout)
 
 
 def plugin_latest(plugin_id: str, market: dict | None, timeout: float = 8) -> tuple[str | None, str]:
@@ -229,7 +225,7 @@ def plugin_latest(plugin_id: str, market: dict | None, timeout: float = 8) -> tu
         v = get((Path(src) / ".claude-plugin" / "plugin.json").as_posix()).get("version") or entry.get("version")
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         return None, f"marketplace {mp} is private, gone or unreadable ({type(e).__name__})"
-    return (v, "") if v else (None, f"{name} has no version in marketplace {mp}")
+    return (v, "") if v and isinstance(v, str) else (None, f"{name} has no version in marketplace {mp}")
 
 
 # ---------- comparing (pure) ----------

@@ -365,11 +365,22 @@ def apply_unpin(row: Row, entry: dict) -> None:
         say(f"  turned automatic updates back on for marketplace {entry['set_market']} on {row.mac}")
 
 
+def attempt(row: dict, change) -> dict:
+    """change()'s result; when it raises, a failed one, so one item's trouble never ends the rest."""
+    try:
+        return change()
+    except Failed as e:
+        return {"row": row, "status": "failed", "why": str(e)}
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
+        return {"row": row, "status": "failed", "why": f"{type(e).__name__}: {e}"[:200]}
+
+
 def run_step(step: dict, up) -> dict:
     """One planned change, with its skips: {"row", "status": done|skipped|failed, "why"}."""
     row = Row(**step["row"])
-    out = {"row": step["row"], "status": "done", "why": ""}
-    try:
+
+    def change() -> dict:
+        out = {"row": step["row"], "status": "done", "why": ""}
         why = driver_in_the_way(row) if step["do"] != "unpin" else None
         if why:
             return {**out, "status": "skipped", "why": why}
@@ -382,11 +393,9 @@ def run_step(step: dict, up) -> dict:
         else:
             apply_unpin(row, step["held"])
             set_held(row, None)
-    except Failed as e:
-        return {**out, "status": "failed", "why": str(e)}
-    except (subprocess.SubprocessError, OSError, ValueError) as e:
-        return {**out, "status": "failed", "why": f"{type(e).__name__}: {e}"[:200]}
-    return out
+        return out
+
+    return attempt(step["row"], change)
 
 
 def child(path: str, up=None) -> int:
@@ -464,6 +473,12 @@ class Turns:
         def skipped(why: str) -> list[dict]:
             return [{"row": s["row"], "status": "skipped", "why": why} for s in steps]
 
+        try:
+            return self._worker(host, steps, skipped)
+        except (subprocess.SubprocessError, OSError, ValueError) as e:  # this worker only: the next still gets its turn
+            return [{"row": s["row"], "status": "failed", "why": f"{type(e).__name__}: {e}"[:200]} for s in steps]
+
+    def _worker(self, host: str, steps: list[dict], skipped) -> list[dict]:
         try:
             res, waited = waitroom.until_room(lambda _f: lock_worker(self.cfg, host), self.left, 3.0, False,
                                               lambda m: say(f"fleet: {m}"))
@@ -557,10 +572,8 @@ def pull_fleet(row: Row) -> dict:
         return {**out, "why": why}
     head = update._git(config.ROOT, "rev-parse", "HEAD").stdout.strip()
     record({"mac": row.mac, "item": "fleet", "project": "", "from": row.version, "to": row.latest, "commit": head})
-    pull = update._git(config.ROOT, "pull", "--ff-only", "--quiet", timeout=120)
-    if pull.returncode != 0:
-        return {**out, "status": "failed", "why": f"git pull --ff-only: {pull.stderr.strip()[:200]}"}
-    return {**out, "status": "done"}
+    why = update.pull(config.ROOT)
+    return {**out, "status": "failed" if why else "done", "why": why}
 
 
 def restart(exe: str, args: argparse.Namespace, fd: int, done: list[dict]) -> None:
@@ -644,7 +657,7 @@ def fix(args: argparse.Namespace, up) -> int:
         mine.sort(key=lambda r: r.item != "fleet")
         turns = Turns(cfg, up, wait_max)
         for r in mine:
-            res = pull_fleet(r) if r.item == "fleet" else turns.local({"do": "fix", "row": r.__dict__})
+            res = attempt(r.__dict__, lambda: pull_fleet(r)) if r.item == "fleet" else turns.local({"do": "fix", "row": r.__dict__})
             results.append(res)
             if res["status"] == "done" and not restarted:
                 exe = str(config.ROOT / "fleet") if r.item == "fleet" else new_plugin_cli()

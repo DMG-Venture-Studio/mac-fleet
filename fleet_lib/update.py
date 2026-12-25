@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -102,6 +103,27 @@ def repo_slug(root: Path = config.ROOT) -> str:
     return m.group(1) if m else DEFAULT_SLUG
 
 
+def get_json(url: str, timeout: float) -> dict:
+    """A JSON object from a fixed https URL. However the network or the answer fails, it is an OSError or a ValueError."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:  # noqa: S310 (fixed https URLs only)
+            d = json.loads(r.read().decode())
+    except http.client.HTTPException as e:  # cut off partway, or not HTTP: neither an OSError nor a ValueError
+        raise OSError(f"the answer was cut off or garbled: {type(e).__name__}") from e
+    if not isinstance(d, dict):
+        raise ValueError("the answer isn't a JSON object")
+    return d
+
+
+def pull(root: Path) -> str:
+    """`git pull --ff-only`: "" when it worked, else why not. A network that hangs is a failure like any other."""
+    try:
+        res = _git(root, "pull", "--ff-only", "--quiet", timeout=120)
+    except (subprocess.SubprocessError, OSError) as e:
+        return f"git pull --ff-only: {type(e).__name__}"
+    return "" if res.returncode == 0 else f"git pull --ff-only: {(res.stderr or res.stdout).strip()[:200]}"
+
+
 def latest_version(slug: str, timeout: float = 8) -> tuple[str | None, str]:
     """(version on main, how it was read) or (None, why not). Never raises; offline is normal."""
     errors = []
@@ -112,19 +134,19 @@ def latest_version(slug: str, timeout: float = 8) -> tuple[str | None, str]:
                                   f"repos/{slug}/contents/{MANIFEST_PATH}?ref=main"],
                                  capture_output=True, text=True, timeout=timeout)
             if res.returncode == 0:
-                v = json.loads(res.stdout).get("version")
-                if v:
+                d = json.loads(res.stdout)
+                v = d.get("version") if isinstance(d, dict) else None
+                if v and isinstance(v, str):
                     return v, "gh api"
             errors.append(f"gh api: {(res.stderr or res.stdout).strip()[:120] or 'no version'}")
         except (subprocess.SubprocessError, OSError, ValueError) as e:
             errors.append(f"gh api: {e}")
     url = f"https://raw.githubusercontent.com/{slug}/main/{MANIFEST_PATH}"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:  # noqa: S310 (fixed https URL)
-            v = json.loads(r.read().decode()).get("version")
-            if v:
-                return v, "raw.githubusercontent.com"
-            errors.append("raw.githubusercontent.com: no version")
+        v = get_json(url, timeout).get("version")
+        if v and isinstance(v, str):
+            return v, "raw.githubusercontent.com"
+        errors.append("raw.githubusercontent.com: no version")
     except (OSError, ValueError) as e:
         errors.append(f"raw.githubusercontent.com: {e}")
     return None, "; ".join(errors)
@@ -466,11 +488,10 @@ def run(args: argparse.Namespace, up: Callable[[argparse.Namespace], int]) -> in
             print(f"Running from the {where}; {co['behind']} commit(s) behind {co['upstream']}.")
             if not (args.check or args.no_pull or pinned) and (args.yes or (tty and ask(f"Pull them now (git pull --ff-only in {co['path']})?"))):
                 before = _git(config.ROOT, "rev-parse", "HEAD").stdout.strip()
-                pull = _git(config.ROOT, "pull", "--ff-only", "--quiet", timeout=120)
+                failed = pull(config.ROOT)
                 after = _git(config.ROOT, "rev-parse", "HEAD").stdout.strip()
-                if pull.returncode != 0:
-                    print(f"git pull --ff-only failed: {(pull.stderr or pull.stdout).strip()[:200]}. Carrying on with "
-                          "the code as it is.")
+                if failed:
+                    print(f"{failed}. Carrying on with the code as it is.")
                 elif after != before:
                     print(f"Pulled {before[:7]}..{after[:7]}. Restarting with the new code.")
                     argv = ["update", "--no-pull"] + (["--only", args.only] if args.only else []) + (["--yes"] if args.yes else [])

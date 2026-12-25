@@ -1,13 +1,16 @@
 """The version rows of `fleet doctor`: every state, and that reading them changes nothing."""
 
+import http.client
 import json
 import os
+import shutil
 import subprocess
+import urllib.error
 from pathlib import Path
 
 import pytest
 
-from fleet_lib import config, doctor, fix, mesh, remote, versions
+from fleet_lib import config, doctor, fix, mesh, remote, update, versions
 
 SERIAL = versions.SERIAL_PLUGIN
 FLEET = versions.FLEET_PLUGIN
@@ -251,3 +254,55 @@ def test_claude_codes_own_pre_release_is_not_current(standin):
 def test_automatic_updates_read_as_off_only_when_they_are(standin, value, off):
     mac(standin / "workers" / "w1", settings={"env": {"DISABLE_AUTOUPDATER": value}})
     assert versions.read("w1").noauto is off
+
+
+class Answer:
+    def __init__(self, body=b"", error=None):
+        self.body, self.error = body, error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        if self.error:
+            raise self.error
+        return self.body
+
+
+NETWORK = {
+    "refused": urllib.error.URLError("refused"), "timeout on connecting": TimeoutError(),
+    "not HTTP": http.client.BadStatusLine("x"), "closed early": http.client.RemoteDisconnected(),
+    "cut off": Answer(error=http.client.IncompleteRead(b"{")), "reset partway": Answer(error=ConnectionResetError()),
+    "timeout partway": Answer(error=TimeoutError()), "half an answer": Answer(b'{"latest": "2.'),
+    "not UTF-8": Answer(b"\xff\xfe"), "empty": Answer(), "a list": Answer(b"[1]"),
+    "a number for a version": Answer(b'{"latest": 2, "version": 2, "plugins": 2}')}
+
+
+@pytest.mark.parametrize("how", NETWORK)
+def test_no_failed_network_read_stops_the_rest(monkeypatch, how):
+    def urlopen(url, timeout):
+        if isinstance(NETWORK[how], Exception):
+            raise NETWORK[how]
+        return NETWORK[how]
+
+    monkeypatch.setattr(update.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(shutil, "which", lambda name: None)  # no `gh`: the anonymous read
+    github = {"source": "github", "where": "o/r"}
+    for read in (lambda: versions.claude_latest("latest"), lambda: versions.plugin_latest(FLEET, github),
+                 lambda: update.latest_version("o/r")):
+        v, why = read()
+        assert v is None and why
+
+
+@pytest.mark.parametrize("answer", ["[1]", "2", '{"version": 2}', "{"])
+def test_an_odd_answer_from_gh_stops_nothing(monkeypatch, tmp_path, answer):
+    gh = tmp_path / "gh"
+    gh.write_text(f"#!/bin/sh\necho '{answer}'\n")
+    gh.chmod(0o755)
+    monkeypatch.setattr(shutil, "which", lambda name: str(gh))
+    monkeypatch.setattr(update.urllib.request, "urlopen", lambda url, timeout: Answer(error=TimeoutError()))
+    assert versions.plugin_latest(FLEET, {"source": "github", "where": "o/r"})[0] is None
+    assert update.latest_version("o/r")[0] is None
