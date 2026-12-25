@@ -38,6 +38,10 @@ Then ask "what in this repo could run on my other Macs?" or "why did that lane f
 
 The `cli/` folder in the repository holds links to the CLI's files. When Claude Code copies the plugin into its cache, it replaces links that point elsewhere in the marketplace with the files themselves. A marketplace added from a local folder keeps only links inside the plugin, so that copy has no CLI; from a checkout, run `./fleet` once and the plugin uses the checkout instead.
 
+## Keeping every Mac up to date
+
+`fleet doctor` ends with a Versions block: fleet, the lane runner, the fleet plugin, serial-build and Claude Code on each Mac, against the latest. `fleet doctor --fix` shows the plan, asks, and updates what is behind without disturbing running lanes or drivers. `fleet doctor --pin <item>=<version>` puts an older version back and holds it (`--unpin <item>` lets go); each update prints the command that undoes it.
+
 ## Keeping Spotlight out of the clones fleet makes
 
 Spotlight skips any folder whose name ends in `.noindex`; it ignores a `.metadata_never_index` file in a subfolder. Fleet names its own bulky folders that way (a detached job's checkout, a test run's logs and junit, the collected-test cache). For a clone your own tooling makes, name the folder the same way, for example `git clone <url> checkouts/app.noindex`. Nothing here changes a system setting.

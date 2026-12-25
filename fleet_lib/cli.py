@@ -1299,6 +1299,8 @@ EXAMPLES: dict[str, list[tuple[str, str]]] = {
               ("fleet board --json --fields totals,workers", "capacity only")],
     "top": [("fleet top", "the live board (needs a terminal)"), ("fleet top --once", "one frame and exit")],
     "doctor": [("fleet doctor", "what's wrong and how to fix it"),
+               ("fleet doctor --fix", "update what is behind on every Mac (asks first)"),
+               ("fleet doctor --pin claude-code=2.1.353 --only i9a", "put an older version back and hold it"),
                ("fleet doctor --no-probe --json --fields counts,findings", "from the last probe, as data"),
                ("fleet doctor --bundle", "a tarball of logs and state to share (no keys)")],
     "audit": [("fleet audit", "what in this repo could run on another Mac"),
