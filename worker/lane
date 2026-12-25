@@ -507,6 +507,13 @@ run_hook() { # <id> <pre|post>: the checkout's .fleet/lane-<name>.sh in the lane
 
 cmd_run() { # runs inside tmux
   local id="$1" dir="$LANES/$1" wt cpus
+  # A stop that came while `lane start` was still preparing found no session to end. It left its mark before it
+  # looked, and this session was there before this line, so either it sees the session or this sees the mark.
+  if [ -e "$dir/stop" ]; then
+    [ -n "$(get "$id" ended)" ] || put "$id" "ended=$(now)" "ended_at=$(stamp)"
+    put "$id" "state=stopped" "phase=end"
+    return 0
+  fi
   wt="$(get "$id" worktree)"
   put "$id" "state=running" "started=$(now)" "phase=command"
   local stopped=0 gone=0
@@ -656,6 +663,7 @@ row() {
     state="$(get "$id" state)"
     if [ "$state" = "running" ] || [ "$state" = "starting" ]; then
       state="dead"   # the session vanished without writing an end state (reboot, crash)
+      [ ! -e "$LANES/$id/stop" ] || state="stopped"   # stopped while `lane start` prepared it, which wrote over the state
     fi
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$(get "$id" rc)" "$(get "$id" started)" "$(get "$id" ended)" \
@@ -671,6 +679,8 @@ cmd_status() {
 
 cmd_stop() {
   local id="$1"; valid_id "$id"
+  # A file of its own, first: `lane start` may be rewriting the status, and must not run the job after this.
+  [ ! -d "$LANES/$id" ] || : > "$LANES/$id/stop"
   put "$id" "state=stopped"
   if session_alive "$id"; then
     tmux send-keys -t "=lane-$id:" C-c || true   # the session may end by itself just now
