@@ -113,7 +113,11 @@ assert b["state"] == "lost" and b.get("lost_why") == "lane missing on host", b' 
 after=$(threads)
 [ "$after" = 0 ] || fail "threads in use on $worker read $after after the probe, want 0"
 
-counts=$("$here/fleet" exec -q --remote-only --host "$worker" --cpus 1 -- 'sh count.sh') || fail "the count did not run on $worker: $counts"
+# Attached, so it cleans its own lane: an interrupt waits for it to end.
+starting=1
+counts=$(apart "$here/fleet" exec -q --remote-only --host "$worker" --cpus 1 -- 'sh count.sh') && rc=0 || rc=$?
+started
+[ "$rc" = 0 ] || fail "the count did not run on $worker: $counts"
 [ "$counts" = "no-session 0
 alive 1
 stopped 1" ] || fail "the probe counted, on $worker: $counts"
