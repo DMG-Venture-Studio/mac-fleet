@@ -15,7 +15,8 @@ from fleet_lib import cli, config, lanes, mesh, probe, remote, status
 from test_offload import worker  # noqa: F401  (fixture)
 
 
-def test_a_lane_started_during_the_probe_is_counted(worker, monkeypatch):  # noqa: F811
+def test_a_lane_started_during_the_probe_is_counted(worker, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # on a worker, `fleet status` would only say it is one
     known = mesh.load_known()
     mesh.save_known({**known, "w2": {"hostname": "fleet-w2", "ip": "100.64.0.22", "user": "me"}})
     for name in ("w1", "w2"):

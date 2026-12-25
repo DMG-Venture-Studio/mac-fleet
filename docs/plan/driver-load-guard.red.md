@@ -34,3 +34,6 @@ Attempts that found nothing:
 - [T9] The answer at loads 11.999, 12.0 and 12.001 against a limit of 12: yes, yes, no.
 - [T9] No worker and a busy main Mac with `--wait-max 0`, attached and detached: exit 120 naming the load, no handle, nothing run. With `--remote-only` it exits 120 without naming the load.
 - [T9] A run placed right after the simulated reboot: it went to the worker.
+
+Re-pinned red-exec-wait-max-counted-twice: Test: `tests/test_red_dlg3_exec_wait_max_counted_twice.py@ecdfdbe2775ebd9a74f4f33a1a90ea035e6e8d9d`. Still fails on 10be89176a2da7cc6ff19cfd902dea18e00881df, from before the fix. Source: `red-repin-driver-load-guard-2026-12-24`.
+Re-pinned red-lane-started-during-probe: Test: `tests/test_red_dlg3_lane_started_during_probe.py@b8db431eeb9050523a4ab5ec4a77e1d773034e41`. Still fails on 10be89176a2da7cc6ff19cfd902dea18e00881df, from before the fix. Source: `red-repin-driver-load-guard-2026-12-24`.
