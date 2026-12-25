@@ -2,10 +2,11 @@
 
 import itertools
 import json
+import shlex
 
 import pytest
 
-from fleet_lib import config, fix, versions
+from fleet_lib import cli, config, fix, versions
 from test_fix import ME, doctor_fix, macs  # noqa: F401 - macs is the fixture
 from test_pin_holds import install, pin, two  # noqa: F401 - two is a fixture
 
@@ -53,3 +54,24 @@ def test_a_pin_holds_its_own_install_only(two, scope):  # noqa: F811
     states = {r.scope: r.state for r in fix.current_rows(config.load(), {"w1"}) if r.item == "serial-build"}
     assert states == {s: "pinned" if s == scope else "current" for s in SCOPES}
     assert pin("w1", unpin="serial-build") == 0 and versions.held() == {}
+
+
+@pytest.mark.parametrize("mac,scopes,behind", [
+    *((ME, SCOPES, (s,)) for s in ("user", "local")), *(("w1", SCOPES, (s,)) for s in SCOPES), (ME, SCOPES, SCOPES),
+    *(("w1", s, s) for s in SETS)])
+def test_each_undo_and_its_unpin_name_one_install(two, capsys, mac, scopes, behind):  # noqa: F811
+    put(two, mac, scopes, behind)
+    assert doctor_fix(only="this-mac" if mac == ME else mac) == 0
+    undos = [x.partition("undo: fleet ")[2] for x in capsys.readouterr().out.splitlines() if "--pin serial-build=" in x]
+    assert len(undos) == len(behind)
+    now = there(two, mac)
+    for line in undos:
+        assert cli.main([*shlex.split(line), "--yes"]) == 0, line
+        after = there(two, mac)
+        moved = [s for s in after if after[s] != now[s]]
+        assert len(moved) == 1 and after[moved[0]] == "1.0.0", line
+        now = after
+    assert now == {s: "1.0.0" if s in behind else "2.0.0" for s in scopes}
+    for n, line in enumerate(undos, 1):  # the same options let just that one go
+        assert cli.main(["doctor", "--unpin", "serial-build", *shlex.split(line)[3:]]) == 0
+        assert len(versions.held()) == len(behind) - n, line

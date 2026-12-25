@@ -731,7 +731,9 @@ def confirmed(yes: bool) -> bool:
 def where(row: Row) -> str:
     """The options that name just this row's install."""
     text = f"--only {'this-mac' if row.mac == config.DRIVER else row.mac}"
-    return text + (f" --project {shlex.quote(row.project)}" if row.project and row.scope not in versions.PER_MAC else "")
+    if row.project and row.scope not in versions.PER_MAC:
+        text += f" --project {shlex.quote(row.project)}"
+    return text + (f" --scope {shlex.quote(row.scope)}" if row.scope else "")
 
 
 def undo(row: Row, old: str) -> str:
@@ -884,20 +886,23 @@ def pin(args: argparse.Namespace, up) -> int:
         raise ValueError(f"bad version {want!r}")
     item = PIN_NAMES[name]
     project = str(Path(args.project).expanduser()) if getattr(args, "project", None) else None
+    scope = getattr(args, "scope", None)
     fd = take_fix_lock()
     if fd is None:
         return 1
     try:
         rows = one_each([r for r in current_rows(cfg, only) if r.item == item and r.project != "(deleted)"
+                         and scope in (None, r.scope)
                          and (project is None or (r.project == project and r.scope not in versions.PER_MAC))])
         held = versions.held()
         if args.unpin:
             steps = []
             for key in held:
-                mac, held_item, folder, scope = versions.key_parts(key)
-                if held_item == item and (not only or mac in only) and project in (None, folder):
+                mac, held_item, folder, held_scope = versions.key_parts(key)
+                if held_item == item and (not only or mac in only) and project in (None, folder) \
+                        and scope in (None, held_scope):
                     row = next((r for r in rows if versions.row_key(r) == key),
-                               Row(mac, item, folder, "", "", "pinned", scope=scope))
+                               Row(mac, item, folder, "", "", "pinned", scope=held_scope))
                     steps.append({"do": "unpin", "row": row.__dict__})
             if not steps:
                 say(f"Nothing of {name} is pinned there.")
