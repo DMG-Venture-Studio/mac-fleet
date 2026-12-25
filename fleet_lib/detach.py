@@ -244,7 +244,7 @@ def placer(dir_: str, fd: int) -> None:
 
     A stop before the hand-off ends it at once. From the hand-off on, a stop only sets a flag, which is acted
     on when the hand-off has ended, so no lane or job is left that nothing tracks."""
-    from . import cli, loadguard, waitroom
+    from . import cli, loadguard, probe, waitroom
     from .place import outcome
 
     d = Path(dir_)
@@ -298,6 +298,8 @@ def placer(dir_: str, fd: int) -> None:
                      f"FLEET-ERROR {wait.NOTHING_FITS} nothing_fits: no lane came free within {text} ({e.why})")
         return
     dec = res[1][0]
+    why_here = res[1][1]
+    code, state = wait.NOTHING_FITS, "nothing_fits"
     if res[0] == "ok":
         handing_off.append(True)
         error = None
@@ -310,13 +312,21 @@ def placer(dir_: str, fd: int) -> None:
             error = e
         if stop_asked():
             _stop_handed_off(cfg, handle, job, dec.host, keep, lambda: end_stopped("stopped during the hand-off"))
-        elif error:
-            lanes.release(handle)
-            _end_waiting(d, wait.DISPATCH_ERROR, "dispatch_error",
-                         f"FLEET-ERROR {wait.DISPATCH_ERROR} dispatch_error: {error}")
-        return
+            return
+        if not error:
+            return
+        lanes.release(handle)
+        code, state, why_here = wait.DISPATCH_ERROR, "dispatch_error", str(error)
+        if not isinstance(error, lanes.HandoffError) or error.started is None:
+            _end_waiting(d, code, state, f"FLEET-ERROR {code} {state}: {error}")
+            return
+        # It certainly never started there: this Mac takes it, as for a run that did not wait. Back to waiting, now
+        # for this Mac's load, so a stop acts at once again; one that came since the look above is still pending.
+        probe.mark_unreachable(dec.host, why_here)
+        handing_off.clear()
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
     if spec.get("remote_only"):
-        _end_waiting(d, wait.NOTHING_FITS, "nothing_fits", f"FLEET-ERROR {wait.NOTHING_FITS} nothing_fits: {res[1][1]}")
+        _end_waiting(d, code, state, f"FLEET-ERROR {code} {state}: {why_here}")
         return
     try:
         run_record = loadguard.admit(lanes.lease_cpus(job), budget - (time.time() - t0), note, float(spec["interval"]), cfg)
