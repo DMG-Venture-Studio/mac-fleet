@@ -94,6 +94,11 @@ esac
 _stand_in.chmod(0o755)
 os.environ["PATH"] = os.path.join(FAKE_DOCKER_DIR, "bin") + os.pathsep + os.environ.get("PATH", os.defpath)
 os.environ["DOCKER_CONFIG"] = FAKE_DOCKER_DIR
+# `fleet doctor` asks `claude` for its version and plugins and `gh` for the latest ones: neither is this machine's.
+for _name in ("claude", "gh"):
+    _p = Path(FAKE_DOCKER_DIR, "bin", _name)
+    _p.write_text("#!/bin/sh\nexit 1\n")
+    _p.chmod(0o755)
 
 
 import pytest  # noqa: E402 - after the environment above is set
@@ -122,6 +127,15 @@ def _no_load_record_carries_over():
     clear()
     yield
     clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_latest_versions(monkeypatch):
+    """The version check never asks the internet what is latest; a test of it puts its own answers in."""
+    from fleet_lib import versions
+
+    monkeypatch.setattr(versions, "DIST_TAGS", "http://127.0.0.1:9/none")
+    monkeypatch.setattr(versions, "fleet_latest", lambda: (None, "tests read no latest version"))
 
 
 @pytest.fixture(autouse=True)

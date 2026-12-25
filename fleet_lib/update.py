@@ -425,6 +425,7 @@ def _filter(report: dict, only: set[str] | None) -> dict:
     findings = [f for f in report["findings"] if not f.get("host") or f["host"] in only]
     counts = {s: sum(f["severity"] == s for f in findings) for s in doctor.SEVERITY}
     return {**report, "findings": findings, "counts": counts,
+            "versions": [r for r in report.get("versions", []) if r["mac"] in only],
             "hosts": [h for h in report.get("hosts", []) if h["name"] in only]}
 
 

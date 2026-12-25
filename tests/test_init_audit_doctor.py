@@ -126,7 +126,8 @@ def test_doctor_findings_and_logs(two_workers, tmp_path, monkeypatch):
     report = doctor.run(cfg, engines_check=False)
     found = {(f["check"], f["host"]) for f in report["findings"]}
     assert ("reachable", "w2") in found
-    assert ("lane runner", "w1") in found  # hash differs from worker/lane
+    row = next(r for r in report["versions"] if r["mac"] == "w1" and r["item"] == "lane-runner")
+    assert row["state"] == "behind"  # hash differs from worker/lane
     assert ("manual step", "w1") in found
     assert ("docker", "w1") in found
     assert ("provisioned", "w2") in found
