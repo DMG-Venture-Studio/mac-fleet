@@ -105,10 +105,12 @@ conf() { # conf <id> <key>: first value from the payload's lane.conf
 }
 
 lane_active() { # still holds its slot and ports: its session is alive, or it is starting (no session yet) for under 10 minutes
-  local created
+  local created state
+  # The state first: a lane whose session opens between the two looks is then seen by the second.
+  state="$(get "$1" state)"
   # Whatever the state says: a stopped lane's session is alive while its .fleet/lane-post.sh tears down.
   session_alive "$1" && return 0
-  [ "$(get "$1" state)" = starting ] || return 1
+  [ "$state" = starting ] || return 1
   created="$(get "$1" created_epoch)"
   case "$created" in ''|*[!0-9]*) return 1 ;; esac
   [ $(( $(date +%s) - created )) -lt 600 ]

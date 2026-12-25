@@ -318,7 +318,8 @@ def answered_at(view: dict | None, since_ts: float) -> float:
 
 def uncounted(lease: dict, view: dict | None, since_ts: float) -> bool:
     """Whether the probe that made `view` of the lease's worker missed this active lane: the worker did not list
-    its folder, or the lane began after the worker had answered (its id may be an earlier lane's).
+    its folder, or listed it as too new to judge (its payload was still arriving), or the lane began after the
+    worker had answered (its id may be an earlier lane's).
 
     Judged per worker, by what it listed: one worker answers seconds before the slowest does, and a hand-off can
     take minutes. With no listing, by time: when the worker was asked, else `since_ts`, the whole probe's end."""
@@ -328,7 +329,8 @@ def uncounted(lease: dict, view: dict | None, since_ts: float) -> bool:
         return created > since_ts
     if not view.get("lane_ids_ok") or "lane_ids" not in view:
         return created > asked
-    return lease["id"] not in view["lane_ids"] or created > answered_at(view, since_ts)
+    return (lease["id"] not in view["lane_ids"] or lease["id"] in (view.get("lane_ids_new") or [])
+            or created > answered_at(view, since_ts))
 
 
 def pending_by_host(since_ts: float, views: list[dict] | None = None) -> dict[str, int]:
