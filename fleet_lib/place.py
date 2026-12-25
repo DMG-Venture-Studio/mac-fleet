@@ -128,7 +128,8 @@ def docker_reason(view: dict) -> str:
     return "" if why == "write check pending" else why
 
 
-def _reject(view: dict, needs: Needs, pending: int, cpu_used: int = 0) -> tuple[str, str] | None:
+def _reject(view: dict, needs: Needs, pending: int, cpu_used: int = 0,
+            updating: frozenset[str] | set[str] = frozenset()) -> tuple[str, str] | None:
     """Why this worker can't take the job, as (reason, kind), or None. `capacity` means it would fit once
     something frees up (or a relayed link turns direct); `misfit` never will; the kinds are REJECT_KINDS."""
     if not view.get("provisioned"):
@@ -163,6 +164,8 @@ def _reject(view: dict, needs: Needs, pending: int, cpu_used: int = 0) -> tuple[
         return f"{threads} CPU threads, job needs {needs.cpus}", "misfit"
     if needs.ram_gb and total_gb < needs.ram_gb:
         return f"{total_gb:.0f} GB in total, job needs {needs.ram_gb:g}", "misfit"
+    if view.get("name") in updating:
+        return "being updated", "capacity"
     free_lanes = capacity - view.get("lanes_running", 0) - pending
     if free_lanes < 1:
         return f"no free lanes ({view.get('lanes_running', 0)} running, {pending} starting, capacity {capacity})", "capacity"
@@ -220,9 +223,10 @@ def score(view: dict, needs: Needs, pending: int, cpu_used: int = 0) -> tuple[fl
 
 
 def place(needs: Needs, views: list[dict], pending: dict[str, int] | None = None, local_below_min: float = 3,
-          cpu_used: dict[str, int] | None = None) -> Decision:
+          cpu_used: dict[str, int] | None = None, updating: frozenset[str] | set[str] = frozenset()) -> Decision:
     """Pick a host. `pending` counts lanes started since the probe (it couldn't see them); `cpu_used`
-    is the CPU threads this driver's active lanes asked for, per host (lanes.cpus_by_host).
+    is the CPU threads this driver's active lanes asked for, per host (lanes.cpus_by_host);
+    `updating` the workers under an update lock (lanes.updating_hosts).
 
     Ties go to the host with fewer lanes running or starting, so equal workers share parallel jobs."""
     pending = pending or {}
@@ -234,7 +238,7 @@ def place(needs: Needs, views: list[dict], pending: dict[str, int] | None = None
     ranked, rejected, kinds = [], {}, {}
     for v in views:
         p, c = pending.get(v["name"], 0), cpu_used.get(v["name"], 0)
-        no = _reject(v, needs, p, c)
+        no = _reject(v, needs, p, c, updating)
         if no:
             rejected[v["name"]], kinds[v["name"]] = no
             continue

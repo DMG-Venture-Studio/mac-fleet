@@ -220,7 +220,9 @@ def cmd_up(args: argparse.Namespace) -> int:
     cmd = [sys.executable, "-m", "pyinfra", "inventory.py", "deploy.py"]
     cmd += ["--dry"] if args.dry else ["-y"]
     log_path = logs.up_log_path()
-    with log_path.open("w") as log, subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+    held = os.environ.get("FLEET_UPDATE_FD")  # `doctor --fix`: pyinfra keeps the worker's update lock while it runs
+    with log_path.open("w") as log, subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                                     pass_fds=[int(held)] if held else []) as proc:
         for line in proc.stdout:
             sys.stdout.write(line)
             log.write(line)
@@ -323,7 +325,8 @@ def _decide(cfg: config.Config, job: dict, fresh: bool, reserve: str | None = No
     needs = _job_needs(job)
     views, ts = _views(cfg, fresh, needs.secrets, fast)
     with lanes.lock():
-        d = place(needs, views, lanes.pending_by_host(ts, views), cfg.local_below_min, lanes.cpus_by_host())
+        d = place(needs, views, lanes.pending_by_host(ts, views), cfg.local_below_min, lanes.cpus_by_host(),
+                  lanes.updating_hosts())
         if reserve and d.host not in (None, "local"):
             lanes.reserve(job, d.host, d.reason, reserve)
     _log_placement(needs, job, d)
@@ -364,13 +367,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise ValueError("--here only applies with --wait")
     cfg = config.load()
     job = lanes.load_job(args.job)
+    lid = args.id or job.get("id") or lanes.new_id()
     if args.host:
         host, reason = args.host, "host chosen by caller"
         if host not in mesh.load_known():
             print(f"{host} is not in the fleet.", file=sys.stderr)
             return 1
+        with lanes.lock():
+            lanes.reserve(job, host, reason, lid)
     else:
-        d = _decide(cfg, job, args.fresh)
+        d = _decide(cfg, job, args.fresh, reserve=lid)
         if d.host in (None, "local"):
             if args.json:
                 _json({"dispatched": False, **d.to_dict()})
@@ -380,7 +386,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                     print(f"  not {h}: {why}")
             return 3 if d.host == "local" else 2
         host, reason = d.host, d.reason
-    lease = lanes.dispatch(cfg, job, host, reason, args.id)
+    try:
+        lease = lanes.dispatch(cfg, job, host, reason, lid)
+    except BaseException:
+        lanes.release(lid)  # only ever drops a reservation that never became a lane
+        raise
     lanes.ensure_watcher()
     if args.json:
         _json({"dispatched": True, "lane": lease})

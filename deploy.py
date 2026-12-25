@@ -14,7 +14,7 @@ from pyinfra import host, logger  # noqa: E402
 from pyinfra.facts.server import Command  # noqa: E402
 from pyinfra.operations import brew, files, python, server  # noqa: E402
 
-from fleet_lib import apps, config, mesh  # noqa: E402
+from fleet_lib import apps, config, mesh, versions  # noqa: E402
 from fleet_lib import worker_setup as ws  # noqa: E402
 from fleet_lib import specs as sp  # noqa: E402
 
@@ -123,7 +123,7 @@ else:
         files.directory(name=f"~/.fleet/{sub}", path=f"{home}/.fleet/{sub}", mode="700")
     files.put(
         name="Lane runner ~/.fleet/bin/lane",
-        src=str(config.ROOT / "worker" / "lane"),
+        src=str(versions.lane_source(name)),
         dest=f"{home}/.fleet/bin/lane",
         mode="755",
     )

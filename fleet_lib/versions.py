@@ -296,6 +296,18 @@ def held() -> dict:
         return {}
 
 
+def lane_source(mac: str) -> Path:
+    """The lane runner `fleet up` installs there: the pinned one kept under versions/lane/, else this fleet's."""
+    pin = held().get(held_key(mac, "lane-runner"))
+    if pin:
+        kept = state_dir() / "lane" / pin["version"]
+        if kept.is_file():
+            return kept
+        raise FileNotFoundError(f"{mac}'s lane runner is pinned to {pin['version'][:12]}, but {kept} is gone: "
+                                "`fleet doctor --unpin lane` clears the pin")
+    return config.ROOT / "worker" / "lane"
+
+
 # ---------- gathering ----------
 
 def lane_sha(root: Path = config.ROOT) -> str:
