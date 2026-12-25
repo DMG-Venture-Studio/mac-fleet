@@ -143,6 +143,19 @@ def test_serial_build_only_where_the_project_says_enabled_and_deleted_is_unknown
     assert "deleted" in got["w1", "serial-build", "(deleted)"].reason
 
 
+def test_a_record_shadowed_by_the_repository_roots_is_left_out(standin):
+    root = standin / "repo"
+    sub = root / "sub"
+    sub.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    m = market(standin / "mp", "serial-build-harness", "serial-build", "1.1.0")
+    mac(standin / "workers" / "w1", markets=m, plugins=[
+        plugin(SERIAL, "1.1.0", scope="local", project=root),
+        plugin(SERIAL, "0.1.0", scope="local", project=sub)])
+    got = rows(standin)
+    assert {k[2] for k in got if k[:2] == ("w1", "serial-build")} == {str(root)}
+
+
 def test_no_checkout_row_on_a_worker(standin):
     mac(standin / "workers" / "w1")
     assert ("w1", "fleet", "") not in rows(standin)

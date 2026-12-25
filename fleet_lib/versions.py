@@ -29,7 +29,7 @@ PINNED = "pinned by fleet doctor --pin"
 
 # Prints only version words, plugin names and folders: settings.json can hold secrets, so it is never echoed.
 READ_PL = r"""
-use strict; use warnings; use JSON::PP;
+use strict; use warnings; use JSON::PP; use Cwd ();
 my $home = $ENV{HOME};
 sub out { print join("\t", map { my $x = defined $_ ? $_ : ""; $x =~ s/[\t\r\n]+/ /g; $x } @_), "\n" }
 sub slurp { open(my $f, "<", $_[0]) or return undef; local $/; my $t = <$f>; my $j = eval { decode_json($t) }; return $j }
@@ -61,7 +61,15 @@ else {
     next unless chdir $dir;
     my $here = plugins();
     if (!$here) { out("error", "serial-build", "`claude plugin list --json` failed in $dir"); next }
+    # Claude Code resolves a folder inside a repository to its root: a record here that the root's shadows is
+    # one no session loads and no update reaches, so it is left out.
+    my $top = qx(git rev-parse --show-toplevel 2>/dev/null); chomp $top;
+    my %shadowed;
+    if ($top && Cwd::realpath($top) ne Cwd::realpath($dir)) {
+      for (@$here) { $shadowed{$_->{id}} = 1 if $_->{projectPath} && Cwd::realpath($_->{projectPath}) eq Cwd::realpath($top) }
+    }
     for my $p (@$here) {
+      next if $shadowed{$p->{id}} && $p->{projectPath} && $p->{projectPath} eq $dir;
       next unless $p->{id} =~ $want && $p->{enabled};
       if ($p->{projectPath}) { row($p) if $p->{projectPath} eq $dir }
       elsif ($p->{id} =~ /^serial-build/) { out("plugin", $p->{id}, $p->{version}, $p->{scope}, $dir, $p->{installPath}) }
