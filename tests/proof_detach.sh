@@ -71,8 +71,10 @@ until_field() { # handle field value-or-nonempty seconds
 
 release() { # handle file: create the file on the job's worker
   until_field "$1" host any 1800
-  ./fleet exec -q --remote-only --host "$got" --cpus 1 -- "touch $2" >/dev/null 2>"$tmp/release.err" \
-    || fail "could not release $1 on $got: $(cat "$tmp/release.err")"
+  starting=1
+  apart ./fleet exec -q --remote-only --host "$got" --cpus 1 -- "touch $2" >/dev/null 2>"$tmp/release.err" && rc=0 || rc=$?
+  started
+  [ "$rc" = 0 ] || fail "could not release $1 on $got: $(cat "$tmp/release.err")"
 }
 
 held() { # file then-command -> a job that waits at most 40 minutes for the file, removes it, goes on

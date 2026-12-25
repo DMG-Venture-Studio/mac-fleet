@@ -41,3 +41,27 @@ esac
     (bin_ / "uv").chmod(0o755)
     calls = _interrupt(tmp_path, "proof_stale_lanes.sh", FLEET, sig, group, PATH=f"{bin_}:{os.environ['PATH']}")
     assert "count ended" in calls and "stop job-sleeper" in calls, calls
+
+
+RELEASED = json.dumps([{"id": f"job-{n}", "host": "w1", "state": "failed" if n == 2 else "done"} for n in (1, 2, 3)])
+DETACH = _HEAD + rf"""case "$*" in
+  "status --json") echo '{{"lanes_for_new_caller": {{"free": 9}}}}' ;;
+  "lanes --json") echo '{RELEASED}' ;;
+  "exec --detach"*) echo "job-$(grep -c '^exec --detach' "$here/calls")" ;;
+  "wait --any --timeout 35m not-a-handle"*) echo 'unknown handle not-a-handle' >&2; echo short ;;
+  "exec -q --remote-only --host w1"*touch*)
+    n=$(grep -c '^exec -q --remote-only' "$here/calls")
+    [ "$n" = "$HOLD_RELEASE" ] || exit 0
+    : >"$here/starting"
+    HOLD
+    echo "release $n ended" >>"$here/calls" ;;
+esac
+exit 0
+"""
+
+
+@pytest.mark.parametrize(**SENT)
+@pytest.mark.parametrize("n", [1, 2], ids=["medium", "long"])
+def test_neither_release_of_the_detach_proof_is_cut_off(tmp_path, n, sig, group):
+    calls = _interrupt(tmp_path, "proof_detach.sh", DETACH, sig, group, HOLD_RELEASE=str(n))
+    assert f"release {n} ended" in calls and [f"stop job-{i}" for i in (1, 2, 3) if f"stop job-{i}" not in calls] == [], calls
