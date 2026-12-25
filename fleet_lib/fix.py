@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -69,6 +70,7 @@ rename("$file.fleet-tmp", $file) or die "can't replace $file: $!";
 """
 
 # Works on a marketplace's clone, which Claude Code keeps on its branch and installs from. MODE:
+#   find     only see that the commit `put` needs is there
 #   put      check out the commit whose plugin.json has version $WANT, install the plugin from it, go back
 #   restore  only put the clone back where it was, when an earlier run was cut off
 # Where the clone was is written into its .git folder before anything moves, and every run starts by going back there,
@@ -101,6 +103,7 @@ for c in $(g log --format=%H -- "$file"); do
     exit(($j && ($j->{version} || "") eq $ENV{WANT}) ? 0 : 1)'; then found=$c; break; fi
 done
 [ -n "$found" ] || { echo "no commit of this marketplace has version $WANT" >&2; exit 1; }
+[ "$MODE" = put ] || exit 0
 g checkout -q "$found" --
 cd "$PROJECT"
 claude plugin update "$ID" -s "$SCOPE" -y --json </dev/null
@@ -332,32 +335,42 @@ def on_clone(row: Row, mode: str, market: dict | None, want: str = "") -> None:
 
 def plugin_update(row: Row) -> None:
     mp = plugin_id(row).partition("@")[2]
-    on_clone(row, "restore", market_of(row))
     check(row.mac, f'cd "$PROJECT" && claude plugin marketplace update {mp} </dev/null && '
                    'claude plugin update "$ID" -s "$SCOPE" -y --json </dev/null',
           "claude plugin update", plugin_env(row))
 
 
-def apply_fix(row: Row, up) -> None:
-    """Bring one item to the latest, keeping what was there first. `row.version` becomes what was really there."""
+def apply_fix(row: Row, up) -> str:
+    """Bring one item to the latest, keeping what was there first. `row.version` becomes what was really there. Returns
+    what its owner has to do before the undo works, or "". An item that could never be put back is left alone."""
     entry = {"mac": row.mac, "item": row.item, "project": row.project, "scope": row.scope, "to": row.latest}
     if row.item == "lane-runner":
         record({**entry, "from": keep_lane(lane_read(row.mac))})
         if up(argparse.Namespace(only=row.mac, plan=False, dry=False)):
             raise Failed("`fleet up` failed there; its output is above")
-        return
+        return ""
     for last in (False, False, True):
-        now = installed(row, look(row))
+        machine = look(row)
+        now = installed(row, machine)
         newer = semver.compare(now, row.latest)
         if newer is None:
             raise Failed(f"its version just before the change couldn't be read ({now or 'nothing'})")
         if newer >= 0:
             raise Skipped(f"it updated itself to {now} meanwhile")
         row.version = now
+        market = machine.markets.get(plugin_id(row).partition("@")[2])
+        if row.item != "claude-code" and market:  # with no marketplace there is no latest either, so nothing is planned
+            why = never_back(row, machine)
+            try:
+                on_clone(row, "find", market, now)
+            except Failed as e:
+                why = why or str(e)
+            if why:
+                raise Skipped(f"left alone, because {now} couldn't be put back: {why}")
         record({**entry, "from": now})
         if row.item != "claude-code":
             plugin_update(row)
-            return
+            return setting_first(row, machine)
         try:
             left = claude_install(row.mac, row.latest, now)
         except Moved:
@@ -366,7 +379,7 @@ def apply_fix(row: Row, up) -> None:
             continue
         if not semver.at_least(left, row.latest):
             raise Failed(f"claude install ran, but `claude --version` there says {left or 'nothing'}")
-        return
+        return setting_first(row, machine)
 
 
 def apply_pin(row: Row, want: str) -> None:
@@ -379,13 +392,14 @@ def apply_pin(row: Row, want: str) -> None:
         put = fleet_pin(row, want)
     else:
         machine = look(row)
-        if row.item != "claude-code":
-            turned = plugin_pin_settings(row, want, machine)
-        elif not machine.noauto:
-            if row.mac == config.DRIVER:
-                raise Failed(f"Claude Code would update itself back: set {NOAUTO} to \"1\" yourself first "
-                             "(pin-changes-claude-settings)")
-            turned = {"set_noauto": True}
+        why = never_back(row, machine) or setting_first(row, machine)
+        if why:
+            raise Failed(why)
+        mp = plugin_id(row).partition("@")[2]
+        if row.item == "claude-code":
+            turned = {} if machine.noauto else {"set_noauto": True}
+        elif machine.markets[mp]["auto"]:
+            turned = {"set_market": mp}
 
         def put() -> None:
             put_back(row, want, machine)
@@ -460,26 +474,38 @@ def put_back(row: Row, want: str, machine: versions.Machine) -> None:
         on_clone(row, "restore", market)  # an earlier put-back may have been cut off after installing it
 
 
-def plugin_pin_settings(row: Row, want: str, machine: versions.Machine) -> dict:
-    """The settings this pin has to turn off, as `held.json` keeps them; refuses a plugin that can't be put back."""
+def never_back(row: Row, machine: versions.Machine) -> str:
+    """Why no older version of this plugin could be put back there, or ""."""
+    if row.item == "claude-code":
+        return ""
     mp = plugin_id(row).partition("@")[2]
     market = machine.markets.get(mp)
     if not market or market["source"] not in ("github", "git"):
-        raise Failed(f"marketplace {mp} there has no git history to take {want} from")
+        return f"marketplace {mp} there has no git history to take an older version from"
+    return ""
+
+
+def setting_first(row: Row, machine: versions.Machine) -> str:
+    """The setting that would undo a pin and that fleet may not change, so its owner has to first, or ""."""
+    here = row.mac == config.DRIVER
+    if row.item == "claude-code":
+        return f"Claude Code would update itself back: set {NOAUTO} to \"1\" yourself first " \
+               "(pin-changes-claude-settings)" if here and not machine.noauto else ""
+    mp = plugin_id(row).partition("@")[2]
     files = machine.updates.get(mp)
     if files:
-        raise Failed(f"{', '.join(files)} sets autoUpdate for marketplace {mp}, which would undo this, and fleet never "
-                     "changes a project's settings: turn it off there first (pin-changes-claude-settings)")
-    if market["auto"] and row.mac == config.DRIVER:
-        raise Failed(f"marketplace {mp} updates itself and would undo this: turn its autoUpdate off yourself first "
-                     "(/plugin, Marketplaces; pin-changes-claude-settings)")
-    return {"set_market": mp} if market["auto"] else {}
+        return f"{', '.join(files)} sets autoUpdate for marketplace {mp}, which would undo this, and fleet never " \
+               "changes a project's settings: turn it off there first (pin-changes-claude-settings)"
+    if here and machine.markets.get(mp, {}).get("auto"):
+        return f"marketplace {mp} updates itself and would undo this: turn its autoUpdate off yourself first " \
+               "(/plugin, Marketplaces; pin-changes-claude-settings)"
+    return ""
 
 
 def automatic(row: Row, settings: dict, on: bool) -> None:
     """Turn the automatic updates a pin's `settings` name off, or back on. `held.json` names them the whole time they are
     off: written before they go off, cleared after they are back on."""
-    word, tail = ("back on", "") if on else ("off", f" (undo: `fleet doctor --unpin {row.item} --only {row.mac}`)")
+    word, tail = ("back on", "") if on else ("off", f" (undo: `fleet doctor --unpin {row.item} {where(row)}`)")
     if settings.get("set_noauto"):
         edit_json(row.mac, "$HOME/.claude/settings.json", "noauto", "-", not on)
         say(f"  turned Claude Code's automatic updates {word} on {row.mac}: {NOAUTO}{tail}")
@@ -528,7 +554,7 @@ def run_step(step: dict, up) -> dict:
         if why:
             return {**out, "status": "skipped", "why": why}
         if step["do"] == "fix":
-            apply_fix(row, up)
+            out["undo_first"] = apply_fix(row, up)
             out["row"] = row.__dict__  # with the version it really had
         elif step["do"] == "pin":
             apply_pin(row, step["want"])
@@ -694,8 +720,14 @@ def confirmed(yes: bool) -> bool:
     return update.ask("Make these changes?")
 
 
+def where(row: Row) -> str:
+    """The options that name just this row's install."""
+    text = f"--only {'this-mac' if row.mac == config.DRIVER else row.mac}"
+    return text + (f" --project {shlex.quote(row.project)}" if row.project and row.scope not in versions.PER_MAC else "")
+
+
 def undo(row: Row, old: str) -> str:
-    return f"fleet doctor --pin {SHOWN.get(row.item, row.item)}={old} --only {'this-mac' if row.mac == config.DRIVER else row.mac}"
+    return f"fleet doctor --pin {SHOWN.get(row.item, row.item)}={old} {where(row)}"
 
 
 # ---------- --fix ----------
@@ -760,6 +792,8 @@ def report(results: list[dict], after: list[Row]) -> int:
                 old = next((h["from"] for h in reversed(history())
                             if h["mac"] == row.mac and h["item"] == row.item), row.version)
             say(f"  updated  {label(row)}: {row.version} → {fresh.version}   undo: {undo(row, old)}")
+            if res.get("undo_first"):
+                say(f"           before that undo: {res['undo_first']}")
         else:
             failed += status == "failed"
             say(f"  {status:<8} {label(row)}: {why}")
@@ -838,22 +872,24 @@ def pin(args: argparse.Namespace, up) -> int:
     if name not in PIN_NAMES or (args.pin and not (sep and want)) or (args.unpin and sep):
         raise ValueError(f"--pin takes <item>=<version> and --unpin <item>, with item one of "
                          f"{', '.join(k for k in PIN_NAMES if k != 'lane-runner')}")
-    if args.pin and PIN_NAMES[name] != "lane-runner" and not all(c.isalnum() or c in ".-" for c in want):
+    if args.pin and not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+-]*", want):
         raise ValueError(f"bad version {want!r}")
     item = PIN_NAMES[name]
+    project = str(Path(args.project).expanduser()) if getattr(args, "project", None) else None
     fd = take_fix_lock()
     if fd is None:
         return 1
     try:
-        rows = one_each([r for r in current_rows(cfg, only) if r.item == item and r.project != "(deleted)"])
+        rows = one_each([r for r in current_rows(cfg, only) if r.item == item and r.project != "(deleted)"
+                         and (project is None or (r.project == project and r.scope not in versions.PER_MAC))])
         held = versions.held()
         if args.unpin:
             steps = []
             for key in held:
-                mac, held_item, project = key.split("|", 2)
-                if held_item == item and (not only or mac in only):
+                mac, held_item, folder = key.split("|", 2)
+                if held_item == item and (not only or mac in only) and project in (None, folder):
                     row = next((r for r in rows if versions.row_key(r) == key),
-                               Row(mac, item, project, "", "", "pinned"))
+                               Row(mac, item, folder, "", "", "pinned"))
                     steps.append({"do": "unpin", "row": row.__dict__})
             if not steps:
                 say(f"Nothing of {name} is pinned there.")

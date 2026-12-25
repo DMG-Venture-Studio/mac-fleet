@@ -40,7 +40,7 @@ The `cli/` folder in the repository holds links to the CLI's files. When Claude 
 
 ## Keeping every Mac up to date
 
-`fleet doctor` ends with a Versions block: fleet, the lane runner, the fleet plugin, serial-build and Claude Code on each Mac, against the latest. `fleet doctor --fix` shows the plan, asks, and updates what is behind without disturbing running lanes or drivers. `fleet doctor --pin <item>=<version>` puts an older version back and holds it (`--unpin <item>` lets go); each update prints the command that undoes it.
+`fleet doctor` ends with a Versions block: fleet, the lane runner, the fleet plugin, serial-build and Claude Code on each Mac, against the latest. `fleet doctor --fix` shows the plan, asks, and updates what is behind without disturbing running lanes or drivers. `fleet doctor --pin <item>=<version>` puts an older version back and holds it (`--unpin <item>` lets go); each update prints the command that undoes it. `--project <folder>` limits either to the plugin installed for one project.
 
 ## Keeping Spotlight out of the clones fleet makes
 
