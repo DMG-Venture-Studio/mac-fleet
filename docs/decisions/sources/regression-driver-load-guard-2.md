@@ -1,4 +1,11 @@
-## driver-load-guard
+# Source: driver-load-guard stopped passing its proof
+
+Recorded 2026-12-26 by the handoff. The done entry as it stood, then the failing output, verbatim.
+
+---
+
+## The done entry
+
 
 Date: 2026-12-25
 
@@ -27,3 +34,16 @@ Accepted: "Standing order of 2026-12-25 (Yes, build until exec-anywhere): the or
 Accepted by: Fili, through a standing order
 
 <!-- ship-gate 145180027-8259 -->
+
+## The failing output
+
+    FAIL: driver-load-guard: sh tests/proof_exec_queue.sh
+        FAIL: the detached exec ran on this Mac (Matts-MacBook-Pro.local)
+    FAIL: driver-load-guard: ./fleet test -q --remote-only --timeout 40m --wait-max 30m -- tests
+        fleet test: 1 failed, 1947 passed, 7 skipped, 1 xfailed in 598.1s · 16 shards on i9a, i9b · makespan predicted 339.3s, actual 536.1s · durations: 1952 known, 4 guessed · collection cached · on the workers
+        FAILED tests/test_lane_env.py::test_a_slow_check_never_holds_the_probe_and_still_finishes (tests/test_lane_env.py:240)
+          AssertionError: the probe doesn't wait for the engine: took 5.54s, limit 1s (allowed 5.0s under load)
+        junit: /Users/fili/.local/share/fleet/state/test-runs/1226-222012-80b9.noindex/junit.xml (summary.json and shard logs in the same folder)
+        rerun only the failures: fleet test --rerun-failed
+    
+    Diagnosis at handoff 2026-12-26 (from fleet's own logs, not re-run): the fleet was shared with many other repos' runs at the time. Two separate failures. (1) proof_exec_queue.sh: the detached exec (job 1226-57fd) ran on this Mac. Placement chose i9b at ts 1798341491; shortly after, i9b was marked unreachable with 'start lane: fatal: Unable to create .../.fleet/repos/clone.git/worktrees/1/index.lock: File exists', and the job became a local one. Likely, not proven: that lock error failed the hand-off, and fleet_lib/detach.py gives a job that never started to this Mac and marks the worker unreachable. The proof's throwaway repo is named clone, so any other repo folder named clone shares that worker repo. This looks like a real product fault. (2) test_a_slow_check_never_holds_the_probe_and_still_finishes took 5.54s against 5.0s allowed, on a heavily loaded worker: probably a timing limit too tight for load.

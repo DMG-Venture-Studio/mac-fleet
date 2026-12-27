@@ -1,4 +1,11 @@
-## fair-test-placement
+# Source: fair-test-placement stopped passing its proof
+
+Recorded 2026-12-26 by the handoff. The done entry as it stood, then the failing output, verbatim.
+
+---
+
+## The done entry
+
 
 Date: 2026-12-17
 
@@ -24,3 +31,14 @@ Taken: wait-structural-misfit: "run here, split across local processes, with the
 Taken: fair-share-cap-measurement: "decide max-min outright (it holds for any number of runs) and measure only that it meets the criterion with the small run planned first; a third review pass found this where pass 2 folded, so it is not folded again." Taken on its recommendation under the standing order of 2026-12-17; not answered by the owner, who may overrule it through /serial-build:intake.
 
 <!-- ship-gate 2706342944-4816 -->
+
+## The failing output
+
+    FAIL: fair-test-placement: ./fleet test -q --timeout 10m --wait-max 5m -- tests
+        fleet: waiting for a lane (i9a: 0 of 16 CPU threads free, job needs 1; i9b: 0 of 16 CPU threads free, job needs 1)
+        fleet: FLEET-ERROR 124 timeout: --timeout 10m passed
+        fleet test: 245 passed, 1711 not run in 677.3s · 16 shards on i9b · makespan predicted 350.9s, actual 304.7s · durations: 1952 known, 4 guessed · collection cached · on the workers
+        200 test(s) did not run, e.g. tests/test_red_dfast_default_cutoff_unchecked.py::test_the_suite_notices_a_session_start_script_whose_default_cut_off_is_a_minute
+        junit: /Users/fili/.local/share/fleet/state/test-runs/1226-204323-891e.noindex/junit.xml (summary.json and shard logs in the same folder)
+    
+    Diagnosis at handoff 2026-12-26 (from fleet's own logs, not re-run): the fleet was shared with many other repos' runs at the time. The suite run waited for lanes (0 of 16 CPU threads free on both workers) until its 10m limit passed. No assertion failed.
