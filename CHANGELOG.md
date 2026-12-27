@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0 (2026-12-27)
+
+Release v0.5.0 of the serial-build ledger: the fleet-stays-current gate. The lane runner did not change; `fleet up` now installs it more safely.
+
+- **`fleet doctor` says what is out of date on every Mac.** It ends with a Versions block: fleet, the lane runner, the fleet plugin, serial-build and Claude Code on each Mac, against the latest. A version that could not be read shows as `unknown`, never `current`.
+- **`fleet doctor --fix` updates what is behind, from the main Mac.** It shows the plan and asks (`--yes` skips the question), and never changes a worker with a lane on it or a plugin under a running serial-build driver. `--only <mac,...>` narrows it and `--wait-max <time>` waits for lanes to end. No new lane is placed on a worker while it is being updated.
+- **An older version can be put back and held.** `fleet doctor --pin <item>=<version>` puts it back and `--unpin <item>` lets go; `--project` and `--scope` pick one plugin install. Each update prints the command that undoes it.
+- **A cut-off `fleet up` leaves the old files working.** Every file it copies to a worker lands in full beside the old one and is then renamed over it.
+- **A new session hears what an update changed** and whether it needs a restart.
+
 ## 0.12.0 (2026-12-25)
 
 Release v0.4.0 of the serial-build ledger: the lane-env-hygiene gate, and the detach-and-fast-tests and driver-load-guard regressions restored. The lane runner changed: run `fleet up`.
