@@ -93,14 +93,22 @@ def drain(cfg: config.Config, dry: bool = False, limit: int | None = None, views
             queue.note(p, f"bad needs: {e}")
             continue
         needs.repo = needs.repo or p["repo_name"]
-        pending = lanes.pending_by_host(probe_ts, views)
-        for h, n in extra_pending.items():
-            pending[h] = pending.get(h, 0) + n
-        cpu_used = lanes.cpus_by_host()
-        for lz in leases:  # dry-run placements this pass, which aren't lease files
-            if lz["id"].startswith("(dry)"):
-                cpu_used[lz["host"]] = cpu_used.get(lz["host"], 0) + lanes.lease_cpus(lz)
-        d = place(needs, views, pending, cfg.local_below_min, cpu_used)
+        lid = job.get("id") or lanes.new_id()
+        refused = None
+        with lanes.lock():
+            pending = lanes.pending_by_host(probe_ts, views)
+            for h, n in extra_pending.items():
+                pending[h] = pending.get(h, 0) + n
+            cpu_used = lanes.cpus_by_host()
+            for lz in leases:  # dry-run placements this pass, which aren't lease files
+                if lz["id"].startswith("(dry)"):
+                    cpu_used[lz["host"]] = cpu_used.get(lz["host"], 0) + lanes.lease_cpus(lz)
+            d = place(needs, views, pending, cfg.local_below_min, cpu_used, lanes.updating_hosts())
+            if not dry and d.host not in (None, "local"):
+                try:
+                    lanes.reserve(job, d.host, d.reason, lid)
+                except lanes.LaneError as e:
+                    refused = str(e)
         logs.placement({"source": "drain", "proposal": p["id"], "repo": p["repo_name"], "title": job["title"],
                         "host": d.host, "reason": d.reason, "rejected": d.rejected})
         if d.host in (None, "local"):
@@ -116,8 +124,11 @@ def drain(cfg: config.Config, dry: bool = False, limit: int | None = None, views
                            "touches": job.get("touches") or [], "host": d.host, "needs": job.get("needs") or {}})
             continue
         try:
-            lease = lanes.dispatch(cfg, job, d.host, d.reason)
+            if refused:
+                raise lanes.LaneError(refused)
+            lease = lanes.dispatch(cfg, job, d.host, d.reason, lid)
         except lanes.LaneError as e:
+            lanes.release(lid)
             report["skipped"][p["id"]] = f"dispatch failed: {e}"
             queue.note(p, f"dispatch failed: {e}")
             continue

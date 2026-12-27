@@ -51,7 +51,8 @@ Commit finished, proven work, push it and merge once CI is green, without asking
 uv run --group dev pytest -q                 # the whole suite here
 ./fleet test -q --wait-max 5m -- tests        # the whole suite, split across the fleet; waits for lanes, exit 120 if none frees
 ./fleet test --here -- tests                  # on this Mac only (asked to); split across local processes
+sh tests/proof_stays_current.sh               # live proof: pin, fix a busy worker after its lane, undo (needs fleet up)
 sh tests/proof_fair_placement.sh              # live proof: two runs share the fleet, run-here notice, --wait-max 0
-shellcheck bootstrap.sh fleet worker/lane tests/proof_detach.sh tests/proof_collect_cache.sh tests/proof_fair_placement.sh tests/proof_lane_env.sh  # shell lint (in CI)
+shellcheck bootstrap.sh fleet worker/lane tests/proof_detach.sh tests/proof_collect_cache.sh tests/proof_fair_placement.sh tests/proof_lane_env.sh tests/proof_stays_current.sh  # shell lint (in CI)
 sh tests/proof_lane_env.sh                  # live proof: Docker in a lane on each worker, port blocks, shared test times (needs fleet up)
 ```

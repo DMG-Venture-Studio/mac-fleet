@@ -1,12 +1,11 @@
 """fleet doctor: deterministic checks over the driver, each worker, and the local logs.
 
-Every finding has a severity, the evidence, and a fix. Doctor never changes anything;
-it tells you (or an agent) what to run.
+Every finding has a severity, the evidence, and a fix. Doctor never changes anything
+(`--fix` and `--pin` are fleet_lib/fix.py); it tells you (or an agent) what to run.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -19,7 +18,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config, discover, lanes, logs, mesh, pins, place, probe, queue, remote
+from . import config, discover, lanes, logs, mesh, pins, place, probe, queue, remote, versions
 from . import specs as sp
 from . import worker_setup as ws
 
@@ -57,10 +56,6 @@ class Finding:
     fix: str = ""
     host: str | None = None
     step: str | None = None  # a hands-on step `fleet update` can walk the user through (update.STEPS)
-
-
-def _sha(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _iso_to_ts(s: str) -> float:
@@ -133,7 +128,6 @@ def check_notify(cfg: config.Config, since: float) -> list[Finding]:
 
 def check_hosts(cfg: config.Config, views: list[dict], since: float) -> list[Finding]:
     out: list[Finding] = []
-    lane_sha = _sha(config.ROOT / "worker" / "lane")
     history = logs.read_jsonl(config.PROBE_HISTORY, since)
     for v in views:
         n = v["name"]
@@ -149,8 +143,6 @@ def check_hosts(cfg: config.Config, views: list[dict], since: float) -> list[Fin
             continue
         if not v.get("lane_runner"):
             add("warn", "lane runner", "Lane runner isn't installed", f"fleet up --only {n}")
-        elif v.get("lane_sha") and v["lane_sha"] != lane_sha:
-            add("warn", "lane runner", "Lane runner is out of date", f"fleet up --only {n}")
         if not v.get("on_ac", True):
             add("warn", "power", "On battery; placement skips it", "Plug it in")
         if v.get("cpu_speed_limit", 100) < 100:
@@ -605,6 +597,20 @@ def check_screen_lock(cfg: config.Config, views: list[dict]) -> list[Finding]:
     return out
 
 
+def check_versions(cfg: config.Config, views: list[dict]) -> tuple[list[dict], list[Finding]]:
+    """The version rows, and a note for each one that couldn't be judged."""
+    offline = {v["name"]: v.get("error", "no answer") for v in views if not v.get("reachable")}
+    rows = versions.gather(cfg, [v["name"] for v in views], offline)
+    by_name = {v["name"]: v for v in views}
+    for r in rows:
+        if r.item == "lane-runner" and r.state == "pinned":
+            gap = versions.lacking(r, by_name.get(r.mac))
+            r.reason += f"; {gap}" if gap else ""
+    notes = [Finding("info", "versions", "version unknown", f"{versions.NAMES[r.item]}: {r.reason}", "",
+                     None if r.mac == config.DRIVER else r.mac) for r in rows if r.state == "unknown"]
+    return versions.as_dicts(rows), notes
+
+
 def run(cfg: config.Config, hours: float = 24 * 7, fresh: bool = True, engines_check: bool = True,
         jobs: list[dict] | None = None, reboot_check: bool = True) -> dict:
     since = time.time() - hours * 3600
@@ -620,11 +626,13 @@ def run(cfg: config.Config, hours: float = 24 * 7, fresh: bool = True, engines_c
     if engines_check:
         findings += check_engines(cfg, views)
     findings += check_pins(cfg, views)
+    version_rows, unknown = check_versions(cfg, views)
+    findings += unknown
     findings.sort(key=lambda f: (SEVERITY[f.severity], f.host or "", f.check))
     counts = {s: sum(f.severity == s for f in findings) for s in SEVERITY}
     report = {"ts": int(time.time()), "window_hours": hours, "counts": counts,
               "hosts": [{"name": v["name"], "reachable": v.get("reachable")} for v in views],
-              "findings": [asdict(f) for f in findings]}
+              "findings": [asdict(f) for f in findings], "versions": version_rows}
     config.LOGS.mkdir(parents=True, exist_ok=True)
     (config.LOGS / "doctor-last.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
@@ -640,7 +648,7 @@ def render(r: dict) -> list[str]:
         lines.append(f"\n{f['severity'].upper():<5} {f['check']}{where}: {f['detail']}")
         if f["fix"]:
             lines.append(f"      fix: {f['fix']}")
-    return lines
+    return lines + versions.render(r.get("versions", []))
 
 
 def collect_workers(names: list[str] | None = None) -> dict[str, str]:

@@ -1,5 +1,6 @@
 """Provision one fleet Mac. Run it through `./fleet up`, which picks the targets and keys."""
 
+import hashlib
 import json
 import os
 import shlex
@@ -7,14 +8,17 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from io import StringIO
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pyinfra import host, logger  # noqa: E402
+from pyinfra.api import operation  # noqa: E402
+from pyinfra.facts.files import Sha256File  # noqa: E402
 from pyinfra.facts.server import Command  # noqa: E402
 from pyinfra.operations import brew, files, python, server  # noqa: E402
 
-from fleet_lib import apps, config, mesh  # noqa: E402
+from fleet_lib import apps, config, mesh, versions  # noqa: E402
 from fleet_lib import worker_setup as ws  # noqa: E402
 from fleet_lib import specs as sp  # noqa: E402
 
@@ -35,6 +39,20 @@ record = {
 def write_state(data: dict) -> None:
     config.HOSTS.mkdir(parents=True, exist_ok=True)
     (config.HOSTS / f"{name}.json").write_text(json.dumps(data, indent=2) + "\n")
+
+
+@operation()
+def put_whole(src, dest, mode):
+    """Every file this deploy copies: in full beside the old one, then renamed over it, so a copy that stops midway (a full
+    disk, a lost network) leaves the old file. The dot keeps a leftover out of `Include config.d/*`."""
+    data = src.getvalue().encode() if isinstance(src, StringIO) else Path(src).read_bytes()
+    if host.get_fact(Sha256File, path=dest) == hashlib.sha256(data).hexdigest():
+        yield from files.put._inner(src=src, dest=dest, mode=mode)  # only the mode can differ
+        return
+    folder, _, base = dest.rpartition("/")
+    new = f"{folder}/.{base}.new"
+    yield from files.put._inner(src=src, dest=new, mode=mode, force=True)
+    yield f"mv -f {shlex.quote(new)} {shlex.quote(dest)}"
 
 
 PM = sp.package_manager(s, cfg, name)
@@ -77,7 +95,7 @@ def macports(p: sp.Profile, home: str) -> None:
         if not app and (host.get_fact(Command, command=f'test -d "/Applications/{spec["app"]}" && echo yes || echo no') or "").strip() == "yes":
             continue
         script = f"{home}/.fleet/install-{cask}.sh"
-        files.put(name=f"Installer for {spec['app']}", src=StringIO(apps.install_script(spec)), dest=script, mode="700")
+        put_whole(name=f"Installer for {spec['app']}", src=StringIO(apps.install_script(spec)), dest=script, mode="700")
         server.shell(name=f"App {spec['app']} (checksum-verified DMG)", commands=[f"sh {script}; rc=$?; rm -f {script}; exit $rc"])
 
 
@@ -90,7 +108,7 @@ else:
 
     # PATH for non-interactive SSH (pyinfra, docker contexts)
     files.directory(name="~/.fleet", path=f"{home}/.fleet", mode="700")
-    files.put(name="~/.fleet/env", src=StringIO(sp.ENV_FILE), dest=f"{home}/.fleet/env", mode="644")
+    put_whole(name="~/.fleet/env", src=StringIO(sp.ENV_FILE), dest=f"{home}/.fleet/env", mode="644")
     files.line(
         name="Source ~/.fleet/env from ~/.zshenv",
         path=f"{home}/.zshenv",
@@ -121,9 +139,9 @@ else:
     # Lane runner and its folders
     for sub in ("bin", "lanes", "repos", "work"):
         files.directory(name=f"~/.fleet/{sub}", path=f"{home}/.fleet/{sub}", mode="700")
-    files.put(
+    put_whole(
         name="Lane runner ~/.fleet/bin/lane",
-        src=str(config.ROOT / "worker" / "lane"),
+        src=str(versions.lane_source(name)),
         dest=f"{home}/.fleet/bin/lane",
         mode="755",
     )
@@ -136,8 +154,8 @@ else:
     # SSH mesh: every machine can reach every other by short name.
     files.directory(name="~/.ssh", path=f"{home}/.ssh", mode="700")
     files.directory(name="~/.ssh/config.d", path=f"{home}/.ssh/config.d", mode="700")
-    files.put(name="Machine key", src=str(config.KEYS / name), dest=f"{home}/.ssh/fleet_ed25519", mode="600")
-    files.put(
+    put_whole(name="Machine key", src=str(config.KEYS / name), dest=f"{home}/.ssh/fleet_ed25519", mode="600")
+    put_whole(
         name="Machine key (public)",
         src=str(config.KEYS / f"{name}.pub"),
         dest=f"{home}/.ssh/fleet_ed25519.pub",
@@ -158,7 +176,7 @@ else:
             present=False,
             escape_regex_characters=True,
         )
-    files.put(
+    put_whole(
         name="Peer hosts in ~/.ssh/config.d/fleet",
         src=StringIO(mesh.render_config(known, "~/.ssh/fleet_ed25519", exclude=name)),
         dest=f"{home}/.ssh/config.d/fleet",
@@ -178,7 +196,7 @@ else:
             continue
         d = ws.remote_dir(home, repo.name)
         files.directory(name=f"~/.fleet/setup/{repo.name}", path=d, mode="700")
-        files.put(name=f"Setup script for {repo.name} @{sha[:7]}", src=StringIO(text), dest=f"{d}/worker-setup.sh", mode="700")
+        put_whole(name=f"Setup script for {repo.name} @{sha[:7]}", src=StringIO(text), dest=f"{d}/worker-setup.sh", mode="700")
         # Timeout enforced here on the driver (pyinfra's per-command timeout); a failure or timeout
         # is recorded, not fatal, so the rest of this Mac's provisioning still runs.
         op = server.shell(name=f"Worker setup for {repo.name}",

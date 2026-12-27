@@ -89,11 +89,12 @@ def pool_slots(views: list[dict], needs: Needs, pending: dict[str, int], cpu_use
     (threads, lanes)) were free: asked of placement's own check, one more shard at a time, so a worker it
     refuses (short of memory, of threads, a misfit) adds nothing."""
     total = 0
+    updating = lanes.updating_hosts()
     for v in views:
         ht, hl = held.get(v["name"], (0, 0))
         p, c = pending.get(v["name"], 0) - hl, cpu_used.get(v["name"], 0) - ht
         n = 0
-        while n <= v.get("lanes_capacity", 0) + hl and _reject(v, needs, p + n, c + n * needs.cpus) is None:
+        while n <= v.get("lanes_capacity", 0) + hl and _reject(v, needs, p + n, c + n * needs.cpus, updating) is None:
             n += 1
         total += n
     return total

@@ -1017,7 +1017,8 @@ class Run:
             for s in pieces[:max(0, target)]:
                 lid = f"{lanes.new_id()}-{'serial' if s.serial else s.index + 1}"
                 needs = cli._job_needs(jobs[s.index])
-                d = place_job(needs, views, self._pending(views, ts), self.cfg.local_below_min, lanes.cpus_by_host())
+                d = place_job(needs, views, self._pending(views, ts), self.cfg.local_below_min, lanes.cpus_by_host(),
+                              lanes.updating_hosts())
                 cli._log_placement(needs, jobs[s.index], d)
                 if d.host in (None, "local"):
                     break
@@ -1168,7 +1169,7 @@ class Run:
 
             def ask(host: str):
                 try:
-                    return host, remote.run(host, [config.LANE_BIN, "status"], timeout=15)
+                    return host, remote.run(host, [config.LANE_BIN, "status"], timeout=lanes.STATUS_TIMEOUT_S)
                 except (subprocess.TimeoutExpired, OSError):
                     return host, None
 

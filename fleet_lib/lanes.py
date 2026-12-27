@@ -278,6 +278,44 @@ def lock():
             _held.depth = 0
 
 
+def updating_dir() -> Path:
+    return config.STATE / "updating"
+
+
+def updating_hosts() -> set[str]:
+    """Workers a `fleet doctor --fix` is changing right now: their update lock is held. Call under lock()."""
+    out = set()
+    for p in updating_dir().glob("*"):
+        if p.name.startswith("."):
+            continue
+        try:
+            with open(p) as f:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            out.add(p.name)
+        except OSError:
+            continue
+    return out
+
+
+def hold_update(name: str) -> int | None:
+    """Take an update lock (a worker's, or `.fix`): its descriptor, which holds it until every copy is
+    closed, or None when another process holds it. A worker's: call under lock(), after reading its leases."""
+    updating_dir().mkdir(parents=True, exist_ok=True)
+    fd = os.open(updating_dir() / name, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _refuse_updating(host: str) -> None:
+    if host in updating_hosts():
+        raise LaneError(f"{host} is being updated by `fleet doctor --fix`; try again when it ends")
+
+
 def _pid_alive(pid) -> bool:
     try:
         os.kill(int(pid), 0)
@@ -376,6 +414,7 @@ def reserve(job: dict, host: str, reason: str, lane_id: str) -> dict:
         raise LaneError(f"bad lane id {lane_id!r}")
     if _path(lane_id).exists():
         raise LaneError(f"lane {lane_id} already exists")
+    _refuse_updating(host)
     now = time.time()
     lease = {
         "id": lane_id, "title": job.get("title") or job["command"][:60], "host": host, "state": "reserved",
@@ -557,6 +596,8 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
         token = mine.get("start_token") or token  # a `fleet stop` since the reservation has named this one
         if not (mine.get("state") == "reserved" and mine.get("pid") == os.getpid()):
             raise LaneError(f"lane {lane_id} already exists")
+    with lock():
+        _refuse_updating(host)
     repo, name = repo_info(job.get("repo"))
     ref = job.get("ref", "HEAD")
     sha = _git(repo, "rev-parse", f"{ref}^{{commit}}")
@@ -828,6 +869,11 @@ def mark_collected(cfg: config.Config, lane_id: str, note: str, **keys) -> dict:
     return lease
 
 
+# `lane status` takes a while per finished lane folder: 338 of them on a loaded worker took 15 s, and an
+# answer cut off there leaves every ended lane looking unfinished.
+STATUS_TIMEOUT_S = 60
+
+
 def reconcile(cfg: config.Config) -> list[dict]:
     """Ask each host about its active lanes, renew leases, emit an event per state change."""
     active = [lease for lease in all_leases() if lease["state"] in ACTIVE and lease["state"] != "reserved"]
@@ -837,7 +883,7 @@ def reconcile(cfg: config.Config) -> list[dict]:
 
     def ask(host: str):
         try:
-            return host, remote.run(host, [config.LANE_BIN, "status"], timeout=15)
+            return host, remote.run(host, [config.LANE_BIN, "status"], timeout=STATUS_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             return host, None
 

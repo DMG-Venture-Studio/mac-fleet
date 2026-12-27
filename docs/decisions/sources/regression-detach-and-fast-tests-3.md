@@ -1,4 +1,11 @@
-## detach-and-fast-tests
+# Source: detach-and-fast-tests stopped passing its proof
+
+Recorded 2026-12-26 by the handoff. The done entry as it stood, then the failing output, verbatim.
+
+---
+
+## The done entry
+
 
 Date: 2026-12-24
 
@@ -23,3 +30,13 @@ Accepted: "Standing order of 2026-12-24 (Yes, build until exec-anywhere): the or
 Accepted by: Fili, through a standing order
 
 <!-- ship-gate 1887492515-5234 -->
+
+## The failing output
+
+    FAIL: detach-and-fast-tests: sh -c './fleet test -q --remote-only --timeout 40m --wait-max 30m -- tests && ./fleet test -q --remote-only --timeout 40m --wait-max 30m -- tests'
+        fleet: FLEET-ERROR 124 timeout: --timeout 40m passed
+        fleet test: 1093 passed, 4 skipped, 1 xfailed, 858 not run in 2488.2s · 16 shards on i9a, i9b · makespan predicted 347.9s, actual 371.6s · durations: 1952 known, 4 guessed · collection cached · on the workers
+        200 test(s) did not run, e.g. tests/test_fair_placement.py::test_two_runs_started_together_both_get_workers_and_neither_over_its_share
+        junit: /Users/fili/.local/share/fleet/state/test-runs/1226-213202-808c.noindex/junit.xml (summary.json and shard logs in the same folder)
+    
+    Diagnosis at handoff 2026-12-26 (from fleet's own logs, not re-run): the fleet was shared with many other repos' runs at the time. The first of the two suite runs passed 1093 tests and left 858 not run when its 40m limit passed; its predicted length was about 6 minutes, so most of the time was probably spent waiting. No assertion failed.

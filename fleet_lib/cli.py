@@ -206,6 +206,11 @@ def cmd_up(args: argparse.Namespace) -> int:
 
     targets = [{"name": p.name, "hostname": p.hostname, "ip": p.ip, "user": known[p.name]["user"]} for p in online]
     TARGETS.write_text(json.dumps(targets, indent=2) + "\n")
+    from . import versions
+    for t in targets:
+        pin = versions.held().get(versions.held_key(t["name"], "lane-runner"))
+        if pin:
+            print(f"  note: {t['name']}'s lane runner is {versions.PINNED} at {pin['version'][:12]}; that one is installed")
     _setup_plan(cfg)
     if args.plan:
         print(f"\nPlan: provision {', '.join(t['name'] for t in targets)}. Wrote {TARGETS}.")
@@ -220,7 +225,9 @@ def cmd_up(args: argparse.Namespace) -> int:
     cmd = [sys.executable, "-m", "pyinfra", "inventory.py", "deploy.py"]
     cmd += ["--dry"] if args.dry else ["-y"]
     log_path = logs.up_log_path()
-    with log_path.open("w") as log, subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+    held = os.environ.get("FLEET_UPDATE_FD")  # `doctor --fix`: pyinfra keeps the worker's update lock while it runs
+    with log_path.open("w") as log, subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                                     pass_fds=[int(held)] if held else []) as proc:
         for line in proc.stdout:
             sys.stdout.write(line)
             log.write(line)
@@ -323,7 +330,8 @@ def _decide(cfg: config.Config, job: dict, fresh: bool, reserve: str | None = No
     needs = _job_needs(job)
     views, ts = _views(cfg, fresh, needs.secrets, fast)
     with lanes.lock():
-        d = place(needs, views, lanes.pending_by_host(ts, views), cfg.local_below_min, lanes.cpus_by_host())
+        d = place(needs, views, lanes.pending_by_host(ts, views), cfg.local_below_min, lanes.cpus_by_host(),
+                  lanes.updating_hosts())
         if reserve and d.host not in (None, "local"):
             lanes.reserve(job, d.host, d.reason, reserve)
     _log_placement(needs, job, d)
@@ -364,13 +372,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise ValueError("--here only applies with --wait")
     cfg = config.load()
     job = lanes.load_job(args.job)
+    lid = args.id or job.get("id") or lanes.new_id()
     if args.host:
         host, reason = args.host, "host chosen by caller"
         if host not in mesh.load_known():
             print(f"{host} is not in the fleet.", file=sys.stderr)
             return 1
+        with lanes.lock():
+            lanes.reserve(job, host, reason, lid)
     else:
-        d = _decide(cfg, job, args.fresh)
+        d = _decide(cfg, job, args.fresh, reserve=lid)
         if d.host in (None, "local"):
             if args.json:
                 _json({"dispatched": False, **d.to_dict()})
@@ -380,7 +391,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                     print(f"  not {h}: {why}")
             return 3 if d.host == "local" else 2
         host, reason = d.host, d.reason
-    lease = lanes.dispatch(cfg, job, host, reason, args.id)
+    try:
+        lease = lanes.dispatch(cfg, job, host, reason, lid)
+    except BaseException:
+        lanes.release(lid)  # only ever drops a reservation that never became a lane
+        raise
     lanes.ensure_watcher()
     if args.json:
         _json({"dispatched": True, "lane": lease})
@@ -993,6 +1008,15 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    if args.fix or args.pin or args.unpin:
+        if args.json:
+            raise ValueError("--json isn't for --fix, --pin or --unpin")
+        if args.fix and (args.project or args.scope):
+            raise ValueError("--project and --scope only apply with --pin or --unpin")
+        from . import fix
+        return fix.run(args, up=cmd_up)
+    if args.only or args.wait_max or args.yes or args.project or args.scope:
+        raise ValueError("--only, --wait-max, --yes, --project and --scope only apply with --fix, --pin or --unpin")
     cfg = config.load()
     collected = doctor.collect_workers() if args.collect else None
     jobs = []
@@ -1277,6 +1301,8 @@ EXAMPLES: dict[str, list[tuple[str, str]]] = {
               ("fleet board --json --fields totals,workers", "capacity only")],
     "top": [("fleet top", "the live board (needs a terminal)"), ("fleet top --once", "one frame and exit")],
     "doctor": [("fleet doctor", "what's wrong and how to fix it"),
+               ("fleet doctor --fix", "update what is behind on every Mac (asks first)"),
+               ("fleet doctor --pin claude-code=2.1.353 --only i9a", "put an older version back and hold it"),
                ("fleet doctor --no-probe --json --fields counts,findings", "from the last probe, as data"),
                ("fleet doctor --bundle", "a tarball of logs and state to share (no keys)")],
     "audit": [("fleet audit", "what in this repo could run on another Mac"),
@@ -1535,6 +1561,18 @@ def main(argv: list[str] | None = None) -> int:
     ins = add("insights", cmd_insights, "where parallelism is being lost, from the logs", True)
     ins.add_argument("--hours", type=float, default=24 * 7)
     dr = add("doctor", cmd_doctor, "check the driver, workers, lanes and logs; say what to fix", True)
+    change = dr.add_mutually_exclusive_group()
+    change.add_argument("--fix", action="store_true", help="update what is behind on every Mac, without disturbing running "
+                        "work: shows the plan and asks")
+    change.add_argument("--pin", metavar="ITEM=VERSION", help="put an older version back and hold it: lane=<sha>, "
+                        "claude-code=, fleet-plugin=, serial-build=, fleet=")
+    change.add_argument("--unpin", metavar="ITEM", help="stop holding it (undoes any setting --pin changed)")
+    dr.add_argument("--only", metavar="MAC,...", help="with --fix/--pin: only these Macs (this-mac is the main one)")
+    dr.add_argument("--project", metavar="PATH", help="with --pin/--unpin: only the plugin installed for this project folder")
+    dr.add_argument("--scope", metavar="SCOPE", help="with --pin/--unpin: only the plugin installed in this scope: user (the "
+                    "whole account), project, local or managed")
+    dr.add_argument("--wait-max", help="with --fix/--pin: wait up to this long for a worker's lanes to end")
+    dr.add_argument("--yes", action="store_true", help="with --fix/--pin: don't ask")
     dr.add_argument("--collect", action="store_true", help="pull a snapshot from each worker into state/logs/workers")
     dr.add_argument("--bundle", action="store_true", help="write a shareable tarball of logs and state (no keys)")
     dr.add_argument("--hours", type=float, default=24 * 7, help="history window (default 168)")

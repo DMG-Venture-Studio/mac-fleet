@@ -5,7 +5,7 @@ description: Diagnose mac-fleet problems from checks and locally collected logs,
 
 # fleet-doctor: find out what's wrong and what to do about it
 
-`fleet doctor` runs deterministic checks on the driver, each worker, recent lanes and notifiers. Each finding has a `severity` (`error`, `warn`, `info`), the evidence and a `fix`. Doctor only reads; it never changes anything.
+`fleet doctor` runs deterministic checks on the driver, each worker, recent lanes and notifiers. Each finding has a `severity` (`error`, `warn`, `info`), the evidence and a `fix`. Doctor only reads; it never changes anything, except with `--fix` (and `--pin`, `--unpin`).
 
 ## Steps
 
@@ -26,6 +26,7 @@ description: Diagnose mac-fleet problems from checks and locally collected logs,
    `fleet events --json -n 50` shows the lane state history, and `state/lanes/<id>.json` holds each lane's lease.
 4. **Fix.** Propose the exact command. Run it only after the user agrees, and only fixes from this list:
    - `fleet up --only <name>`: reinstall the lane runner, repair PATH, power settings or SSH config. Changes that machine, so confirm.
+   - `fleet doctor --fix`: update what the Versions block shows as `behind` on every Mac. Run it first without `--yes` (off a terminal it prints the plan and changes nothing), show the plan and name the Macs it changes, then run it with `--fix --yes` only after the user's go-ahead or a standing approval. `--only <mac,...>` narrows it, `--wait-max <time>` waits for lanes to end. It never disturbs a running lane or driver.
    - `fleet lanes`: reconcile lanes and restart event flow. Safe.
    - `fleet collect <id>`: recover a finished lane's branch. Safe.
    - `fleet stop <id>`: stop a stuck lane. Interrupts work, so confirm.
