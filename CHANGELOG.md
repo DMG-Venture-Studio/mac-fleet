@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+The lane runner changed: run `fleet up`.
+
+- **A worker with hundreds of finished lanes answers quickly.** `lane status` and `lane count` started several processes per finished folder; now they read all folders in one pass. With 570 folders the listing went from 38 s to about 1 s and the count, which `fleet preflight` waits for, from 8 s to about 1.4 s.
+- **A lane folder with no status file no longer ends the listing early**, which hid every lane after it.
+
 ## 0.13.0 (2026-12-27)
 
 Release v0.5.0 of the serial-build ledger: the fleet-stays-current gate. The lane runner did not change; `fleet up` now installs it more safely.

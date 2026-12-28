@@ -739,6 +739,26 @@ early_rows() { # [id]: a row for each start stopped before it had a folder
   done
 }
 
+ended_rows() { # one line per folder, in one pass: `=<row>` when its status says it ended, else `?<id>` for row() to judge
+  # A worker keeps hundreds of finished folders, so nothing here starts a process per folder. The token is read before
+  # the status: a new start of the same id between the two gives an old token with a live state, never the reverse.
+  printf '%s\n' "$LANES"/*/ | LC_ALL=C awk '
+    {
+      dir = $0; sub(/\/+$/, "", dir); id = dir; sub(/.*\//, "", id)
+      token = ""; f = dir "/token"
+      if ((getline line < f) > 0) token = line
+      close(f)
+      split("", v); f = dir "/status"
+      while ((getline line < f) > 0) {
+        eq = index(line, "="); key = substr(line, 1, eq - 1)
+        if (eq > 1 && !(key in v)) v[key] = substr(line, eq + 1)
+      }
+      close(f)
+      if (v["state"] == "" || v["state"] == "running" || v["state"] == "starting") { print "?" id; next }
+      print "=" id "\t" v["state"] "\t" v["rc"] "\t" v["started"] "\t" v["ended"] "\t" v["branch"] "\t" v["slot"] "\t" v["ended_at"] "\t" token
+    }'
+}
+
 cmd_status() { # the folders last: a driver that does not know tokens goes by an id's last row
   if [ $# -gt 0 ]; then
     valid_id "$1"
@@ -746,9 +766,17 @@ cmd_status() { # the folders last: a driver that does not know tokens goes by an
     if [ -d "$LANES/$1" ]; then row "$1"; fi
     return 0
   fi
-  local d
+  local line id
   early_rows
-  for d in "$LANES"/*/; do [ ! -d "$d" ] || row "$(basename "$d")"; done
+  ended_rows | while IFS= read -r line; do
+    id="${line#?}"; id="${id%%$'\t'*}"
+    [ -d "$LANES/$id" ] || continue
+    # start.pid: a `lane start` may be at work on it again, whatever the state says
+    case "$line" in
+      =*) if [ -e "$LANES/$id/start.pid" ]; then row "$id" </dev/null || true; else printf '%s\n' "${line#=}"; fi ;;
+      *) row "$id" </dev/null || true ;;   # a folder with no status yet must not end the listing
+    esac
+  done
 }
 
 cmd_stop() {
@@ -921,21 +949,20 @@ cmd_gc_branch() {
   echo "deleted $repo $branch"
 }
 
-cmd_count() {
-  local n=0 d
-  if [ -d "$LANES" ]; then
-    for d in "$LANES"/*/; do
-      [ -d "$d" ] || continue
-      case "$(get "$(basename "$d")" state)" in running|starting) n=$((n + 1)) ;; esac
-    done
-  fi
-  echo "$n"
+cmd_count() { # one grep for all folders: `fleet preflight` waits for this, and a worker keeps hundreds of finished ones
+  local n=0 f
+  for f in "$LANES"/*/status; do
+    [ -f "$f" ] || break   # no lanes: the pattern matched nothing
+    n="$(printf '%s\0' "$LANES"/*/status | xargs -0 grep -lxE 'state=(running|starting)' 2>/dev/null | wc -l)" || true
+    break
+  done
+  echo $((n))
 }
 
 cmd_repos() {
   [ -d "$REPOS" ] || { echo; return 0; }
   local out="" d
-  for d in "$REPOS"/*.git; do [ -d "$d" ] && out="$out${out:+,}$(basename "$d" .git)"; done
+  for d in "$REPOS"/*.git; do [ -d "$d" ] && d="${d##*/}" && out="$out${out:+,}${d%.git}"; done
   echo "$out"
 }
 
