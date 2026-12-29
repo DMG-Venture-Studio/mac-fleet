@@ -54,7 +54,7 @@ import subprocess
 import sys
 import time
 
-from fleet_lib import cli, config, fairshare, lanes, probe, testrun, wait
+from fleet_lib import cli, config, fairshare, lanes, probe, testrun, wait, waitroom
 from fleet_lib.place import Decision
 from timing import within
 from test_fleet_test import RUNNER, SUITE, _test, needs_tmux, suite, worker  # noqa: F401  (fixtures)
@@ -189,6 +189,7 @@ def test_shards_wait_when_the_collection_was_cached(suite, monkeypatch, capsys):
 @needs_tmux
 def test_a_worker_dropping_during_the_wait_sends_the_run_here(suite, monkeypatch, capsys):
     down = [_w("w1", reachable=False, error="timeout"), _w("w2", reachable=False, error="timeout")]
+    monkeypatch.setattr(waitroom, "GONE_S", 0)  # gone for good; one missed probe is test_queue_missed_probe.py
     _set_views(monkeypatch, lambda n: _busy() if n <= 2 else down)
     rc, out, err = _test(capsys, "-q", "--json", "--shards", "2", "--", "-m", "not serial", "tests/test_math.py")
     r = json.loads(out)
