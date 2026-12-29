@@ -22,7 +22,7 @@ from . import roles as roles_mod
 from . import worker_setup as ws
 from .config import ADMIN_KEY, HOSTS, KEYS, RETIRED, ROOT, STATE, TARGETS
 from .exec_ import DEFAULT_EXEC_CPUS
-from .place import Needs, outcome, place
+from .place import Needs, place
 
 
 def _ssh_dir() -> Path:
@@ -591,6 +591,8 @@ def _blocking_admitted(args: argparse.Namespace, make_job, prepare, after, admit
             note("running here: asked to with --here")
             return here(job, None, "asked to with --here")
         else:
+            patience = waitroom.Patience()
+
             def attempt(fresh: bool):
                 try:
                     d = _decide(cfg, job, fresh, reserve=lid, fast=True)
@@ -598,7 +600,7 @@ def _blocking_admitted(args: argparse.Namespace, make_job, prepare, after, admit
                     return "error", e, False
                 if d.host is not None:
                     return "ok", (d, None), False
-                how, why = outcome(d)
+                how, why = patience.judge(d)
                 return how, (d, why), "stale_probe" in d.rejected_kinds.values()
 
             def waiting(res):

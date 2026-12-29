@@ -9,7 +9,43 @@ from __future__ import annotations
 
 import time
 
+from .place import Decision, outcome
+
 REPROBE_S = 15  # re-probe the workers at most this often while waiting
+GONE_S = 60     # a worker a job waits for is gone once it has not answered for this long, not after one missed probe
+
+
+class Patience:
+    """Reads placement's answers for one job (or one test run) that may be waiting for a worker.
+
+    A worker busy enough to be waited for is also the one most likely to miss a probe. Without this, one missed probe
+    read as "no worker reachable" and sent every waiting job to the main Mac at once. A worker this job has not seen
+    lately gets no such time, so a job that is not waiting still runs here at once."""
+
+    def __init__(self, waiting: bool = False):
+        self.seen: dict[str, float] = {}  # worker: when it last could have taken the job, now or once something frees up
+        self.since = time.time() if waiting else None  # already waiting when made: who for is not known
+
+    def saw(self, host: str) -> None:
+        self.seen[host] = time.time()
+
+    def forget(self, host: str) -> None:
+        """A hand-off to it failed: that is no missed probe."""
+        self.seen.pop(host, None)
+        self.since = None
+
+    def judge(self, d: Decision) -> tuple[str, str]:
+        """place.outcome(d), but still "wait" while a worker this job waits for has been silent for under GONE_S."""
+        now = time.time()
+        for h, kind in d.rejected_kinds.items():
+            if kind == "capacity":
+                self.saw(h)
+        how, why = outcome(d)
+        if how != "here":
+            return how, why
+        silent = [h for h, kind in d.rejected_kinds.items()
+                  if kind == "unreachable" and now - (self.seen.get(h) or self.since or 0) < GONE_S]
+        return ("wait", "; ".join(f"{h}: {d.rejected[h]}" for h in silent[:3])) if silent else (how, why)
 
 
 class NoRoom(Exception):
