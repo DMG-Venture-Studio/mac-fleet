@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from fleet_lib import cli, config, lanes, remote
+from fleet_lib import cli, config, lanes, remote, waitroom
 from fleet_lib.place import Decision
 from test_exec_robust import provisioned  # noqa: F401  (fixture)
 from test_offload import needs_tmux, worker  # noqa: F401  (fixture)
@@ -40,6 +40,7 @@ def _exec(*argv):
 
 def test_full_fleet_waits_then_runs_here_nothing_when_a_worker_vanishes(provisioned, monkeypatch, capsys):
     monkeypatch.chdir(provisioned)
+    monkeypatch.setattr(waitroom, "GONE_S", 0)  # gone for good; one missed probe is test_queue_missed_probe.py
     seen = _script(monkeypatch, [FULL, FULL, GONE])
     rc = _exec("--wait-max", "5", "--", "echo hi")
     out, err = capsys.readouterr()
@@ -98,6 +99,7 @@ def test_here_with_remote_only_or_host_exits_2(provisioned, monkeypatch, capsys,
 
 def test_remote_only_waits_the_same_and_exits_120_when_no_worker_is_reachable(provisioned, monkeypatch, capsys):
     monkeypatch.chdir(provisioned)
+    monkeypatch.setattr(waitroom, "GONE_S", 0)
     seen = _script(monkeypatch, [FULL, GONE])
     assert _exec("--remote-only", "--wait-max", "5", "--", "true") == 120
     assert len(seen) == 2 and "waiting for a lane" in capsys.readouterr().err

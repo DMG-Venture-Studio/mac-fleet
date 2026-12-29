@@ -252,7 +252,6 @@ def placer(dir_: str, fd: int) -> None:
     A stop before the hand-off ends it at once. From the hand-off on, a stop only sets a flag, which is acted
     on when the hand-off has ended, so no lane or job is left that nothing tracks."""
     from . import cli, loadguard, probe, waitroom
-    from .place import outcome
 
     d = Path(dir_)
     handle = d.name
@@ -287,6 +286,8 @@ def placer(dir_: str, fd: int) -> None:
     cfg = config.load()
     note = lambda msg: _set_why(handle, msg.removeprefix("waiting for a lane (").removesuffix(")"))  # noqa: E731
 
+    patience = waitroom.Patience(waiting=True)  # this process only exists because the job waits
+
     def attempt(fresh: bool):
         try:
             dec = cli._decide(cfg, job, fresh, reserve=handle, fast=True)
@@ -294,7 +295,7 @@ def placer(dir_: str, fd: int) -> None:
             return "here", (None, f"couldn't check the workers ({e})"), False
         if dec.host not in (None, "local"):
             return "ok", (dec, None), False
-        how, why = ("here", dec.reason) if dec.host == "local" else outcome(dec)
+        how, why = ("here", dec.reason) if dec.host == "local" else patience.judge(dec)
         return how, (dec, why), "stale_probe" in dec.rejected_kinds.values()
 
     try:

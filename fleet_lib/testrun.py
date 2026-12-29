@@ -46,7 +46,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import agents, config, events, exec_, fairshare, lanes, loadguard, local, out, probe, remote, wait, waitroom
-from .place import Needs, outcome
+from .place import Needs
 
 PLUGIN = Path(__file__).with_name("fleet_test_plugin.py")
 DEFAULT_SERIAL = ["serial"]
@@ -649,6 +649,7 @@ class Run:
         self.local = False  # set once the run is decided to run here: it then takes nothing from the fleet
         self.remote_only = bool(getattr(args, "remote_only", False))
         self.share_shards: int | None = None
+        self.patience = waitroom.Patience()  # one for the run: held shards wait for the worker its others run on
         self.sha: str | None = None
         self.base_refs: dict[str, str] = {}  # worker -> ref its copy of the snapshot is under
         self.bad_hosts: dict[str, str] = {}
@@ -820,7 +821,7 @@ class Run:
             lanes.release(lid)
             if d.host == "local":
                 return "here", d.reason, False
-            how, why = outcome(d)
+            how, why = self.patience.judge(d)
             return how, why, "stale_probe" in d.rejected_kinds.values()
 
         how, d, _ = self._until_room(attempt)
@@ -836,6 +837,7 @@ class Run:
             if e.started is None:
                 raise TestRunError(f"collection lane: {e}", wait.DISPATCH_ERROR, "dispatch_error") from e
             probe.mark_unreachable(d.host, str(e))
+            self.patience.forget(d.host)
             self.go_local(f"hand-off to {d.host} failed ({str(e).strip().splitlines()[0][:160] if str(e).strip() else 'no answer'})",
                           wait.DISPATCH_ERROR)
             return self._collect_here()
@@ -1025,6 +1027,7 @@ class Run:
                 lanes.reserve(jobs[s.index], d.host, d.reason, lid)
                 s.lane, s.host, s.reason, s.state, s.placed_ts = lid, d.host, d.reason, "reserved", time.time()
                 placed.append(s)
+                self.patience.saw(d.host)
             if first and len(placed) < target:
                 for s in placed:
                     lanes._path(s.lane).unlink(missing_ok=True)  # the lock is ours; release() would take it again
@@ -1037,7 +1040,7 @@ class Run:
             return "ok", len(placed), False
         if d is None:
             return "wait", "this run holds its share", False
-        how, why = outcome(d) if d.host is None else ("here", d.reason)
+        how, why = self.patience.judge(d) if d.host is None else ("here", d.reason)
         return how, why, "stale_probe" in d.rejected_kinds.values()
 
     def _start_held(self, fresh: bool = False, block: bool = False) -> None:
@@ -1101,6 +1104,7 @@ class Run:
                 first = str(e).strip().splitlines()[0][:160] if str(e).strip() else "no answer"
                 self.bad_hosts[s.host] = first
                 probe.mark_unreachable(s.host, str(e))
+                self.patience.forget(s.host)
                 s.host_was = s.host
                 s.host, s.reason = "local", f"hand-off to {s.host_was} failed ({first})"
             except (lanes.LaneError, ValueError, OSError, subprocess.SubprocessError) as e:
