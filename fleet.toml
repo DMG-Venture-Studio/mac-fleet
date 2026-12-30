@@ -135,3 +135,6 @@ commands = ["adapters/cmux/fleet-cmux"]
 # Per-machine overrides, keyed by short name (hostname without the prefix).
 # i9b = { role = "infra" }
 # i9a = { lanes = 10, packages = ["postgresql@17"] }
+# claude_max_pct: this Mac starts no Claude job once the Claude account it is signed in to has used this
+# much of its weekly or 5-hour limit, whoever used it. Other work still runs. Unset: no limit.
+# m2 = { claude_max_pct = 50 }

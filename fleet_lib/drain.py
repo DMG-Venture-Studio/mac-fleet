@@ -93,6 +93,7 @@ def drain(cfg: config.Config, dry: bool = False, limit: int | None = None, views
             queue.note(p, f"bad needs: {e}")
             continue
         needs.repo = needs.repo or p["repo_name"]
+        needs.uses_claude = lanes.uses_claude(job)
         lid = job.get("id") or lanes.new_id()
         refused = None
         with lanes.lock():

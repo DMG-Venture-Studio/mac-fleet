@@ -218,6 +218,16 @@ def ensure_config() -> Path:
     return CONFIG
 
 
+def load_machines(raw: dict | None) -> dict[str, dict]:
+    """[machines] in fleet.toml, with each claude_max_pct checked: a typo must not lift the limit."""
+    out = dict(raw or {})
+    for name, m in out.items():
+        pct = m.get("claude_max_pct") if isinstance(m, dict) else None
+        if pct is not None and (isinstance(pct, bool) or not isinstance(pct, (int, float)) or not 0 <= pct <= 100):
+            raise ValueError(f"[machines] {name}: claude_max_pct must be a number from 0 to 100, not {pct!r}")
+    return out
+
+
 def load_unwritten() -> Config:
     """The Config the next run reads, refused the same way, without creating fleet.toml: for read-only commands."""
     first_run = not CONFIG.exists() and HOME.mode != "checkout" and not os.environ.get("FLEET_CONFIG")
@@ -241,7 +251,7 @@ def load(path: Path | None = None) -> Config:
         roles=roles,
         reserve_gb=int(lanes.get("reserve_gb", 8)),
         per_lane_gb=int(lanes.get("per_lane_gb", 4)),
-        machines=dict(raw.get("machines", {})),
+        machines=load_machines(raw.get("machines")),
         lease_ttl_min=int(off.get("lease_ttl_min", 15)),
         local_below_min=float(off.get("local_below_min", 3)),
         probe_max_age_s=int(off.get("probe_max_age_s", 120)),
