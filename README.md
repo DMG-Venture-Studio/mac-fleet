@@ -555,11 +555,13 @@ Progress appears on `fleet board` and in a panel in `fleet top`. `fleet doctor` 
 ## How does mac-fleet decide which Mac runs a job?
 
 1. **Probe.** `fleet probe` makes one SSH round trip per Mac. It reads memory pressure, load, running lanes, whether the Mac is on the charger, thermal throttling, whether OrbStack is running, installed tools, which repos are already there, and the connection type from `tailscale ping` (local network, direct or relayed). No agent runs on the workers.
-2. **Filter.** A Mac is skipped if it's unprovisioned, unreachable, on battery, the wrong chip type, missing a tool or a needed secret, without a running OrbStack when the job needs Docker, out of free lanes or memory, or on a relayed link for a heavy-data job.
+2. **Filter.** A Mac is skipped if it's unprovisioned, unreachable, on battery, the wrong chip type, missing a tool or a needed secret, without a running OrbStack when the job needs Docker, out of free lanes or memory, or on a relayed link for a heavy-data job. A Mac with `claude_max_pct` is also skipped for Claude jobs once the Claude account has used that much of its weekly or 5-hour limit (below).
 3. **Score.** The rest are ranked by free lanes, free memory, whether the repo is already there, connection type, thermal headroom and load.
 4. **Explain.** The pick comes with one line of reasons, and every rejected Mac says why. Interactive jobs and jobs shorter than `local_below_min` (3 minutes by default) stay on the driver.
 
 Lane capacity per Mac is `(RAM − 8 GB) / 4 GB`, so a 64 GB machine gets 14 lanes. You can change both numbers in `fleet.toml`.
+
+**Leaving part of the Claude account to yourself.** `m2 = { claude_max_pct = 50 }` under `[machines]` in `fleet.toml` stops that Mac from starting Claude jobs once the account it is signed in to has used 50% of its weekly or 5-hour limit, whoever used it. The Mac asks Claude Code for the figure (`/usage`, which runs no model) and asks again just before each Claude job, `--host` included. If the weekly figure can't be read, Claude jobs don't start there; the 5-hour limit counts whenever Claude Code reports it. A job already running finishes, so usage can end a little above the number. fleet sees Claude in a job's `[agent]` table, `needs.tools` and command, not inside a script the command calls: give such a job `needs.tools = ["claude"]`.
 
 ## How do results come back?
 

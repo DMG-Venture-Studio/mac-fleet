@@ -180,6 +180,9 @@ def check_hosts(cfg: config.Config, views: list[dict], since: float) -> list[Fin
                 "declare `test_needs = {docker = true}` ([repos.<name>] in fleet.toml), or a shard can still land here")
         elif "orbstack" in prof_casks and not v.get("docker"):
             add("warn", "docker", "OrbStack is installed but not running, so there's no Docker engine", "Open OrbStack once on that Mac")
+        no = place.claude_reason(v)
+        if no and no[1] == "misfit":
+            add("warn", "claude limit", no[0], "Claude jobs go elsewhere until it resets or can be read; other work still runs here")
         if (v.get("link") or {}).get("class") == "relay":
             add("info", "link", "Traffic is relayed through Tailscale's servers, not direct",
                 "Put it on the same network or check the firewall; heavy-data jobs won't be placed here")

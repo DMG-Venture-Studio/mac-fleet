@@ -31,6 +31,7 @@ from typing import NamedTuple
 
 from . import agents, config, events, logs, remote, slots
 from .place import AGENT_FLAG_KEYS, BYPASS_RE, Agent
+from .specs import parse_kv
 
 # "reserved": placement picked a host and the hand-off is under way; nothing runs on the worker yet.
 # It counts against the host like a running lane, so parallel `fleet exec`s spread out.
@@ -54,6 +55,10 @@ class HandoffError(LaneError):
         super().__init__(msg)
         self.started = started
         self.token = token  # the start's, when one was sent: it may still arrive, and only a stop naming it refuses it
+
+
+class ClaudeLimitError(HandoffError):
+    """The worker answers, but its share of the Claude account is used up: other work can still go there."""
 
 
 # ---------- job spec ----------
@@ -83,6 +88,33 @@ SCOPED_STUB = ("echo \"lane: this agent lane may see only the secrets its job na
                "predates that; run \\`fleet up\\` from the driver\" >&2\nexit 78")
 # A plain command that starts a headless Claude session: in a repo with a policy, that goes through [agent].
 HEADLESS_RE = re.compile(r"(^|[\s;&|(`])claude\s+(\S+\s+)*?(-p|--print)\b")
+
+# Any `claude` started as a command, wider than HEADLESS_RE: for a worker's usage limit a miss costs more than a false hit.
+CLAUDE_RE = re.compile(r"""(^|[\s;&|(`/'"])claude(\s|$)""")
+
+
+def uses_claude(job: dict) -> bool:
+    """Does this job start Claude? Seen in its [agent] table, tools and command, not inside a script it calls."""
+    if (job.get("agent") or {}).get("cli") == "claude" or "claude" in ((job.get("needs") or {}).get("tools") or []):
+        return True
+    return bool(CLAUDE_RE.search(job.get("command") or ""))
+
+
+def check_claude_limit(cfg: config.Config, job: dict, host: str) -> None:
+    """Just before a Claude job starts, ask a worker with a claude_max_pct for its usage now: a job sent with
+    --host skipped placement, and a probe may be minutes old."""
+    cap = cfg.machines.get(host, {}).get("claude_max_pct")
+    if cap is None or not uses_claude(job):
+        return
+    from . import place, probe
+    try:
+        res = remote.run(host, [config.LANE_BIN, "claude-check", "--wait"], timeout=90)
+    except (subprocess.TimeoutExpired, OSError):
+        raise HandoffError(f"{host}: no answer", started=False) from None
+    usage = probe.parse_claude(parse_kv(res.stdout.decode(errors="replace")))
+    no = place.claude_reason({"claude_max_pct": cap, "claude_usage": usage})
+    if no:
+        raise ClaudeLimitError(f"{host}: {no[0]}", started=False)
 
 
 def _policy(repo: str | None, ref: str, cfg: config.Config, where: str):
@@ -605,6 +637,7 @@ def dispatch(cfg: config.Config, job: dict, host: str, reason: str = "", lane_id
     branch = job.get("branch") or f"lane/{lane_id}"
     # Again here, against the commit the lane starts from: queued jobs reach dispatch without load_job.
     check_policy(cfg, job, repo, sha)
+    check_claude_limit(cfg, job, host)
     try:
         secret_names = config.check_secret_names(((job.get("needs") or {}).get("secrets")), "needs.secrets")
     except ValueError as e:

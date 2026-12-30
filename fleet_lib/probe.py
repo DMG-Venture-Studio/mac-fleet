@@ -103,6 +103,26 @@ def secrets_script(cfg: config.Config, names: list[str]) -> str:
             .replace("__DARGS__", dargs).replace("__SECRETS__", " ".join(names)))
 
 
+# Appended for a worker with a claude_max_pct. An older lane runner prints no claude_ line.
+CLAUDE_SCRIPT = """
+"$L" claude-check 2>/dev/null </dev/null | grep '^claude_' || true
+"""
+
+
+def parse_claude(d: dict[str, str]) -> dict:
+    """The worker's last reading of the Claude account's usage: percent used per limit, or why there is none."""
+    def pct(key: str) -> float | None:
+        try:
+            v = float(d.get(key, ""))
+        except ValueError:
+            return None
+        return v if v >= 0 else None  # NaN too
+
+    return {"weekly": pct("claude_weekly_all"), "session": pct("claude_session"),
+            "pending": d.get("claude_pending") == "1", "why": d.get("claude_why", ""),
+            "asked": any(k.startswith("claude_") for k in d)}
+
+
 def secret_names(cfg: config.Config, extra: list[str] | None = None) -> list[str]:
     """Names each probe checks: [secrets] names, the needs of every open queue item, and any extra."""
     from . import queue
@@ -222,6 +242,9 @@ def probe_host(name: str, cfg: config.Config, secrets: list[str] | None = None, 
     cap, role = _capacity(name)
     view.update(lanes_capacity=cap, role=role, provisioned=role is not None)
     script = PROBE_SCRIPT.replace("__TOOLS__", " ".join(cfg.tools) or "true") + secrets_script(cfg, secrets or [])
+    cap = cfg.machines.get(name, {}).get("claude_max_pct")
+    if cap is not None:
+        script += CLAUDE_SCRIPT
     from . import lanes
     with lanes.lock():
         view["_listed"] = lanes.listed_for_probe(name)  # leases this probe may judge; a later one is never judged
@@ -236,7 +259,10 @@ def probe_host(name: str, cfg: config.Config, secrets: list[str] | None = None, 
         err = (res.stderr.decode(errors="replace").strip().splitlines() or ["timeout"])[-1] if res else "timeout"
         view.update(reachable=False, error=err, ts=int(time.time()))
         return view
-    view.update(reachable=True, **parse_probe(res.stdout.decode(errors="replace"), cfg.tools, cfg))
+    text = res.stdout.decode(errors="replace")
+    view.update(reachable=True, **parse_probe(text, cfg.tools, cfg))
+    if cap is not None:
+        view.update(claude_max_pct=cap, claude_usage=parse_claude(parse_kv(text)))
     view["link"] = link(view["ip"], t["ping"]) if view.get("ip") else {"class": "unknown", "ms": None}
     return view
 

@@ -316,6 +316,7 @@ def _views(cfg: config.Config, fresh: bool, secrets: list[str] | None = None, fa
 def _job_needs(job: dict) -> Needs:
     needs = Needs.from_dict(job.get("needs"))
     needs.scoped_secrets = lanes.scoped(job)
+    needs.uses_claude = lanes.uses_claude(job)
     if needs.repo is None:
         try:
             needs.repo = lanes.repo_info(job.get("repo"))[1]
@@ -669,7 +670,8 @@ def _blocking_admitted(args: argparse.Namespace, make_job, prepare, after, admit
             note(f"dispatch failed: {e}. Not running it here too: see `fleet lanes`, `fleet logs {lid}`")
             return done({"dispatched": False, "state": "dispatch_error", "exit": wait.DISPATCH_ERROR, "error": str(e),
                          "lane": lid})
-        probe.mark_unreachable(host, str(e))
+        if not isinstance(e, lanes.ClaudeLimitError):
+            probe.mark_unreachable(host, str(e))
         first = str(e).strip().splitlines()[0] if str(e).strip() else "no answer"
         return fall_back(job, d, f"hand-off to {host} failed ({first[:160]})", "dispatch_error",
                          wait.DISPATCH_ERROR, error=str(e))

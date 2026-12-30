@@ -30,6 +30,7 @@ class Needs:
     image: str | None = None  # run the lane command inside this Docker image; implies docker = true
     secrets: list[str] = field(default_factory=list)  # env var names the worker must provide over plain SSH
     scoped_secrets: bool = False  # set by fleet for agent lanes: the runner must give the lane only `secrets`
+    uses_claude: bool = False  # set by fleet for jobs that start Claude: a worker's claude_max_pct applies
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "Needs":
@@ -128,6 +129,26 @@ def docker_reason(view: dict) -> str:
     return "" if why == "write check pending" else why
 
 
+def claude_reason(view: dict) -> tuple[str, str] | None:
+    """Why this worker may start no Claude job under its claude_max_pct, as (reason, kind), or None.
+
+    A limit that can't be read counts as reached. Over the limit is a misfit, not capacity: it may take days to
+    reset, too long to keep a job waiting."""
+    cap = view.get("claude_max_pct")
+    if cap is None:
+        return None
+    u = view.get("claude_usage") or {}
+    if u.get("pending"):
+        return "Claude usage is being read", "capacity"
+    if u.get("weekly") is None:
+        why = u.get("why") or ("no reading" if u.get("asked") else "the lane runner can't read it; run `fleet up`")
+        return f"Claude usage unknown ({why}), and this worker stops at {cap:g}%", "misfit"
+    for key, label in (("weekly", "weekly"), ("session", "5-hour")):
+        if u.get(key) is not None and u[key] >= cap:
+            return f"Claude account at {u[key]:g}% of its {label} limit; this worker stops at {cap:g}%", "misfit"
+    return None
+
+
 def _reject(view: dict, needs: Needs, pending: int, cpu_used: int = 0,
             updating: frozenset[str] | set[str] = frozenset()) -> tuple[str, str] | None:
     """Why this worker can't take the job, as (reason, kind), or None. `capacity` means it would fit once
@@ -151,6 +172,10 @@ def _reject(view: dict, needs: Needs, pending: int, cpu_used: int = 0,
         return f"missing {', '.join(missing)}", "misfit"
     if needs.scoped_secrets and view.get("lane_features") is not None and "scoped-secrets" not in view["lane_features"]:
         return "lane runner predates scoped secrets for agent lanes; run `fleet up`", "misfit"
+    if needs.uses_claude:
+        no = claude_reason(view)
+        if no:
+            return no
     if needs.secrets:
         gap = secrets_gap(view, needs.secrets)
         if gap:

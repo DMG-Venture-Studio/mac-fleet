@@ -22,6 +22,8 @@
 #                                            settings when the write check passed, or why there is no engine
 #                                            (exit 3); makes the check first when the last one is outdated
 #   lane docker-check [--refresh]            the last write check of the Docker engine; --refresh makes one
+#   lane claude-check [--wait]               how much of the Claude account's plan limits is used, as last read here;
+#                                            --wait reads it again first when that is over 60 s old
 #   lane gc-scan                             TSV of lanes, lane branches, compose projects left by removed checkouts
 #   lane gc-compose <project>                remove a compose project whose ~/.fleet checkout is gone
 #   lane gc-branch <repo> <branch>           delete a lane/<id> branch and its base ref
@@ -49,11 +51,14 @@ WORK="$FLEET_DIR/work"
 SLOTS="$FLEET_DIR/slots"
 STOPPED="$FLEET_DIR/stopped"   # stops that came before their start had a folder, one file per start: <id>,<token>
 SELF="$FLEET_DIR/bin/lane"
-FEATURES="scoped-secrets payload-files docker-check"
+FEATURES="scoped-secrets payload-files docker-check claude-check"
 DOCKER_STATE="$FLEET_DIR/docker-state"
 DOCKER_PASS_S=900   # how long a passing write check is believed (decision docker-write-probe)
 DOCKER_FAIL_S=60    # a failing one is made again at the next probe or lane start after this long
 DOCKER_WAIT_S=60    # how long a lane waits for a check it needs (one check gives up on each call at 10 s)
+CLAUDE_STATE="$FLEET_DIR/claude-state"
+CLAUDE_FRESH_S=60   # a usage reading older than this is made again
+CLAUDE_KEEP_S=600   # one older than this is no longer reported
 DOCKER_RECORD=""    # docker-state as docker_fresh last read it
 
 # Run first in the lane's login shell (fleet_lib/wait.py SHELL_PRELUDE is the same): ~/.local/bin
@@ -230,14 +235,17 @@ docker_lane_env() { # what a lane gets: docker_env when the recorded write check
   echo "$env_line"
 }
 
-docker_group() { # run docker for a tcp/ssh endpoint in its own process group, SIGKILLed at 10 s (exit 124)
+bounded() { # <seconds> <command...>: run it in its own process group, SIGKILLed after that long (exit 124)
   perl -e '
+    my $secs = shift @ARGV;
     my $pid = fork(); defined $pid or exit 125;
     if (!$pid) { setpgrp(0, 0); exec @ARGV; exit 127 }
     local $SIG{ALRM} = sub { kill "KILL", -$pid; waitpid $pid, 0; exit 124 };
-    alarm 10; waitpid $pid, 0; alarm 0;
+    alarm $secs; waitpid $pid, 0; alarm 0;
     exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' -- "$@"
 }
+
+docker_group() { bounded 10 "$@"; } # for a tcp/ssh endpoint
 
 docker_api() { # <endpoint> <method> <path> [json]: one engine API call; prints the body, then the HTTP status
   local sock="${1#unix://}" method="$2" path="$3"
@@ -351,6 +359,52 @@ cmd_docker_check() { # what the probe reads; never waits for the engine
     echo "docker=$(docker_socket)"
     echo "docker_why=write check pending"
   fi
+}
+
+claude_age() { # seconds since the last usage reading; a huge number when there is none
+  local at
+  at="$(sed -n 's/^claude_epoch=//p' "$CLAUDE_STATE" 2>/dev/null | head -n 1)"
+  case "$at" in ''|*[!0-9]*) echo 999999999 ;; *) echo $(( $(date +%s) - at )) ;; esac
+}
+
+claude_refresh() { # [lock tries]: ask Claude Code for the account's usage and record it; one at a time
+  # `/usage` is answered by Claude Code itself: no model runs, so reading the limit uses none of it.
+  trap '' HUP
+  local out rows why="" rc=0 tmp
+  mutex_lock "$FLEET_DIR/claude-check.lock" "${1:-10}" || return 0   # another refresh is running
+  trap 'rm -rf "${FLEET_DIR:?}/claude-check.lock"' EXIT
+  [ "$(claude_age)" -ge "$CLAUDE_FRESH_S" ] || return 0
+  PATH="$HOME/.local/bin:$PATH"
+  if ! command -v claude >/dev/null 2>&1; then why="claude is not installed"
+  elif ! command -v jq >/dev/null 2>&1; then why="jq is not installed"
+  else
+    out="$(cd "$FLEET_DIR" && bounded 30 claude -p --output-format stream-json --verbose --no-session-persistence \
+      --strict-mcp-config /usage </dev/null 2>/dev/null)" || rc=$?
+    rows="$(printf '%s\n' "$out" | jq -rR 'fromjson? | objects | .usage_report?.rate_limits?.limits?[]?
+      | select((.kind == "weekly_all" or .kind == "session") and (.percent | type) == "number")
+      | "claude_\(.kind)=\(.percent)"' 2>/dev/null)" || rows=""
+    if [ "$rc" = 124 ]; then why="claude did not answer in 30 s"
+    else
+      case "$rows" in
+        *claude_weekly_all=*) ;;
+        *) why="claude reported no weekly usage; is it signed in with the subscription here?" ;;
+      esac
+    fi
+  fi
+  tmp="$(mktemp "$FLEET_DIR/.claude-state.XXXXXX")"
+  if [ -n "$why" ]; then printf 'claude_epoch=%s\nclaude_why=%s\n' "$(date +%s)" "$why" > "$tmp"
+  else printf 'claude_epoch=%s\n%s\n' "$(date +%s)" "$rows" > "$tmp"; fi
+  mv "$tmp" "$CLAUDE_STATE"
+}
+
+cmd_claude_check() { # what the probe reads; only --wait waits for Claude Code
+  case "${1:-}" in
+    --refresh) claude_refresh; return 0 ;;
+    --wait) "$SELF" claude-check --refresh-wait </dev/null >/dev/null 2>&1 || true ;;
+    --refresh-wait) claude_refresh 350; return 0 ;;
+    *) if [ "$(claude_age)" -ge "$CLAUDE_FRESH_S" ]; then ( "$SELF" claude-check --refresh </dev/null >/dev/null 2>&1 & ); fi ;;
+  esac
+  if [ "$(claude_age)" -lt "$CLAUDE_KEEP_S" ]; then cat "$CLAUDE_STATE"; else echo "claude_pending=1"; fi
 }
 
 slot_acquire() { # <id> <repo> <count>: take a slot and print its number; print nothing when none is free
@@ -987,5 +1041,6 @@ case "$sub" in
   features) echo "$FEATURES" ;;
   docker-env) docker_lane_env ;;
   docker-check) cmd_docker_check "$@" ;;
-  *) sed -n '2,41p' "$0"; exit 2 ;;
+  claude-check) cmd_claude_check "$@" ;;
+  *) sed -n '2,43p' "$0"; exit 2 ;;
 esac
