@@ -26,6 +26,8 @@
 #                                            --wait reads it again first when that is over 60 s old
 #   lane gc-scan                             TSV of lanes, lane branches, compose projects left by removed checkouts
 #   lane gc-compose <project>                remove a compose project whose ~/.fleet checkout is gone
+#   lane gc-slots [--auto]                   remove warm slots no lane has used for 3 days (12 hours when the disk is
+#                                            nearly full); every `lane start` does it too, at most once an hour (--auto)
 #   lane gc-branch <repo> <branch>           delete a lane/<id> branch and its base ref
 #
 # Warm slots: when the payload's lane.conf says slots=N, the lane runs in ~/.fleet/slots/<repo>/<n>
@@ -56,6 +58,9 @@ DOCKER_STATE="$FLEET_DIR/docker-state"
 DOCKER_PASS_S=900   # how long a passing write check is believed (decision docker-write-probe)
 DOCKER_FAIL_S=60    # a failing one is made again at the next probe or lane start after this long
 DOCKER_WAIT_S=60    # how long a lane waits for a check it needs (one check gives up on each call at 10 s)
+SLOT_KEEP_MIN=4320      # a slot no lane has used for this many minutes goes: every worktree name gets slots of its own
+SLOT_LOW_KEEP_MIN=720   # the same with less than SLOT_LOW_GB free on the disk
+SLOT_LOW_GB=50
 CLAUDE_STATE="$FLEET_DIR/claude-state"
 CLAUDE_FRESH_S=60   # a usage reading older than this is made again
 CLAUDE_KEEP_S=600   # one older than this is no longer reported
@@ -439,8 +444,46 @@ slot_release() { # <id>: give the lane's slot back (only if it still holds it); 
   d="$SLOTS/$repo"
   if [ "$(cat "$d/$n.lock" 2>/dev/null || true)" = "$id" ]; then
     git -C "$d/$n" checkout -q --detach 2>/dev/null || true   # frees the lane's branch
+    touch "$d/$n" 2>/dev/null || true   # last used now, for `lane gc-slots`
     rm -f "${d:?}/${n:?}.lock"
   fi
+}
+
+slot_unused() { # <slot> <minutes>: nobody took or gave it back within that time, and no lane is at work in it
+  local owner
+  [ -d "$1" ] || return 1
+  [ -z "$(find "$1" "$1.lock" -maxdepth 0 -mmin "-$2" 2>/dev/null)" ] || return 1
+  owner="$(cat "$1.lock" 2>/dev/null || true)"
+  # A finished lane's hold does not count: its work is committed to its branch, which stays.
+  [ -z "$owner" ] || [ ! -d "$LANES/$owner" ] || ! lane_active "$owner"
+}
+
+cmd_gc_slots() {
+  trap '' HUP
+  local slot repo keep="$SLOT_KEEP_MIN" free trash="$FLEET_DIR/slot-trash" n=0 repos=""
+  [ -d "$SLOTS" ] || return 0
+  mutex_lock "$FLEET_DIR/gc-slots.lock" 1 || return 0   # another one is at it
+  trap 'rm -rf "${FLEET_DIR:?}/gc-slots.lock"' EXIT
+  if [ "${1:-}" = --auto ] && [ -n "$(find "$FLEET_DIR/slots-swept" -mmin -60 2>/dev/null)" ]; then return 0; fi
+  touch "$FLEET_DIR/slots-swept" 2>/dev/null || true
+  free="$(df -Pk "$SLOTS" 2>/dev/null | awk 'NR == 2 { print $4 }')" || free=""
+  case "$free" in ''|*[!0-9]*) ;; *) [ "$free" -ge $((SLOT_LOW_GB * 1024 * 1024)) ] || keep="$SLOT_LOW_KEEP_MIN" ;; esac
+  mkdir -p "$trash"
+  for slot in "$SLOTS"/*/*/; do
+    slot="${slot%/}"; repo="${slot%/*}"
+    case "${slot##*/}" in *[!0-9]*) continue ;; esac
+    slot_unused "$slot" "$keep" || continue
+    # Moved away under the lock lanes take slots by, then deleted without it: deleting is slow.
+    mutex_lock "$repo/.mutex" 20 || continue
+    if slot_unused "$slot" "$keep" && mv "$slot" "$trash/$$.$n"; then
+      rm -f "${slot:?}.lock"; n=$((n + 1))
+      case "$repos" in *"|${repo##*/}|"*) ;; *) repos="$repos|${repo##*/}|" ;; esac
+    fi
+    rm -rf "${repo:?}/.mutex"
+  done
+  rm -rf "${trash:?}"   # also what one that was cut off left
+  for repo in $(printf '%s' "$repos" | tr '|' ' '); do git -C "$REPOS/$repo.git" worktree prune 2>/dev/null || true; done
+  echo "removed $n unused slot(s)"
 }
 
 keep_patterns() { # <id> <slot>: what `git clean` leaves in a slot, one pattern per line
@@ -545,6 +588,7 @@ cmd_start() {
   local dir="$LANES/$id" wt="$WORK/$id" bare="$REPOS/$repo.git" own=1
   [ -d "$bare" ] || die "repo $repo not prepared"
   [ ! -e "$dir" ] || die "lane $id already exists"
+  ( nice "$SELF" gc-slots --auto </dev/null >/dev/null 2>&1 & )   # first, so that a full disk does not keep it from running
   STARTING="$id"; trap 'land' EXIT
   mkdir -p "$dir/payload" "$WORK"
   echo "$$" > "$dir/start.pid"
@@ -924,14 +968,28 @@ compose_rows() { # project<TAB>working_dir for every compose container
 }
 
 cmd_gc_scan() {
-  local d id b repo tab
+  local d id b repo tab state rest
   tab="$(printf '\t')"
   if [ -d "$LANES" ]; then
-    for d in "$LANES"/*/; do
-      [ -d "$d" ] || continue
-      id="$(basename "$d")"
-      printf 'lane\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(row "$id" | cut -f2)" "$(get "$id" created)" \
-        "$(get "$id" ended)" "$(get "$id" repo)" "$(get "$id" branch)" "$(get "$id" slot)"
+    # One pass over the files, as ended_rows: a process or more per folder took over a minute with hundreds of them.
+    printf '%s\n' "$LANES"/*/ | LC_ALL=C awk '
+      {
+        dir = $0; sub(/\/+$/, "", dir); id = dir; sub(/.*\//, "", id)
+        split("", v); f = dir "/status"
+        while ((getline line < f) > 0) {
+          eq = index(line, "="); key = substr(line, 1, eq - 1)
+          if (eq > 1 && !(key in v)) v[key] = substr(line, eq + 1)
+        }
+        close(f)
+        print id "\t" (v["state"] == "" ? "?" : v["state"]) "\t" v["created"] "\t" v["ended"] "\t" v["repo"] "\t" v["branch"] "\t" v["slot"]
+      }' | while IFS= read -r rest; do
+      id="${rest%%"$tab"*}"; rest="${rest#*"$tab"}"; state="${rest%%"$tab"*}"; rest="${rest#*"$tab"}"
+      [ -d "$LANES/$id" ] || continue
+      case "$state" in
+        '?'|running|starting) state="$(row "$id" </dev/null | cut -f2)" ;;
+        *) [ ! -e "$LANES/$id/start.pid" ] || state="$(row "$id" </dev/null | cut -f2)" ;;
+      esac
+      printf 'lane\t%s\t%s\t%s\n' "$id" "$state" "$rest"
     done
   fi
   if [ -d "$REPOS" ]; then
@@ -1036,11 +1094,12 @@ case "$sub" in
   gc-scan) cmd_gc_scan ;;
   gc-compose) cmd_gc_compose "$@" ;;
   gc-branch) cmd_gc_branch "$@" ;;
+  gc-slots) cmd_gc_slots "$@" ;;
   count) cmd_count ;;
   repos) cmd_repos ;;
   features) echo "$FEATURES" ;;
   docker-env) docker_lane_env ;;
   docker-check) cmd_docker_check "$@" ;;
   claude-check) cmd_claude_check "$@" ;;
-  *) sed -n '2,43p' "$0"; exit 2 ;;
+  *) sed -n '2,45p' "$0"; exit 2 ;;
 esac

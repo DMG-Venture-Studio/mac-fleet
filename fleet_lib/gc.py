@@ -13,7 +13,8 @@ decides what is safe to remove:
 - branch: a lane/<id> branch (and its base ref) older than --days whose lease is collected or
   cleaned, once its lane directory is gone.
 
-Dry run by default; --yes removes. Slots themselves stay: they are the warm cache.
+Dry run by default; --yes removes. Slots are not in it: the runner removes one by itself once no lane
+has used it for a few days (`lane gc-slots`).
 """
 
 from __future__ import annotations
