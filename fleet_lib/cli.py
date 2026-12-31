@@ -1174,6 +1174,26 @@ def cmd_insights(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_usage(args: argparse.Namespace) -> int:
+    from . import usage
+    if args.action == "record":  # the status line command: whatever comes in, never an error in someone's session
+        try:
+            print(usage.status_line(usage.record(json.loads(sys.stdin.read()), args.account or "me")))
+        except (ValueError, OSError) as e:
+            out.note(f"usage not kept: {e}")
+        return 0
+    found = usage.report(args.account)
+    if args.json:
+        _json(found)
+    elif not found:
+        print("No readings yet. Claude Code hands plan limits to its status line only, so set this as the status line\n"
+              "command in ~/.claude/settings.json, then send a message in any session:\n"
+              '  "statusLine": {"type": "command", "command": "fleet usage record"}')
+    else:
+        print(usage.text(found))
+    return 0
+
+
 def _engine_line(s: dict) -> str:
     if not s.get("reachable"):
         return f"{s['host']:<8} unreachable: {s.get('error', '')[:60]}"
@@ -1564,6 +1584,10 @@ def main(argv: list[str] | None = None) -> int:
     en.add_argument("--force", action="store_true", help="migrate or retire even with stacks not handed off or resumed")
     ins = add("insights", cmd_insights, "where parallelism is being lost, from the logs", True)
     ins.add_argument("--hours", type=float, default=24 * 7)
+    us = add("usage", cmd_usage, "how much of your Claude plan's weekly and 5-hour limits is used, and the pace", True)
+    us.add_argument("action", nargs="?", choices=["show", "record"], default="show",
+                    help="record: keep the reading in the status line JSON on stdin (Claude Code's statusLine command)")
+    us.add_argument("--account", metavar="NAME", help="whose plan (default: show all, record as 'me')")
     dr = add("doctor", cmd_doctor, "check the driver, workers, lanes and logs; say what to fix", True)
     change = dr.add_mutually_exclusive_group()
     change.add_argument("--fix", action="store_true", help="update what is behind on every Mac, without disturbing running "

@@ -13,6 +13,7 @@ fleet approve --repo web-app && fleet drain   # start it fairly across repos
 fleet top                       # live board: this Mac, workers, lanes, queue, insights
 fleet collect 1215-a3f9         # fetch branch lane/1215-a3f9 into your repo
 fleet insights                  # where parallelism is being lost
+fleet usage                     # how much of your Claude plan's limits is used
 fleet doctor                    # what's wrong, and how to fix it
 fleet roles                     # a paragraph for each repo's CLAUDE.md: this Mac is the only seat
 fleet status --brief            # what the fleet can take now, from cached state (what sessions see at start)
@@ -659,6 +660,7 @@ Yes. The contract is the CLI, which outputs JSON, plus an event stream.
 | `fleet propose job.toml --json`, `fleet queue --json` | proposals across repos | |
 | `fleet drain --json [--dry]` | what started, and why everything else waits | |
 | `fleet insights --json` | parallelism findings with evidence and suggestion | |
+| `fleet usage --json` | per account, `windows.seven_day` and `windows.five_hour`: `used_pct`, `left_pct`, `resets_at`, `read_at`, `ended`, `at_reset_pct`, `runs_out_at`; a window the plan doesn't report is `null` | |
 | `fleet doctor --json` | findings with severity, evidence and fix | 1 if any error |
 | `fleet roles --json` | driver, workers, and the paragraph as Markdown and plain text | |
 
