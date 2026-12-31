@@ -446,7 +446,7 @@ def test_cli_help_lists_every_skill_command():
     out = subprocess.run([sys.executable, "-m", "fleet_lib", "--help"], cwd=ROOT, capture_output=True, text=True).stdout
     for cmd in ("init", "audit", "doctor", "up", "ls", "rm", "probe", "place", "run", "lanes", "watch", "collect", "stop",
                 "attach", "logs", "events", "board", "top", "propose", "queue", "approve", "reject", "drain", "insights", "engines", "roles", "exec",
-                "migrate-home", "update", "status", "preflight", "test", "wait"):
+                "migrate-home", "update", "status", "preflight", "test", "wait", "usage"):
         assert cmd in out
 
 
