@@ -48,12 +48,12 @@ def slot(fleet, n, days, owner=None, branch=None):
     where = ["-b", branch] if branch else ["--detach"]
     subprocess.run(["git", "-C", str(fleet / "repos" / "web.git"), "worktree", "add", "-q", *where, str(path)], check=True)
     (path / "node_modules").mkdir()
-    old = time.time() - days * DAY
+    last_used = time.time() - days * DAY
     if owner:
         lock = path.with_name(f"{n}.lock")
         lock.write_text(owner + "\n")
-        os.utime(lock, (old, old))
-    os.utime(path, (old, old))
+        os.utime(lock, (last_used, last_used))
+    os.utime(path, (last_used, last_used))
     return path
 
 
@@ -127,13 +127,25 @@ def test_what_a_cut_off_sweep_left_goes(fleet):
     assert not (fleet / "slot-trash").exists()
 
 
-def test_gc_scan_says_the_same_with_hundreds_of_lanes_in_seconds(fleet):
-    for i in range(400):
-        lane(fleet, f"d{i}", "done")
+def test_gc_scan_starts_no_process_per_finished_lane(fleet):
+    for tool in ("sed", "head", "basename", "cut", "tmux", "ps"):
+        shim = fleet / "shims" / tool
+        shim.write_text(f'#!/bin/sh\necho {tool} >> "{fleet}/calls"\nPATH="${{PATH#*:}}"; exec {tool} "$@"\n')
+        shim.chmod(0o755)
+
+    def calls():
+        (fleet / "calls").write_text("")
+        out = run(fleet, "gc-scan")
+        return out, len((fleet / "calls").read_text().splitlines())
+
     lane(fleet, "lost", "running")
     (fleet / "lanes" / "empty").mkdir()
-    t = time.monotonic()
-    rows = [r.split("\t") for r in run(fleet, "gc-scan").splitlines()]
-    assert time.monotonic() - t < 20
+    _, few = calls()
+    assert few  # the count sees the tools the runner starts
+    for i in range(100):
+        lane(fleet, f"d{i}", "done")
+    out, many = calls()
+    rows = [r.split("\t") for r in out.splitlines()]
+    assert many == few and len(rows) == 102
     assert ["lane", "d7", "done", "c", "e", "web", "lane/d7", "1"] in rows
-    assert ["lane", "lost", "dead", "c", "e", "web", "lane/lost", "1"] in rows and len(rows) == 402
+    assert ["lane", "lost", "dead", "c", "e", "web", "lane/lost", "1"] in rows
