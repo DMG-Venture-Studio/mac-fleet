@@ -5,6 +5,8 @@
 The lane runner changed: run `fleet up`.
 
 - **`fleet usage` shows how much of your Claude plan is used.** The weekly limit, and the 5-hour one where the plan has it: used, left, reset time, and where the current pace ends up. Claude Code gives these figures to its status line only, so set `fleet usage record` as the status line command. It does not yet split out what workers used.
+- **A worker no longer fills its disk with old checkouts.** Every worktree name got warm slots of its own and nothing removed them; one worker reached 740 of them and a full disk. A slot no lane has used for 3 days now goes (12 hours with under 50 GB free). Each lane start sees to it in the background, at most once an hour; `~/.fleet/bin/lane gc-slots` does it at once. Lane branches stay.
+- **`fleet gc` can read a worker with hundreds of lanes** instead of giving up after 30 s.
 - **A worker with hundreds of finished lanes answers quickly.** `lane status` and `lane count` started several processes per finished folder; now they read all folders in one pass. With 570 folders the listing went from 38 s to about 1 s and the count, which `fleet preflight` waits for, from 8 s to about 1.4 s.
 - **A worker can leave part of the Claude account to you.** `[machines] m2 = { claude_max_pct = 50 }` in fleet.toml: that Mac starts no Claude job once the account has used 50% of its weekly or 5-hour limit, whoever used it. Usage it cannot read counts as over the limit. Other jobs still run there, and a Claude job already running finishes. A script that starts Claude itself is not seen; give such a job `needs.tools = ["claude"]`.
 - **A lane folder with no status file no longer ends the listing early**, which hid every lane after it.
